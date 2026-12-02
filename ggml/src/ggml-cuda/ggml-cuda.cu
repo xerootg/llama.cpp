@@ -1,4 +1,5 @@
 #include "ggml-cuda.h"
+#include "ggml-cuda/exact-stats.cuh"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -29,6 +30,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
+#include "ggml-cuda/exact-cols.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -1142,6 +1144,36 @@ static std::atomic<int> ggml_cuda_lock_counter;
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    ggml_cuda_set_device(device);
+    for (auto * arena : exact_scratch) {
+        while (arena) {
+            auto * previous = arena->previous;
+            CUDA_CHECK(cudaFree(arena->ptr));
+            delete arena;
+            arena = previous;
+        }
+    }
+
+    for (auto & buffers : exact_blas) {
+        for (auto * arena : buffers) {
+            while (arena) {
+                auto * previous = arena->previous;
+                CUDA_CHECK(cudaFree(arena->ptr));
+                delete arena;
+                arena = previous;
+            }
+        }
+    }
+
+    for (auto * arena : exact_q8) {
+        while (arena) {
+            auto * previous = arena->previous;
+            CUDA_CHECK(cudaFree(arena->ptr));
+            delete arena;
+            arena = previous;
+        }
+    }
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -2619,8 +2651,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const cuda_t * src0_ptr = nullptr;
     const cuda_t * src1_ptr = nullptr;
 
-    ggml_cuda_pool_alloc<cuda_t> src0_alloc(ctx.pool());
-    ggml_cuda_pool_alloc<cuda_t> src1_alloc(ctx.pool());
+    ggml_cuda_exact_pool_alloc<cuda_t> src0_alloc(ctx, 0);
+    ggml_cuda_exact_pool_alloc<cuda_t> src1_alloc(ctx, 1);
 
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
@@ -2675,7 +2707,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src1_ptr = src1_alloc.get();
     }
 
-    ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());
+    ggml_cuda_exact_pool_alloc<cuda_t> dst_temp(ctx, 2);
     char * dst_ptr;
     size_t nbd2 = dst->nb[2];
     size_t nbd3 = dst->nb[3];
@@ -2757,8 +2789,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         // use cublasGemmBatchedEx
         const int64_t ne23 = ne12*ne13;
 
-        ggml_cuda_pool_alloc<const void *> ptrs_src(ctx.pool(), 2*ne23);
-        ggml_cuda_pool_alloc<      void *> ptrs_dst(ctx.pool(), 1*ne23);
+        ggml_cuda_exact_pool_alloc<const void *> ptrs_src(ctx, 3, 2*ne23);
+        ggml_cuda_exact_pool_alloc<      void *> ptrs_dst(ctx, 4, 1*ne23);
 
         const size_t src_type_size = sizeof(cuda_t);
 
@@ -2826,22 +2858,27 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         compute_type = GGML_TYPE_F32;
     }
 
-    const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
-    if (env_c != nullptr) {
-        std::string env_cpp = env_c;
-        for (char & c : env_cpp) {
-            c = std::tolower(c);
+    static const ggml_type forced_compute_type = [] {
+        const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+        if (env_c != nullptr) {
+            std::string env_cpp = env_c;
+            for (char & c : env_cpp) {
+                c = std::tolower(c);
+            }
+            if (env_cpp == "f32" || env_cpp == "fp32") {
+                return GGML_TYPE_F32;
+            } else if (env_cpp == "f16" || env_cpp == "fp16") {
+                return GGML_TYPE_F16;
+            } else if (env_cpp == "bf16") {
+                return GGML_TYPE_BF16;
+            } else if (env_cpp != "auto") {
+                GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", "ggml_cuda_mul_mat_cublas", env_cpp.c_str());
+            }
         }
-        if (env_cpp == "f32" || env_cpp == "fp32") {
-            compute_type = GGML_TYPE_F32;
-        } else if (env_cpp == "f16" || env_cpp == "fp16") {
-            compute_type = GGML_TYPE_F16;
-        } else if (env_cpp == "bf16") {
-            compute_type = GGML_TYPE_BF16;
-        } else if (env_cpp != "auto") {
-            GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
-        }
-    }
+
+        return GGML_TYPE_COUNT;
+    }();
+    if (forced_compute_type != GGML_TYPE_COUNT) { compute_type = forced_compute_type; }
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
@@ -2888,6 +2925,80 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
+    const bool token_axis = src0->ne[2] == 1 && src1->ne[2] == dst->ne[2] && dst->ne[2] >= 2 && dst->ne[2] <= 8;
+    const bool split_cols = dst->ne[1] >= 2 && dst->ne[1] <= 8;
+    ggml_cuda_exact_stats::scope stats(ggml_cuda_exact_stats::MUL_MAT,
+        ggml_cuda_exact_cols() && (token_axis || split_cols), token_axis ? dst->ne[2] : dst->ne[1]);
+
+    // Head rows live in ne[1] for the indexer rotation; tokens live in ne[2].
+    // Restrict this rule to a broadcast weight: a per-head weight's ne[2]
+    // is a head axis, not a token axis (wk_b / q_nope_absorbed).
+    if (ggml_cuda_exact_cols() && dst->ne[2] >= 2 && dst->ne[2] <= 8 &&
+        src0->ne[2] == 1 && src1->ne[2] == dst->ne[2]) {
+        const size_t row_bytes = ggml_row_size(dst->type, dst->ne[0]);
+        GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
+        ggml_cuda_exact_scratch packed(ctx, row_bytes * dst->ne[1] * dst->ne[3]);
+        bool folded = false; // every singleton is the same matmul, so they agree on the in-kernel weight scale
+        for (int64_t token = 0; token < dst->ne[2]; ++token) {
+            ggml_tensor input = *src1;
+            ggml_tensor output = *dst;
+            input.ne[2] = output.ne[2] = 1;
+            input.data = (char *) src1->data + token * src1->nb[2];
+            output.nb[1] = row_bytes;
+            output.nb[2] = output.nb[3] = row_bytes * output.ne[1];
+            output.data = packed.get();
+            output.src[0] = const_cast<ggml_tensor *>(src0);
+            output.src[1] = &input;
+            folded = ggml_cuda_mul_mat(ctx, src0, &input, &output);
+            for (int64_t i3 = 0; i3 < output.ne[3]; ++i3) {
+                for (int64_t row = 0; row < output.ne[1]; ++row) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        (char *) dst->data + token * dst->nb[2] + row * dst->nb[1] + i3 * dst->nb[3],
+                        packed.get() + row * output.nb[1] + i3 * output.nb[3],
+                        row_bytes, cudaMemcpyDeviceToDevice, ctx.stream()));
+                }
+            }
+        }
+        return folded;
+    }
+
+    // Deliberately split all 2..8-column ordinary matmuls, including kernels
+    // whose family stays the same but whose reduction geometry changes (MMVQ).
+    // Keep original higher-dimensional strides and broadcast dimensions.
+    if (ggml_cuda_exact_cols() && dst->ne[1] >= 2 && dst->ne[1] <= 8) {
+        GGML_ASSERT(src1->ne[1] == dst->ne[1]);
+        GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
+        ggml_cuda_exact_scratch packed(ctx);
+        const size_t row_bytes = ggml_row_size(dst->type, dst->ne[0]);
+        packed.alloc(row_bytes * dst->ne[2] * dst->ne[3]);
+        bool folded = false;
+        for (int64_t col = 0; col < dst->ne[1]; ++col) {
+            ggml_tensor input = *src1;
+            ggml_tensor output = *dst;
+            input.ne[1] = output.ne[1] = 1;
+            input.data = (char *) src1->data + col * src1->nb[1];
+            // A packed singleton destination also supports cuBLAS conversion
+            // buffers, which require contiguous outputs for F16/BF16 compute.
+            output.nb[1] = output.nb[2] = row_bytes;
+            output.nb[3] = row_bytes * output.ne[2];
+            output.data = packed.get();
+            output.src[0] = const_cast<ggml_tensor *>(src0);
+            output.src[1] = &input;
+            // Re-enter before FWHT, padding checks and every backend heuristic.
+            // The singleton branch terminates recursion and preserves precision.
+            folded = ggml_cuda_mul_mat(ctx, src0, &input, &output);
+            for (int64_t i3 = 0; i3 < output.ne[3]; ++i3) {
+                for (int64_t i2 = 0; i2 < output.ne[2]; ++i2) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        (char *) dst->data + col * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3],
+                        packed.get() + i2 * output.nb[2] + i3 * output.nb[3],
+                        row_bytes, cudaMemcpyDeviceToDevice, ctx.stream()));
+                }
+            }
+        }
+        return folded;
+    }
+
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
@@ -3037,6 +3148,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
+                    if (ggml_cuda_exact_stats::enabled()) { ggml_cuda_exact_stats::record(ggml_cuda_exact_stats::MUL_MAT_ID,
+                        ggml_cuda_exact_mmvq_cols() && ne2 > 1, ne2); }
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
@@ -3052,6 +3165,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return false;
         }
 
+        if (ggml_cuda_exact_stats::enabled()) { ggml_cuda_exact_stats::record(ggml_cuda_exact_stats::MUL_MAT_ID, false, ne2); }
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
@@ -4388,6 +4502,31 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    if (ggml_cuda_exact_cols()) {
+        size_t bytes = 0, q8_bytes = 0;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const auto * node = cgraph->nodes[i];
+            if (((node->op == GGML_OP_MUL_MAT && node->ne[1] <= 8) ||
+                    (node->op == GGML_OP_MUL_MAT_ID && node->ne[2] <= 8)) &&
+                    ggml_is_quantized(node->src[0]->type)) {
+                const auto * x = node->src[1];
+                q8_bytes = std::max(q8_bytes, size_t(GGML_PAD(x->ne[0], MATRIX_ROW_PADDING) *
+                    x->ne[1] * x->ne[2] * x->ne[3]) * sizeof(block_q8_1) / QK8_1);
+            }
+            if (node->op == GGML_OP_MUL_MAT &&
+                    ((node->ne[1] >= 2 && node->ne[1] <= 8) ||
+                     (node->ne[2] >= 2 && node->ne[2] <= 8))) {
+                const size_t row = ggml_row_size(node->type, node->ne[0]);
+                const bool token_axis = node->src[0]->ne[2] == 1 &&
+                    node->ne[2] >= 2 && node->ne[2] <= 8 && node->src[1]->ne[2] == node->ne[2];
+                const size_t count = token_axis ? node->ne[1] : node->ne[2];
+                bytes = std::max(bytes, row * count * node->ne[3]);
+            }
+        }
+        if (bytes) { cuda_ctx->reserve_exact_scratch(bytes); }
+        if (q8_bytes) { cuda_ctx->reserve_exact_q8(q8_bytes); }
+    }
 
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.

@@ -2087,12 +2087,29 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    static const bool retain_q8 = [] {
+        const char * names[] = {"GGML_CUDA_EXACT_COLS", "GGML_CUDA_MMVQ_EXACT_COLS", "LLAMA_EXPERT_STORE_SPLIT_COLS"};
+        bool on = false;
+        for (const char * name : names) {
+            const char * value = getenv(name);
+            on |= value && strcmp(value, "1") == 0;
+        }
+        return on;
+    }();
+    const size_t q8_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_pool;
+    char * src1_q8_1;
+    if (retain_q8) {
+        ctx.reserve_exact_q8(q8_bytes);
+        src1_q8_1 = (char *) ctx.exact_q8[ctx.curr_stream_no]->ptr;
+    } else {
+        src1_q8_1 = src1_q8_pool.alloc(ctx.pool(), q8_bytes);
+    }
     {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -2122,7 +2139,7 @@ void ggml_cuda_mul_mat_vec_q(
         GGML_ASSERT(!fusion_local.shared_up && ne03 == 1 && ne3 == 1);
         for (int64_t col = 0; col < ncols_dst; ++col) {
             mul_mat_vec_q_switch_type(
-                src0->data, src0->type, src1_q8_1.get() + col*stride_col_y*sizeof(block_q8_1),
+                src0->data, src0->type, src1_q8_1 + col*stride_col_y*sizeof(block_q8_1),
                 ids_d + col*ids_stride, fusion_local, dst_d + col*stride_col_dst, ne00,
                 ne01, 1, s01, stride_col_y, stride_col_dst,
                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
@@ -2132,7 +2149,7 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

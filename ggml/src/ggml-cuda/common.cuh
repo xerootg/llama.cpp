@@ -1487,6 +1487,43 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    struct exact_arena { void * ptr; size_t size; exact_arena * previous; };
+    exact_arena * exact_scratch[GGML_CUDA_MAX_STREAMS] = {};
+    exact_arena * exact_q8[GGML_CUDA_MAX_STREAMS] = {};
+    void reserve_exact_q8(size_t bytes) {
+        if (exact_q8[0] && exact_q8[0]->size >= bytes) { return; }
+        if (exact_q8[0] && exact_q8[0]->size <= SIZE_MAX / 2) { bytes = std::max(bytes, 2 * exact_q8[0]->size); }
+        ggml_cuda_set_device(device);
+        for (auto & arena : exact_q8) {
+            void * ptr = nullptr;
+            CUDA_CHECK(cudaMalloc(&ptr, bytes));
+            arena = new exact_arena{ptr, bytes, arena};
+        }
+    }
+    exact_arena * exact_blas[5][GGML_CUDA_MAX_STREAMS] = {};
+    void reserve_exact_blas(int slot, size_t bytes) {
+        auto & arena = exact_blas[slot][curr_stream_no];
+        if (arena && arena->size >= bytes) { return; }
+        if (arena && arena->size <= SIZE_MAX / 2) { bytes = std::max(bytes, 2 * arena->size); }
+        ggml_cuda_set_device(device);
+        void * ptr = nullptr;
+        CUDA_CHECK(cudaMalloc(&ptr, bytes));
+        arena = new exact_arena{ptr, bytes, arena};
+    }
+    unsigned exact_scratch_depth[GGML_CUDA_MAX_STREAMS] = {};
+    void reserve_exact_scratch(size_t bytes) {
+        if (exact_scratch[0] && exact_scratch[0]->size >= bytes) { return; }
+        if (exact_scratch[0] && exact_scratch[0]->size <= SIZE_MAX / 4) { bytes = std::max(bytes, 2 * exact_scratch[0]->size); }
+        GGML_ASSERT(bytes <= SIZE_MAX / 2);
+        ggml_cuda_set_device(device);
+        for (auto & arena : exact_scratch) {
+            void * ptr = nullptr;
+            CUDA_CHECK(cudaMalloc(&ptr, 2 * bytes));
+            arena = new exact_arena{ptr, bytes, arena};
+        }
+    }
+
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
