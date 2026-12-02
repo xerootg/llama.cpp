@@ -1967,18 +1967,52 @@ void ggml_cuda_mul_mat_vec_q(
     }();
     const size_t q8_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     ggml_cuda_pool_alloc<char> src1_q8_pool;
-    char * src1_q8_1;
+    char * src1_q8_1 = nullptr;
+    bool q8_ready = false;
     if (retain_q8) {
         ctx.reserve_exact_q8(q8_bytes);
         src1_q8_1 = (char *) ctx.exact_q8[ctx.curr_stream_no]->ptr;
+    } else if (ctx.q8_reuse_active && ctx.curr_stream_no == 0 && q8_bytes <= ctx.Q8_REUSE_CAP && ctx.q8_reuse[0].buf &&
+               src1->buffer && ggml_backend_buffer_get_usage(src1->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        auto * victim = &ctx.q8_reuse[0];
+        for (auto & s : ctx.q8_reuse) {
+            if (s.valid && s.src == src1->data && s.bytes == q8_bytes &&
+                    s.ne[0] == ne10 && s.ne[1] == ne11 && s.ne[2] == ne12 && s.ne[3] == ne13 &&
+                    s.nb[0] == nb10 && s.nb[1] == nb11 && s.nb[2] == nb12 && s.nb[3] == nb13) {
+                victim = &s;
+                q8_ready = true;
+                break;
+            }
+            if (!s.valid ? (victim->valid || s.stamp < victim->stamp) : (victim->valid && s.stamp < victim->stamp)) {
+                victim = &s;
+            }
+        }
+        victim->stamp = ++ctx.q8_reuse_clock;
+        src1_q8_1 = (char *) victim->buf;
+        if (q8_ready) {
+            ctx.q8_reuse_hits++;
+        } else {
+            ctx.q8_reuse_misses++;
+            victim->valid = true;
+            victim->src = src1->data;
+            victim->bytes = q8_bytes;
+            victim->src_bytes = ggml_nbytes(src1);
+            victim->ne[0] = ne10; victim->ne[1] = ne11; victim->ne[2] = ne12; victim->ne[3] = ne13;
+            victim->nb[0] = nb10; victim->nb[1] = nb11; victim->nb[2] = nb12; victim->nb[3] = nb13;
+        }
     } else {
         src1_q8_1 = src1_q8_pool.alloc(ctx.pool(), q8_bytes);
     }
-    {
+    if (!q8_ready) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        // GGML_CUDA_DUP_QUANT=1 (measurement only): quantize twice, same bytes, to price one quantize launch
+        static const bool dup_quant = [] { const char * e = getenv("GGML_CUDA_DUP_QUANT"); return e && atoi(e) != 0; }();
+        if (dup_quant) {
+            quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;

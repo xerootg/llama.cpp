@@ -874,6 +874,23 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+// LLAMA_LOGITS_FNV=1 (debug): log an FNV-1a hash of every decode's last logits row, to compare builds bit for bit.
+static ggml_tensor * g_dbg_logits = nullptr;
+static int64_t      g_dbg_logits_row = 0;
+static void llama_dbg_logits_hash() {
+    static const bool on = getenv("LLAMA_LOGITS_FNV") != nullptr;
+    if (!on || !g_dbg_logits) { return; }
+    static int64_t n_calls = 0;
+    static uint64_t chain = 1469598103934665603ULL;
+    const int64_t n = g_dbg_logits->ne[0];
+    std::vector<uint8_t> buf(n * sizeof(float));
+    ggml_backend_tensor_get(g_dbg_logits, buf.data(), g_dbg_logits_row * g_dbg_logits->nb[1], buf.size());
+    uint64_t h = 1469598103934665603ULL;
+    for (uint8_t b : buf) { h = (h ^ b) * 1099511628211ULL; chain = (chain ^ b) * 1099511628211ULL; }
+    fprintf(stderr, "LOGITS_FNV %lld %016llx chain %016llx\n", (long long) n_calls++, (unsigned long long) h, (unsigned long long) chain);
+    g_dbg_logits = nullptr;
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -2049,6 +2066,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
+        }
+
+        static const bool dbg_logits_fnv = getenv("LLAMA_LOGITS_FNV") != nullptr;
+        if (dbg_logits_fnv && t_logits && n_outputs > 0) {
+            ggml_backend_sched_synchronize(sched.get());
+            g_dbg_logits = t_logits;
+            g_dbg_logits_row = n_outputs - 1;
+            llama_dbg_logits_hash();
         }
 
         // extract logits
