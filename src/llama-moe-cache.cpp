@@ -2447,6 +2447,12 @@ struct llama_moe_cache::impl {
     const bool remote_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_COLS"); return e && strcmp(e, "1") == 0; }();
     bool     remote_cols_resident = true;     // LLAMA_EXPERT_STORE_REMOTE_OFFLOAD=0: only non-resident experts go remote
     uint32_t remote_nd_magic = remote_client::ND_MAGIC; // patch 0067: ND_MAGIC_MOE under GGML_CUDA_BATCH_INVARIANT=1
+    // single-token offload (LLAMA_EXPERT_STORE_REMOTE_SINGLE=<n>): a single-token decode also sends up to n of the
+    // layer's selected experts that a usable box holds and the bank holds too, so the GPU skips their reads (the early
+    // matmul sees the zero record) and the box computes the rows; a row that misses the deadline is computed by the
+    // late matmul from the bank, so the output never depends on the network. The boxes speak the window-nd wire
+    // (f53s) with ntok=1; the row order follows the engine's kernel like the batched tier (remote_nd_magic).
+    const int remote_single_offload = [] { const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_SINGLE"); return e ? std::max(0, atoi(e)) : 0; }();
     std::vector<int> remote_box_rows;         // per box: pairs per layer at most
     // LLAMA_EXPERT_STORE_REMOTE_ADAPT=1: each box's pairs per layer adapt between 1 and its maximum: one more after 8
     // replies in a row that were complete when the real lookup came, one fewer after a reply it had to wait for longer
@@ -4165,7 +4171,7 @@ struct llama_moe_cache::impl {
                             LLAMA_LOG_INFO("%s: expert store: remote box %zu: tracing every request (SIGUSR1 or exit writes %s.%zu)\n", __func__,
                                 bx, rc->trace_path.c_str(), bx);
                         }
-                        rc->nd = remote_cols && split_cols;
+                        rc->nd = (remote_cols && split_cols) || remote_single_offload > 0;
                         if (!rc->start(remote_hosts[bx], (int) bx, (int) r_in, (int) r_out)) {
                             LLAMA_LOG_WARN("%s: expert store: remote box %zu: '%s' is not ipv4:port, remote experts off\n", __func__, bx, remote_hosts[bx].c_str());
                             remotes.clear();
@@ -4203,6 +4209,14 @@ struct llama_moe_cache::impl {
                         remote_slot.assign(remotes.size(), nullptr);
                         remote_usable.assign(remotes.size(), 0);
                         remote_split_box.assign((size_t) n_expert_used*4, -1);
+                        if (remote_single_offload > 0 && !remote_cols) {
+                            const char * bi = getenv("GGML_CUDA_BATCH_INVARIANT");
+                            if (bi != nullptr && strcmp(bi, "1") == 0) {
+                                remote_nd_magic = remote_client::ND_MAGIC_MOE; // patch 0054: width 1 runs the one-warp MoE kernel too
+                            }
+                            LLAMA_LOG_INFO("%s: expert store: remote experts: single-token offload of up to %d selected experts per layer (resident ones too), rows in the %s order\n", __func__,
+                                remote_single_offload, remote_nd_magic == remote_client::ND_MAGIC_MOE ? "one-warp MoE kernel" : "four-warp ncols_dst=1 kernel");
+                        }
                         if (remote_cols) {
                             if (!split_cols) {
                                 LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_COLS=1 needs LLAMA_EXPERT_STORE_SPLIT_COLS=1: the remote tier is the single-token one\n", __func__);
@@ -5108,8 +5122,8 @@ struct llama_moe_cache::impl {
                 any = any || remote_usable[bx];
             }
             if (any) {
-                auto box_of = [&](int32_t x) -> int {
-                    if (g.lru.slot_map[il][x] >= 0) {
+                auto box_of = [&](int32_t x, bool resident_too) -> int {
+                    if (g.lru.slot_map[il][x] >= 0 && !resident_too) {
                         return -1;
                     }
                     const int bx = (int) remote_box[(size_t) il*store.n_expert + x] - 1;
@@ -5119,7 +5133,7 @@ struct llama_moe_cache::impl {
                 for (size_t i = 0; i < n_ids; ++i) {
                     const int32_t x = ids_data[i];
                     const int32_t sl = g.lru.slot_map[il][x];
-                    if (box_of(x) >= 0) {
+                    if (box_of(x, false) >= 0) {
                         continue;
                     }
                     if (sl < 0 || (spec_ok() && g.spec_state[sl].load(std::memory_order_acquire) != 0)) {
@@ -5128,10 +5142,15 @@ struct llama_moe_cache::impl {
                 }
                 const size_t cap = std::min((size_t) remote_rows_max, n_local_miss < (size_t) split_late_max ? (size_t) split_late_max - n_local_miss : 0);
                 remote_local.clear();
-                size_t taken = 0;
+                size_t taken = 0, taken_resident = 0;
                 for (size_t i = 0; i < n_ids; ++i) {
                     const int32_t x = ids_data[i];
-                    const int bx = taken < cap ? box_of(x) : -1;
+                    int bx = taken < cap ? box_of(x, false) : -1;
+                    if (bx < 0 && taken < cap && remote_single_offload > 0 && taken_resident < (size_t) remote_single_offload && g.lru.slot_map[il][x] >= 0) {
+                        // single-token offload: a resident expert the box holds goes there instead of being read here
+                        bx = box_of(x, true);
+                        taken_resident += bx >= 0;
+                    }
                     if (bx >= 0) {
                         remote_split_box[i] = bx;
                         remote_cnt[bx]++;
@@ -5635,11 +5654,23 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int k = remote_cnt[bx];
-            s->hdr[0] = k;
             s->k = k;
             s->ntok = 1;
-            for (int r = 0; r < remote_client::KMAX; ++r) {
-                s->hdr[1 + r] = r < k ? il*(int32_t) store.n_expert + remote_ids[remote_off[bx] + r] : 0;
+            if (rc.nd) {
+                // the window-nd wire with one token: magic|k, ntok, seq, layer, (gid, 0) x KND
+                s->hdr[0] = (int32_t) (remote_nd_magic | (uint32_t) k);
+                s->hdr[1] = 1;
+                s->hdr[2] = (int32_t) rc.n_posts;
+                s->hdr[3] = il;
+                for (int r = 0; r < remote_client::KND; ++r) {
+                    s->hdr[4 + 2*r] = r < k ? il*(int32_t) store.n_expert + remote_ids[remote_off[bx] + r] : 0;
+                    s->hdr[5 + 2*r] = 0;
+                }
+            } else {
+                s->hdr[0] = k;
+                for (int r = 0; r < remote_client::KMAX; ++r) {
+                    s->hdr[1 + r] = r < k ? il*(int32_t) store.n_expert + remote_ids[remote_off[bx] + r] : 0;
+                }
             }
             s->tseq = -1;
             remote_trace_rec * t = nullptr;
@@ -5655,7 +5686,7 @@ struct llama_moe_cache::impl {
                 t->t_hook = remote_t_hook;
                 t->t_lock = t_lock;
                 s->tseq = q;
-                if (k < remote_client::KMAX) {
+                if (!rc.nd && k < remote_client::KMAX) {
                     s->hdr[remote_client::KMAX] = (int32_t) q;
                 }
                 remote_tr_cur[bx] = t;
