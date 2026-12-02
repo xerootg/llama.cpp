@@ -1989,7 +1989,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? (moe_split_bank ? moe_cache->get_experts_split(w) : moe_cache->get_experts(w)) : w, cur_mm, slots,
+        ggml_mul_mat_id_ext(ctx0, cached ? (moe_split_bank ? moe_cache->get_experts_split(w) : moe_cache->get_experts(w, ids->ne[1])) : w, cur_mm, slots,
             cached ? nullptr : w_s, cached ? nullptr : x_s); // build_moe_cache_slots does not cache scaled experts
 
     if (w->type == GGML_TYPE_NVFP4) {

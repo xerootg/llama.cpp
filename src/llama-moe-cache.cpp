@@ -569,16 +569,33 @@ struct io_pool {
         }
     }
 
+    void prepare_bank(size_t records, size_t record_size) {
+        const size_t pieces = chunk == 0 ? 1 : (record_size + chunk - 1)/chunk;
+        jobs.reserve(records*pieces);
+#if defined(LLAMA_HAVE_LIBURING)
+        bank_reader = std::make_unique<uring_reader>();
+        bank_reader->bank_todo.reserve(records*pieces);
+        bank_reader->bank_retry.reserve(uring_reader::depth);
+#endif
+    }
+
     // read all the jobs from fd, blocks until they are done; false if a read failed
-    bool run(int fd, const std::vector<job> & in) {
+    bool run(int fd, const std::vector<job> & in, bool bank = false) {
         if (in.empty()) {
             return true;
         }
 #if defined(LLAMA_HAVE_LIBURING)
         if (use_uring && in.front().swap_with == nullptr) {
-            thread_local uring_reader reader;
-            if (reader.ok) {
-                return reader.read_all(fd, in, chunk);
+            if (bank) {
+                GGML_ASSERT(bank_reader);
+                if (bank_reader->ok) {
+                    return bank_reader->read_all(fd, in, chunk, true);
+                }
+            } else {
+                thread_local uring_reader reader;
+                if (reader.ok) {
+                    return reader.read_all(fd, in, chunk);
+                }
             }
         }
 #endif
@@ -602,6 +619,8 @@ struct io_pool {
             cur_fd = fd;
             jobs.clear();
             for (const job & j : in) {
+                const size_t piece_count = chunk == 0 ? 1 : (j.len + chunk - 1)/chunk;
+                GGML_ASSERT(!bank || jobs.size() + piece_count <= jobs.capacity());
                 // swaps are memory bound, not latency bound: finer pieces put every thread on them
                 const size_t piece = j.swap_with != nullptr ? (size_t) 256*1024 : chunk;
                 if (piece == 0 || j.len <= piece) {
@@ -753,21 +772,29 @@ public:
             }
         }
 
+        struct pending { char * dst; size_t len; off_t off; };
+        std::vector<pending> bank_todo;
+        std::vector<size_t> bank_retry;
+
         // piece: records are submitted as SQEs of this many bytes (0 = whole). On the Spark's NVMe the size does not
         // matter; on the GH200's virtio disk one 6.6 MB request is served serially (1.0 vs 0.58 ms per layer fill),
         // so the records go out as 1 MiB pieces there as with the threads.
-        bool read_all(int fd, const std::vector<job> & in, size_t piece) {
-            struct pending { char * dst; size_t len; off_t off; };
-            std::vector<pending> todo;
-            todo.reserve(in.size());
+        bool read_all(int fd, const std::vector<job> & in, size_t piece, bool fixed = false) {
+            std::vector<pending> local_todo;
+            std::vector<size_t> local_retry;
+            auto & todo = fixed ? bank_todo : local_todo;
+            auto & retry = fixed ? bank_retry : local_retry;
+            todo.clear();
+            retry.clear();
+            if (!fixed) { todo.reserve(in.size()); }
             for (const job & j : in) {
                 const size_t step = piece == 0 ? j.len : piece;
                 for (size_t o = 0; o < j.len; o += step) {
+                    GGML_ASSERT(!fixed || todo.size() < todo.capacity());
                     todo.push_back({ (char *) j.dst + o, std::min(step, j.len - o), j.off + (off_t) o });
                 }
             }
             size_t next = 0, in_flight = 0;
-            std::vector<size_t> retry; // short or interrupted reads, resubmitted with what is left
             bool failed = false;
             while (!failed && (next < todo.size() || !retry.empty() || in_flight > 0)) {
                 while (in_flight < depth && (!retry.empty() || next < todo.size())) {
@@ -797,6 +824,7 @@ public:
                     const size_t i = (size_t) io_uring_cqe_get_data64(cqe);
                     const int res = cqe->res;
                     if (res == -EAGAIN || res == -EINTR) {
+                        GGML_ASSERT(!fixed || retry.size() < retry.capacity());
                         retry.push_back(i);
                     } else if (res <= 0) {
                         failed = true;
@@ -805,6 +833,7 @@ public:
                         todo[i].len -= (size_t) res;
                         todo[i].off += res;
                         if (todo[i].len > 0) {
+                            GGML_ASSERT(!fixed || retry.size() < retry.capacity());
                             retry.push_back(i);
                         }
                     }
@@ -827,6 +856,9 @@ public:
 #endif
 
 private:
+#if defined(LLAMA_HAVE_LIBURING)
+    std::unique_ptr<uring_reader> bank_reader;
+#endif
     size_t                    chunk = 0;
     std::vector<std::thread>  threads;
     std::mutex                mutex;
@@ -1710,19 +1742,29 @@ static unsigned long store_gpu_node_mask() {
 // page-aligned, populated host memory for the banks and the staging (O_DIRECT reads land here).
 // hbm_bytes > 0: the first hbm_bytes are bound to the GPU's HBM node (GH200), where the GPU reads them at HBM
 // speed through the same registered mapping; the allocation fails if that node cannot hold them.
-static void * store_region_alloc(size_t size, std::string & err, size_t hbm_bytes = 0) {
+static void * store_region_alloc(size_t size, std::string & err, size_t hbm_bytes = 0, int landing_fd = -1, size_t landing_off = 0) {
 #if defined(__linux__)
+    const size_t mapped_size = size;
     void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         err = strerror(errno);
         return nullptr;
+    }
+    if (landing_fd >= 0) {
+        if (mmap((char *) p + landing_off, size - landing_off, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_FIXED, landing_fd, 0) == MAP_FAILED) {
+            err = strerror(errno);
+            munmap(p, mapped_size);
+            return nullptr;
+        }
+        size = landing_off; // Only populate private resident pages; landing pages are shared by all groups.
     }
     const size_t page = (size_t) sysconf(_SC_PAGESIZE);
     hbm_bytes = std::min(size, (hbm_bytes + page - 1)/page*page);
     if (hbm_bytes > 0) {
         const unsigned long gmask = store_gpu_node_mask();
         if (gmask == 0) {
-            munmap(p, size);
+            munmap(p, mapped_size);
             err = "no CPU-less memory node for the HBM tier";
             return nullptr;
         }
@@ -1730,7 +1772,7 @@ static void * store_region_alloc(size_t size, std::string & err, size_t hbm_byte
         if (syscall(SYS_mbind, p, hbm_bytes, MPOL_BIND, &gmask, 8*sizeof(gmask) + 1, 0) != 0 ||
             madvise(p, hbm_bytes, MADV_POPULATE_WRITE) != 0) {
             err = std::string("binding ") + std::to_string(hbm_bytes/1024/1024) + " MiB to the HBM node failed: " + strerror(errno);
-            munmap(p, size);
+            munmap(p, mapped_size);
             return nullptr;
         }
     }
@@ -1760,6 +1802,8 @@ static void * store_region_alloc(size_t size, std::string & err, size_t hbm_byte
 #else
     GGML_UNUSED(size);
     GGML_UNUSED(hbm_bytes);
+    GGML_UNUSED(landing_fd);
+    GGML_UNUSED(landing_off);
     err = "needs Linux";
     return nullptr;
 #endif
@@ -1921,6 +1965,7 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
         size_t host_bytes = 0;
         int32_t n_slots = 0;
+        int32_t prefill_slots = 0;
         moe_cache_lru lru;
 
         // expert store: the banks are strided views into one host region of records
@@ -1940,6 +1985,7 @@ struct llama_moe_cache::impl {
 
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
+        ggml_tensor * prefill_map = nullptr;
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         // split expert GEMV (see split below): by expert, the slot of each selected expert complete at the early
         // lookup (the rest the zero record); by position j < split_late_max, the slot of the j-th miss (the rest the
@@ -1960,6 +2006,7 @@ struct llama_moe_cache::impl {
         int32_t il;
         int32_t ip;           // index of the bank
         ggml_tensor * cached; // view of the bank used in place of the host experts
+        ggml_tensor * cached_prefill = nullptr;
         ggml_tensor * cached_split = nullptr; // the same view with the zero record (slot n_slots) included, for the split GEMV
     };
 
@@ -1992,10 +2039,19 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> fills;
 
     // expert store state
+    struct landing_file {
+        int fd = -1;
+        ~landing_file() { if (fd >= 0) { close(fd); } }
+    } landing;
+    bool prefill_bank = false;
+    bool prefill_timing = false;
+    double pf_plan_ms = 0, pf_read_ms = 0, pf_upload_ms = 0;
+    size_t pf_layers = 0, pf_bytes = 0;
     bool use_store = false;
     expert_store store;
     std::unique_ptr<io_pool> pool;
     std::vector<io_pool::job> jobs;
+    std::vector<io_pool::job> bank_jobs;
     void * staging = nullptr;        // n_expert records, large batches are read here and uploaded from here
     size_t staging_size = 0;
     bool   staging_pinned = false;
@@ -2853,6 +2909,8 @@ struct llama_moe_cache::impl {
             if (getenv("LLAMA_EXPERT_STORE_VALVE_REGROW_S") != nullptr) {
                 valve_regrow_s = std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_VALVE_REGROW_S")));
             }
+            prefill_bank = getenv("LLAMA_EXPERT_STORE_PREFILL_BANK") && atoi(getenv("LLAMA_EXPERT_STORE_PREFILL_BANK")) == 1;
+            prefill_timing = getenv("LLAMA_EXPERT_STORE_PREFILL_TIMING") && atoi(getenv("LLAMA_EXPERT_STORE_PREFILL_TIMING")) == 1;
             const char * env_batch = getenv("LLAMA_EXPERT_STORE_MAX_BATCH");
             if (env_batch != nullptr && atoi(env_batch) > 0) {
                 max_batch_env = atoi(env_batch);
@@ -3096,6 +3154,25 @@ struct llama_moe_cache::impl {
             }
             return false;
         };
+        size_t landing_bytes = 0;
+        if (prefill_bank) {
+            for (group & g : groups) {
+                g.prefill_slots = g.ref[0]->ne[2];
+                landing_bytes = std::max(landing_bytes, GGML_PAD((size_t) g.prefill_slots*g.slot_stride + 512, (size_t) 4096));
+            }
+#if defined(__linux__)
+            landing.fd = (int) syscall(SYS_memfd_create, "moe-prefill-landing", 0);
+            if (landing.fd < 0 || ftruncate(landing.fd, landing_bytes) != 0) {
+                throw std::runtime_error("expert store: shared prefill landing allocation failed");
+            }
+#else
+            throw std::runtime_error("expert store: shared prefill landing requires Linux");
+#endif
+            bank_jobs.reserve(store.n_expert);
+            jobs.reserve(store.n_expert);
+            pool->prepare_bank(store.n_expert, store.max_record);
+            LLAMA_LOG_INFO("prefill bank: %.2f MiB shared landing replaces staging; decode cache budget unchanged\n", landing_bytes/1048576.0);
+        }
         size_t n_tensors_host = 0;
         for (group & g : groups) {
             const device & d = devices[g.id];
@@ -3105,6 +3182,9 @@ struct llama_moe_cache::impl {
             const int32_t max_slots = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
+            }
+            if (prefill_bank && g.n_slots < n_expert_used) {
+                throw std::runtime_error("expert store: cache budget too small for prefill bank group");
             }
             if (g.n_slots < n_expert_used) {
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
@@ -3151,11 +3231,11 @@ struct llama_moe_cache::impl {
             if (&g == &groups.front()) {
                 store_cpus_log();
             }
-            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
+            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()*(prefill_bank ? 2 : 1));
             if (split_req && use_store) {
                 n_tensors[g.id] += g.ref.size()*g.layers.size(); // the views with the zero record included
             }
-            n_tensors_host  += g.layers.size();
+            n_tensors_host  += g.layers.size()*(prefill_bank ? 2 : 1);
             if (split_req && use_store) {
                 n_tensors_host += 3*g.layers.size() + 2; // early, late and merge maps, the zero record's slot, the iota
                 for (int32_t il : g.layers) {
@@ -3198,10 +3278,11 @@ struct llama_moe_cache::impl {
             ggml_context * ctx = devices[g.id].ctx.get();
             if (use_store) {
                 // one region of records; each expert tensor's bank is a view with the record as its expert stride
-                g.region_size = alloc_size(g, g.n_slots);
+                const size_t landing_off = alloc_size(g, g.n_slots);
+                g.region_size = landing_off + (prefill_bank ? landing_bytes : 0);
                 if (!model.no_alloc()) {
                     std::string err;
-                    g.region = store_region_alloc(g.region_size, err, (size_t) g.lru.n_hbm*g.slot_stride);
+                    g.region = store_region_alloc(g.region_size, err, (size_t) g.lru.n_hbm*g.slot_stride, landing.fd, landing_off);
                     if (g.region == nullptr) {
                         throw std::runtime_error("expert store: failed to allocate " + std::to_string(g.region_size/1024/1024) + " MiB of host cache: " + err);
                     }
@@ -3211,10 +3292,13 @@ struct llama_moe_cache::impl {
                     ggml_backend_buffer_t region_buf = nullptr;
                     const char * env_gpu = getenv("LLAMA_EXPERT_STORE_GPU");
                     if (gpu_reg != nullptr && !(env_gpu != nullptr && env_gpu[0] == '0')) {
-                        auto * bank_from_ptr = (ggml_backend_buffer_t (*)(void *, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_host_bank_buffer_from_ptr");
+                        auto * bank_from_ptr = (ggml_backend_buffer_t (*)(void *, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, prefill_bank ? "ggml_backend_cuda_prefill_bank_buffer_from_ptr" : "ggml_backend_cuda_host_bank_buffer_from_ptr");
                         if (bank_from_ptr != nullptr) {
                             region_buf = bank_from_ptr(g.region, g.region_size);
                         }
+                    }
+                    if (prefill_bank && region_buf == nullptr) {
+                        GGML_ABORT("prefill bank: memfd alias registration unavailable; refusing CPU fallback");
                     }
                     if (g.byte_stride && region_buf == nullptr) {
                         throw std::runtime_error("expert store: byte stride requires CUDA host bank registration; retry with LLAMA_EXPERT_STORE_BYTE_STRIDE=0");
@@ -3228,9 +3312,9 @@ struct llama_moe_cache::impl {
                 }
                 for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                     const ggml_tensor * t = g.ref[ip];
-                    ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 1);
+                    ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 1 + g.prefill_slots);
                     bank->nb[2] = g.slot_stride;
-                    bank->nb[3] = g.slot_stride*(size_t) (g.n_slots + 1);
+                    bank->nb[3] = g.slot_stride*(size_t) (g.n_slots + 1 + g.prefill_slots);
                     if (g.region != nullptr) {
                         bank->data   = (char *) g.region + g.part_off[ip];
                         bank->buffer = g.region_buf.get();
@@ -3238,7 +3322,10 @@ struct llama_moe_cache::impl {
                     ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                     g.banks.push_back(bank);
                 }
-                devices[g.id].buf_size += g.region_size;
+                devices[g.id].buf_size += landing_off;
+                if (prefill_bank && ig == 0) {
+                    devices[g.id].buf_size += landing_bytes;
+                }
             } else {
                 for (const ggml_tensor * t : g.ref) {
                     ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 1);
@@ -3259,6 +3346,14 @@ struct llama_moe_cache::impl {
                         ggml_backend_view_init(cached);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
+                    if (prefill_bank) {
+                        ggml_tensor * pf = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + 1 + g.prefill_slots, bank->nb[1], bank->nb[2], 0);
+                        ggml_format_name(pf, "moe_cache_prefill.%s", l.experts[ip]->name);
+                        if (g.region != nullptr) {
+                            ggml_backend_view_init(pf);
+                        }
+                        bindings[l.experts[ip]].cached_prefill = pf;
+                    }
                     if (split_req && use_store && g.region != nullptr) {
                         ggml_tensor * cached_split = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + 1, bank->nb[1], bank->nb[2], 0);
                         ggml_format_name(cached_split, "moe_cache_split.%s", l.experts[ip]->name);
@@ -3275,6 +3370,12 @@ struct llama_moe_cache::impl {
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = il;
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
+                if (prefill_bank) {
+                    l.prefill_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    ggml_format_name(l.prefill_map, "moe_cache.prefill_map-%d", il);
+                    layer_of[l.prefill_map] = il;
+                    buf_host_size += GGML_PAD(ggml_nbytes(l.prefill_map), alignment_host);
+                }
                 if (split_req && use_store) {
                     ggml_tensor ** maps[3] = { &l.early_map, &l.late_map, &l.merge_map };
                     const char * names[3] = { "early", "late", "merge" };
@@ -3574,6 +3675,9 @@ struct llama_moe_cache::impl {
                 throw std::runtime_error("expert store: the CPU backend has no graph hook (ggml-cpu is missing patch 0003)");
             }
             set_hook(&impl::graph_hook, this);
+            if (prefill_bank && !slots_on_gpu) {
+                throw std::runtime_error("expert store: PREFILL_BANK requires CUDA registered banks and GPU slot maps");
+            }
             if (!slots_on_gpu && std::any_of(groups.begin(), groups.end(), [](const group & g) { return g.byte_stride; })) {
                 throw std::runtime_error("expert store: byte stride requires GPU slot maps; retry with LLAMA_EXPERT_STORE_BYTE_STRIDE=0");
             }
@@ -3673,8 +3777,11 @@ struct llama_moe_cache::impl {
             // than mid-run on the first prompt, when the box may have no room left for 6.7 GB (on the Spark that
             // allocation pushed the node into reclaim thrash for 40 minutes). Lazy only when the cache serves the
             // ubatch (LLAMA_EXPERT_STORE_MAX_BATCH raised) and the staging is a fallback.
-            if (max_batch <= 32 && !ensure_staging()) {
+            if (!prefill_bank && max_batch <= 32 && !ensure_staging()) {
                 throw std::runtime_error("expert store: failed to allocate the prefill staging");
+            }
+            if (prefill_bank) {
+                LLAMA_LOG_INFO("prefill bank enabled: batches over 32 tokens use resident records and shared landing slots; replaced staging %.2f MiB\n", staging_size/1048576.0);
             }
             if (!snapshot_path.empty()) {
                 snapshot_restore();
@@ -3706,6 +3813,7 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        prefill_reset();
         log_stats();
         if (remote_dma_fd >= 0) {
             close(remote_dma_fd);
@@ -3725,6 +3833,9 @@ struct llama_moe_cache::impl {
                 }
             }
             snapshot_save("exit");
+            filler.wait();
+            spec.reset();
+            pool.reset();
             if (slots_on_gpu) {
                 buf_host.reset(); // unregisters
                 store_region_free(slot_map_mem, slot_map_mem_size);
@@ -3763,6 +3874,10 @@ struct llama_moe_cache::impl {
         // split GEMV's early lookup leaves its misses' reads in flight on the fill thread until the late lookup
         std::lock_guard<std::recursive_mutex> lock(self->lru_mutex);
         self->protect_layer(it->second, ids, (size_t) n_ids);
+        if (slot_map == self->layers[it->second].prefill_map) {
+            self->fill_bank(it->second, ids, (size_t) n_ids);
+            return;
+        }
         if (!self->map_kind.empty()) {
             // the split GEMV: the early lookup (early map) plans and starts the reads, the real one (late map) waits
             const auto mk = self->map_kind.find(slot_map);
@@ -3879,6 +3994,57 @@ struct llama_moe_cache::impl {
         la_il = nl;
         n_la_posts++;
         n_la_records += fills.size();
+    }
+
+    static double elapsed_ms(std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    }
+
+    void fill_bank(int32_t il, const int32_t * selected, size_t n) {
+        const auto t0 = std::chrono::steady_clock::now();
+        lock_memory_once();
+        la_finish();
+        prediction_discard();
+        layer & l = layers[il];
+        group & g = groups[l.ig];
+        const auto * e = store.find(il);
+        auto * map = (int32_t *) l.prefill_map->data;
+        std::fill(map, map + store.n_expert, g.n_slots);
+        bank_jobs.clear();
+        size_t hits = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t x = selected[i];
+            GGML_ASSERT(x >= 0 && x < (int32_t) store.n_expert);
+            if (map[x] != g.n_slots) {
+                continue;
+            }
+            const int32_t resident = g.lru.slot_map[il][x];
+            if (resident >= 0) {
+                map[x] = resident;
+                hits++;
+            } else {
+                // The zero record at n_slots stays untouched for split decode.
+                map[x] = g.n_slots + 1 + x;
+                GGML_ASSERT(bank_jobs.size() < bank_jobs.capacity());
+                bank_jobs.push_back({ (char *) g.region + (size_t) map[x]*g.slot_stride, g.record_size, (off_t) e->offset(x) });
+            }
+        }
+        const double plan = elapsed_ms(t0);
+        const auto tr = std::chrono::steady_clock::now();
+        if (!pool->run(store.fd, bank_jobs, true)) {
+            GGML_ABORT("expert store: bank prefill read failed: %s", strerror(errno));
+        }
+        const double reads = elapsed_ms(tr);
+        store_prefill_bytes += bank_jobs.size()*g.record_size;
+        if (prefill_timing) {
+            pf_plan_ms += plan;
+            pf_read_ms += reads;
+            pf_bytes += bank_jobs.size()*g.record_size;
+            pf_layers++;
+        }
+        if (prefill_timing) {
+            LLAMA_LOG_INFO("prefill layer %d bank: plan %.3f ms read %.3f ms copy 0 ms upload 0 ms hits %zu misses %zu\n", il, plan, reads, hits, bank_jobs.size());
+        }
     }
 
     void fill_decode(int32_t il, const int32_t * ids_data, size_t n_ids) {
@@ -5162,20 +5328,36 @@ struct llama_moe_cache::impl {
         if (prefill.il != b.il || prefill.ids != ids) {
             // the uploads of the previous layer may still be reading the staging
             ggml_backend_synchronize(backend);
+            const auto tp = std::chrono::steady_clock::now();
             jobs.clear();
             for (int64_t x = 0; x < n_expert; ++x) {
                 if (used[x]) {
+                    GGML_ASSERT(!prefill_bank || jobs.size() < jobs.capacity());
                     jobs.push_back({ (char *) staging + (size_t) x*rec, rec, (off_t) (e->offset((size_t) x)) });
                 }
             }
-            if (!pool->run(store.fd, jobs)) {
+            const double plan = elapsed_ms(tp);
+            const auto tr = std::chrono::steady_clock::now();
+            if (!pool->run(store.fd, jobs, prefill_bank)) {
                 GGML_ABORT("expert store: read failed for layer %d: %s", b.il, strerror(errno));
+            }
+            const double reads = elapsed_ms(tr);
+            pf_plan_ms += plan;
+            pf_read_ms += reads;
+            pf_bytes += jobs.size()*rec;
+            pf_layers++;
+            if (prefill_timing) {
+                LLAMA_LOG_INFO("prefill layer %d staged: plan %.3f ms read %.3f ms copy 0 ms\n", b.il, plan, reads);
             }
             store_prefill_bytes += jobs.size()*rec;
             prefill.il  = b.il;
             prefill.ids = ids;
         }
 
+        if (prefill_timing) {
+            ggml_backend_synchronize(backend);
+        }
+        const auto tu = std::chrono::steady_clock::now();
         const size_t moff  = g.part_off[b.ip];
         const size_t msize = w->nb[2];
         static const std::vector<uint8_t> zeros(512, 0);
@@ -5189,10 +5371,31 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set_async(backend, dst, zeros.data(), (size_t) (x + 1)*msize, std::min<size_t>(msize, zeros.size()));
             }
         }
+        if (prefill_timing) {
+            ggml_backend_synchronize(backend);
+            const double upload = elapsed_ms(tu);
+            pf_upload_ms += upload;
+            LLAMA_LOG_INFO("prefill layer %d part %d upload %.3f ms\n", b.il, b.ip, upload);
+        }
         return true;
     }
 
     void prefill_reset() {
+        if (prefill_timing && gpu_backend) {
+            ggml_backend_synchronize(gpu_backend);
+        }
+        double mmid_ms = -1;
+        if (prefill_timing && gpu_reg) {
+            auto * read_ms = (double (*)()) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_prefill_mmid_ms");
+            if (read_ms) {
+                mmid_ms = read_ms();
+            }
+        }
+        if (prefill_timing && pf_layers) {
+            LLAMA_LOG_INFO("prefill pass: mode %s layers %zu plan %.3f ms read %.3f ms copy 0 ms upload %.3f ms bytes %zu MUL_MAT_ID %.3f ms\n", prefill_bank ? "bank" : "staged", pf_layers, pf_plan_ms, pf_read_ms, pf_upload_ms, pf_bytes, mmid_ms);
+        }
+        pf_layers = pf_bytes = 0;
+        pf_plan_ms = pf_read_ms = pf_upload_ms = 0;
         prefill.il  = -1;
         prefill.ids = nullptr;
     }
@@ -5203,6 +5406,9 @@ struct llama_moe_cache::impl {
         }
         const layer & l = layers[il];
 
+        if (prefill_bank && n_tokens > 32) {
+            return l.prefill_map;
+        }
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
         if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
             return nullptr;
@@ -5210,9 +5416,12 @@ struct llama_moe_cache::impl {
         return l.slot_map;
     }
 
-    ggml_tensor * get_experts(const ggml_tensor * w) const {
+    ggml_tensor * get_experts(const ggml_tensor * w, int64_t n_tokens) const {
         const auto it = bindings.find(w);
-        return it != bindings.end() ? it->second.cached : nullptr;
+        if (it == bindings.end()) {
+            return nullptr;
+        }
+        return prefill_bank && n_tokens > 32 ? it->second.cached_prefill : it->second.cached;
     }
 
     ggml_tensor * get_experts_split(const ggml_tensor * w) const {
@@ -5408,8 +5617,8 @@ ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_
     return pimpl->get_slot_map(il, n_tokens, n_expert_used);
 }
 
-ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
-    return pimpl->get_experts(w);
+ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int64_t n_tokens) const {
+    return pimpl->get_experts(w, n_tokens);
 }
 
 bool llama_moe_cache::prefetch_enabled() const {
