@@ -4171,7 +4171,10 @@ struct llama_moe_cache::impl {
                             LLAMA_LOG_INFO("%s: expert store: remote box %zu: tracing every request (SIGUSR1 or exit writes %s.%zu)\n", __func__,
                                 bx, rc->trace_path.c_str(), bx);
                         }
-                        rc->nd = (remote_cols && split_cols) || remote_single_offload > 0;
+                        // LLAMA_EXPERT_STORE_REMOTE_WIRE=old: the 17-int single-token header (k3x/g53x servers) even for the
+                        // single-token offload; those servers answer in the four-warp ncols_dst=1 order only
+                        rc->nd = ((remote_cols && split_cols) || remote_single_offload > 0) &&
+                                 !(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE"), "old") == 0);
                         if (!rc->start(remote_hosts[bx], (int) bx, (int) r_in, (int) r_out)) {
                             LLAMA_LOG_WARN("%s: expert store: remote box %zu: '%s' is not ipv4:port, remote experts off\n", __func__, bx, remote_hosts[bx].c_str());
                             remotes.clear();
