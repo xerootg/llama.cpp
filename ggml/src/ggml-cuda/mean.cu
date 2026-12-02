@@ -29,7 +29,7 @@ void ggml_cuda_op_mean(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStreamCaptureStatus iscapturing;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &iscapturing));
 #endif // USE_CUDA_GRAPH
-    if ((nrows == 1) &&
+    if ((nrows == 1) && !ggml_cuda_batch_invariant() &&
 #ifdef USE_CUDA_GRAPH
             // Determine if CUDA graphs are effectively disabled for this context
             // (no graph instance exists and we're not capturing, OR graphs are explicitly enabled)
@@ -66,7 +66,7 @@ void ggml_cuda_op_mean(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // Heuristic for block size selection to optimize occupancy.
     // See discussion in: https://github.com/ggml-org/llama.cpp/pull/15132
     dim3 block_dims;
-    if ((nrows / nsm) < 2) {
+    if (!ggml_cuda_batch_invariant() && (nrows / nsm) < 2) { // patch 0054: block size from the row width only
         block_dims = dim3(512, 1, 1);
     } else {
         block_dims = dim3(ncols < 1024 ? 32 : 128, 1, 1);

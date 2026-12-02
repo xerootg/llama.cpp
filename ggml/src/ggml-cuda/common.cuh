@@ -29,6 +29,18 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <cstring>
+
+// kimi-k3-spark patch 0054: GGML_CUDA_BATCH_INVARIANT=1 (exact value, read once, inert when unset) makes every op on
+// the decode path compute each token's bytes the same way whatever else shares the batch: kernel choice and reduction
+// order no longer depend on the number of tokens/sequences in the ubatch or on the batch's longest KV stream.
+static inline bool ggml_cuda_batch_invariant() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_BATCH_INVARIANT");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
 
 #if defined(GGML_USE_HIP)
 #include "vendors/hip.h"

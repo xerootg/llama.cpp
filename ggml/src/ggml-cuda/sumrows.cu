@@ -22,7 +22,8 @@ void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int 
     }
     const dim3 block_nums(nrows, 1, 1);
     // Keep the singleton reduction tree, including for strided rows.
-    if ((nrows > 1 && sum_rows_exact_cols()) || (nrows / nsm) < 2) {
+    // patch 0054: batch invariance, the block size (and with it the reduction tree) depends on the row width only
+    if (!ggml_cuda_batch_invariant() && ((nrows > 1 && sum_rows_exact_cols()) || (nrows / nsm) < 2)) {
         const dim3 block_dims(512, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
         ggml_cuda_kernel_launch(reduce_rows_f32</*norm=*/false>, launch_params, x, dst, ncols);
@@ -57,7 +58,8 @@ void ggml_cuda_op_sum_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int nsm = ggml_cuda_info().devices[id].nsm;
     dim3 block_dims;
     // Keep the singleton reduction tree, including for strided rows.
-    if ((nrows > 1 && sum_rows_exact_cols()) || (nrows / nsm) < 2) {
+    // patch 0054: batch invariance, the block size (and with it the reduction tree) depends on the row width only
+    if (!ggml_cuda_batch_invariant() && ((nrows > 1 && sum_rows_exact_cols()) || (nrows / nsm) < 2)) {
         // Increase num threads to 512 for small nrows to better hide the latency
         block_dims = dim3(512, 1, 1);
     } else {

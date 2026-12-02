@@ -3423,6 +3423,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // patch 0054: batch invariance. The float vector kernel's reduction depends on K only, keep every width up to
+    // MMVF_MAX_BATCH_SIZE on it instead of switching to MMF/cuBLAS (TF32 tensor cores) at 3-4 columns.
+    if (ggml_cuda_batch_invariant() && ne11 <= MMVF_MAX_BATCH_SIZE &&
+            ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, 1, /*mul_mat_id =*/ false)) {
+        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 

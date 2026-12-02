@@ -139,6 +139,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
         return ggml_cuda_should_fuse_mul_mat_vec_f(&one, gate);
     }
 
+    // patch 0054: the vector-kernel fusions only exist for one column, a batch computes the unfused ops
+    if (ggml_cuda_batch_invariant()) {
+        return false;
+    }
+
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -194,6 +199,12 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return ggml_cuda_should_fuse_mul_mat_vec_q(&one);
     }
 
+    // patch 0054: dense (MUL_MAT) fusions only exist for one column; MUL_MAT_ID fusions run the per-token MoE kernel
+    // at every width and stay
+    if (ggml_cuda_batch_invariant() && tensor->op == GGML_OP_MUL_MAT) {
+        return false;
+    }
+
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -229,6 +240,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (ggml_cuda_fusion_class_disabled(ggml_cuda_fusion_class::shared_expert)) { return false; }
+    // patch 0054: the shared expert computes as a plain dense matvec at every width
+    if (ggml_cuda_batch_invariant()) { return false; }
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
         return false;
     }
