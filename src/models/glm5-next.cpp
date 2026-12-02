@@ -1119,7 +1119,9 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
     cb(sel, "kq_mask_dsa", il);
 
-    ggml_tensor * out = nullptr;
+    // q_use [kv_lora_rank, n_head, n_tps*ns] and sel_use [n_kv, n_tps, 1, ns]: one row block per viewed stream
+    ggml_tensor * q_use   = q_absorbed;
+    ggml_tensor * sel_use = sel;
     if (inp_kpool->stream_pad != nullptr) {
         // patch 0058: the KV view spans the streams [s0, s1] and some of them are not in this ubatch. Give the attention
         // one query row per viewed stream (a hole repeats the first sequence's rows), then keep only the real rows.
@@ -1138,10 +1140,49 @@ llama_model_glm5_next::graph::build_dsa_layer(
         sel_pad = ggml_cast(ctx0, sel_pad, sel->type);
         sel_pad = ggml_reshape_4d(ctx0, sel_pad, sel->ne[0], n_tps, 1, ns);
 
-        out = build_attn_mha(q_pad, k, v, sel_pad, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
-        out = ggml_get_rows(ctx0, out, inp_kpool->stream_unpad);
+        q_use   = q_pad;
+        sel_use = sel_pad;
+    }
+
+    ggml_tensor * out = nullptr;
+    if (cparams.exact_verify && sel_use->ne[1] > 1) {
+        // patch 0070: exact verification. This ubatch holds n_tps tokens per sequence (the sampled token and its draft
+        // tokens). One attention call with n_tps queries per stream takes kernels whose arithmetic follows the number
+        // of queries; the batch-invariant decode path (patch 0054/0056) needs one query per stream. So run one
+        // attention call per token index, each with one query per viewed stream: token t reads the same query, the
+        // same selection (its own causal mask hides the cells of the later tokens, which are already in the cache)
+        // and the same cells in the same order as the decode step that would have produced it alone.
+        const int64_t ns    = k->ne[3];
+        const int64_t n_tps = sel_use->ne[1];
+        GGML_ASSERT(sel_use->ne[2] == 1 && sel_use->ne[3] == ns && q_use->ne[2] == n_tps*ns);
+
+        ggml_tensor * q4 = ggml_cont(ctx0, q_use);
+        q4 = ggml_reshape_4d(ctx0, q4, q_use->ne[0], q_use->ne[1], n_tps, ns);
+
+        for (int64_t t = 0; t < n_tps; ++t) {
+            ggml_tensor * q_t = ggml_view_4d(ctx0, q4, q4->ne[0], q4->ne[1], 1, ns,
+                    q4->nb[1], q4->nb[2], q4->nb[3], t*q4->nb[2]);
+            q_t = ggml_cont(ctx0, q_t);
+            q_t = ggml_reshape_3d(ctx0, q_t, q4->ne[0], q4->ne[1], ns);
+
+            ggml_tensor * sel_t = ggml_view_4d(ctx0, sel_use, sel_use->ne[0], 1, 1, ns,
+                    sel_use->nb[1], sel_use->nb[2], sel_use->nb[3], t*sel_use->nb[1]);
+            sel_t = ggml_cont(ctx0, sel_t);
+
+            ggml_tensor * out_t = build_attn_mha(q_t, k, v, sel_t, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+            GGML_ASSERT(out_t->ne[1] == ns);
+            out_t = ggml_reshape_3d(ctx0, out_t, out_t->ne[0], 1, ns);
+
+            out = out == nullptr ? out_t : ggml_concat(ctx0, out, out_t, 1);
+        }
+
+        // [d, n_tps, ns] -> one column per (stream, token), the layout of the single call
+        out = ggml_reshape_2d(ctx0, out, out->ne[0], n_tps*ns);
     } else {
-        out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+        out = build_attn_mha(q_use, k, v, sel_use, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    }
+    if (inp_kpool->stream_pad != nullptr) {
+        out = ggml_get_rows(ctx0, out, inp_kpool->stream_unpad);
     }
     cb(out, "kqv_out", il);
 

@@ -1542,6 +1542,9 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // kimi-k3-spark patch 0070: this context has sent a lookup through the host-bank hook (ggml_cuda_host_bank_owner_check)
+    bool host_bank_user = false;
+
     struct exact_arena { void * ptr; size_t size; exact_arena * previous; };
     exact_arena * exact_scratch[GGML_CUDA_MAX_STREAMS] = {};
     // GGML_CUDA_Q8_REUSE=1: MMVQ activations quantized to q8_1 are kept in a few retained slots during one

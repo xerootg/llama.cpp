@@ -417,7 +417,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+
+                // kimi-k3-spark patch 0070: coupled drafting, the token the target's sampler picks on these logits
+                // (grammar after sampling, as the verifier samples, so the random draws line up)
+                auto * smpl_cpl = dparams.at(seq_id).result_q ? nullptr : dparams.at(seq_id).smpl_cpl;
+                if (smpl_cpl) {
+                    id = common_sampler_sample(smpl_cpl, ctx_dft, i_batch - 1, false);
+                }
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
@@ -428,6 +435,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 common_sampler_accept(smpl, id, true);
+                if (smpl_cpl) {
+                    common_sampler_accept(smpl_cpl, id, true);
+                }
 
                 auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
@@ -2364,7 +2374,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+
+                // kimi-k3-spark patch 0070: coupled drafting, the token the target's sampler picks on these logits
+                // (grammar after sampling, as the verifier samples, so the random draws line up)
+                auto * smpl_cpl = dparams.at(seq_id).result_q ? nullptr : dparams.at(seq_id).smpl_cpl;
+                if (smpl_cpl) {
+                    id = common_sampler_sample(smpl_cpl, ctx_dft, i_last[seq_id], false);
+                }
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
@@ -2375,6 +2392,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 common_sampler_accept(smpl, id, true);
+                if (smpl_cpl) {
+                    common_sampler_accept(smpl_cpl, id, true);
+                }
 
                 auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
@@ -2385,7 +2405,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                // kimi-k3-spark patch 0070: also stop at the caller's limit for this step (the caller truncates to it anyway)
+                if (params.n_max <= (int) result.size() ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;

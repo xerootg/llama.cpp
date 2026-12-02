@@ -79,6 +79,14 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // kimi-k3-spark patch 0070: coupled drafting (draft-simple and draft-mtp). A copy of the target's sampler in the
+    // state from which the target will sample the first draft position (owned by the caller, advanced by the
+    // drafter). When set, every draft token is sampled with it from the drafter's logits: the target's own chain
+    // and the random draws the target will use, so the verifier's sample-and-match accepts a draft token whenever
+    // both distributions put the same draw on the same token. The drafter's own sampler still supplies the
+    // confidence for p_min. Not combined with result_q.
+    struct common_sampler * smpl_cpl = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

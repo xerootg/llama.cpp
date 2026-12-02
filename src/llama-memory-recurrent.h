@@ -97,6 +97,14 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
+    // kimi-k3-spark patch 0070: per-seq number of snapshot planes that the last ubatch of the sequence wrote, i.e. how
+    // many tokens seq_rm may roll back. A ubatch with n tokens of a sequence writes the states 0 .. min(n, 1 + n_rs_seq) - 1
+    // tokens back; older planes keep what an earlier ubatch left there. Upstream relies on the batch split alone
+    // ([TAG_RECURRENT_ROLLBACK_SPLITS]); the count makes a rollback into a stale plane fail instead of corrupting the state.
+    std::vector<uint32_t> rs_valid;
+
+    void set_rs_valid(const llama_ubatch & ubatch);
+
     // computed before each graph build
     uint32_t n = 0;
 
