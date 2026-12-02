@@ -58,6 +58,11 @@
 
 namespace {
 
+static bool store_hook_lean() {
+    static const bool enabled = [] { const char * e = getenv("LLAMA_EXPERT_STORE_HOOK_LEAN"); return e != nullptr && strcmp(e, "1") == 0; }();
+    return enabled;
+}
+
 // kimi-k3-spark patch 0003: LLAMA_EXPERT_STORE_CPUS=<cpu list, e.g. 0-9 or 0,2,4-7>: the store's I/O workers, the
 // speculative reader, the fill thread and the CUDA host-bank poller (its own copy of this parser, in ggml-cuda.cu)
 // run on these CPUs. The GB10 has 10 X925 and 10 A725 cores and the scheduler is free to put a reader on a little
@@ -2030,9 +2035,16 @@ struct llama_moe_cache::impl {
         std::atomic<bool>        failed{false};
         bool                     stop = false;
         io_pool *                pool = nullptr;
+        bool                     lean = false;
+        bool                     hook_stats = false;
+        std::chrono::steady_clock::time_point queued_at{};
+        uint64_t                 dispatch_ns = 0, dispatches = 0; // fill thread only, read after join
 
         void start_thread(io_pool * p) {
             pool = p;
+            lean = store_hook_lean();
+            const char * e = getenv("LLAMA_EXPERT_STORE_HOOK_STATS");
+            hook_stats = e != nullptr && strcmp(e, "1") == 0;
             th = std::thread([this] { main(); });
         }
         void main() {
@@ -2045,12 +2057,25 @@ struct llama_moe_cache::impl {
                         return;
                     }
                     state.store(2);
+                    if (hook_stats) {
+                        dispatch_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - queued_at).count();
+                        dispatches++;
+                    }
                 }
                 const bool ok = pool->run(fd, jobs);
                 if (!ok) {
                     failed.store(true);
                 }
                 state.store(0, std::memory_order_release);
+                if (lean) {
+                    // A short spin can catch the next fill before the worker parks.
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+                    while (state.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < until) {
+                        for (int i = 0; i < 64; ++i) {
+                            io_pool::cpu_relax();
+                        }
+                    }
+                }
             }
         }
         void submit(int fd_, const std::vector<io_pool::job> & in) {
@@ -2059,6 +2084,9 @@ struct llama_moe_cache::impl {
                 std::lock_guard<std::mutex> lock(m);
                 fd   = fd_;
                 jobs = in;
+                if (hook_stats) {
+                    queued_at = std::chrono::steady_clock::now();
+                }
                 state.store(1);
             }
             cv.notify_one();
@@ -2081,6 +2109,10 @@ struct llama_moe_cache::impl {
                 }
                 cv.notify_all();
                 th.join();
+                if (hook_stats) {
+                    LLAMA_LOG_INFO("expert store fill dispatch: calls=%llu queue_ms=%.3f lean=%d\n",
+                        (unsigned long long) dispatches, dispatch_ns/1e6, (int) lean);
+                }
             }
         }
     } filler;
@@ -4591,7 +4623,20 @@ struct llama_moe_cache::impl {
             }
             return n_ids;
         };
-        std::stable_sort(fills.begin(), fills.end(), [&](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return rank(a.expert) < rank(b.expert); });
+        if (store_hook_lean() && fills.size() <= 8) {
+            // Keep the same stable order without stable_sort's temporary allocation.
+            for (size_t i = 1; i < fills.size(); ++i) {
+                const auto f = fills[i];
+                size_t j = i;
+                while (j > 0 && rank(f.expert) < rank(fills[j - 1].expert)) {
+                    fills[j] = fills[j - 1];
+                    --j;
+                }
+                fills[j] = f;
+            }
+        } else {
+            std::stable_sort(fills.begin(), fills.end(), [&](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return rank(a.expert) < rank(b.expert); });
+        }
         while (fills.size() > (size_t) spec_max) {
             const moe_cache_lru::fill & f = fills.back();
             g.lru.slot_map[il][f.expert] = -1;
