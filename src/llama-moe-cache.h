@@ -6,6 +6,41 @@
 #include <memory>
 #include <vector>
 
+// Minimum bank alignment for CUDA MMVQ/MMQ and dequantization loads; zero means unaudited.
+inline size_t llama_moe_cache_cuda_alignment(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q8_0:
+            return 2;
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_1:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+inline bool llama_moe_cache_byte_stride_aligned(size_t alignment, size_t block_size, size_t part_off, size_t row_stride) {
+    // Check block_size too: an odd block would misalign the next block even when rows are aligned.
+    return alignment != 0 && 4096 % alignment == 0 && block_size % alignment == 0 &&
+        part_off % alignment == 0 && row_stride % alignment == 0;
+}
+
 struct llama_model;
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer

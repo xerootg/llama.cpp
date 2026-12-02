@@ -1833,7 +1833,8 @@ struct llama_moe_cache::impl {
         size_t region_size = 0;
         ggml_backend_buffer_ptr region_buf;
         size_t record_size = 0;
-        size_t slot_stride = 0;       // bytes between two slots of the region: the record, padded so every part's expert stride is whole blocks
+        size_t slot_stride = 0;       // bytes between two slots of the region
+        bool byte_stride = false;   // CUDA readers audited for byte strides
         std::vector<size_t> part_off; // offset of each expert tensor's bytes inside a record
         size_t hbm_budget = 0;        // share of LLAMA_EXPERT_STORE_HBM_MIB; the first lru.n_hbm slots are on the HBM node
         int32_t hbm_min_slot = -1;    // the least used expert in the HBM slots, refreshed every few fills
@@ -2793,13 +2794,39 @@ struct llama_moe_cache::impl {
                     g.part_off.push_back(off);
                     off += e0->sizes[ip];
                 }
-                // the GPU matmul kernels address an expert as (slot * nb[2] / type_size) blocks, so the slot stride has to be
-                // a multiple of every part's block size as well as of the O_DIRECT alignment; 4096 and 50 (iq1_s) need no
-                // padding, 66 (iq2_xxs) pads the mixed layers' records by up to 30 %
+                // Opt in until CUDA compilation and decode hash validation have passed on the target.
+                const char * env_byte = getenv("LLAMA_EXPERT_STORE_BYTE_STRIDE");
+                const char * env_gpu = getenv("LLAMA_EXPERT_STORE_GPU");
+                const char * env_slots = getenv("LLAMA_EXPERT_STORE_GPU_SLOTS");
+                const bool byte_requested = env_byte != nullptr && env_byte[0] == '1';
+                g.byte_stride = byte_requested && gpu_reg != nullptr &&
+                    !(env_gpu != nullptr && env_gpu[0] == '0') && !(env_slots != nullptr && env_slots[0] == '0') &&
+                    ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_host_bank_buffer_from_ptr") != nullptr &&
+                    ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_set_host_bank_hook") != nullptr;
+                std::string byte_reason = !byte_requested ? "disabled" : !g.byte_stride ? "needs CUDA GPU slots and host-bank hooks" : "aligned CUDA loads";
+                std::string byte_parts;
+                std::string byte_layers;
+                for (int32_t il : g.layers) {
+                    byte_layers += (byte_layers.empty() ? "" : ",") + std::to_string(il);
+                }
+                for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                    const ggml_tensor * t = g.ref[ip];
+                    const size_t alignment = llama_moe_cache_cuda_alignment(t->type);
+                    byte_parts += (byte_parts.empty() ? "" : "/") + std::string(ggml_type_name(t->type));
+                    if (!llama_moe_cache_byte_stride_aligned(alignment, ggml_type_size(t->type), g.part_off[ip], t->nb[1])) {
+                        if (g.byte_stride) {
+                            byte_reason = format("part %zu %s: alignment %zu, block %zu, offset %zu, row %zu (zero alignment means unaudited)",
+                                ip, ggml_type_name(t->type), alignment, ggml_type_size(t->type), g.part_off[ip], t->nb[1]);
+                        }
+                        g.byte_stride = false;
+                    }
+                }
                 g.slot_stride = GGML_PAD(g.record_size, (size_t) 4096);
-                while (std::any_of(g.ref.begin(), g.ref.end(), [&](const ggml_tensor * t) { return g.slot_stride % ggml_type_size(t->type) != 0; })) {
+                while (!g.byte_stride && std::any_of(g.ref.begin(), g.ref.end(), [&](const ggml_tensor * t) { return g.slot_stride % ggml_type_size(t->type) != 0; })) {
                     g.slot_stride += 4096;
                 }
+                LLAMA_LOG_INFO("%s: expert store: layers [%s], %s: stride %zu B (%s), %s\n", __func__,
+                    byte_layers.c_str(), byte_parts.c_str(), g.slot_stride, g.byte_stride ? "bytes" : "block padded", byte_reason.c_str());
                 for (int32_t il : g.layers) {
                     const expert_store_entry * e = store.find(il);
                     if (e->record_size != g.record_size || memcmp(e->sizes, e0->sizes, sizeof(e->sizes)) != 0 || memcmp(e->types, e0->types, sizeof(e->types)) != 0) {
@@ -3011,6 +3038,9 @@ struct llama_moe_cache::impl {
                         if (bank_from_ptr != nullptr) {
                             region_buf = bank_from_ptr(g.region, g.region_size);
                         }
+                    }
+                    if (g.byte_stride && region_buf == nullptr) {
+                        throw std::runtime_error("expert store: byte stride requires CUDA host bank registration; retry with LLAMA_EXPERT_STORE_BYTE_STRIDE=0");
                     }
                     bank_on_gpu = region_buf != nullptr;
                     if (region_buf == nullptr) {
@@ -3362,6 +3392,9 @@ struct llama_moe_cache::impl {
                 throw std::runtime_error("expert store: the CPU backend has no graph hook (ggml-cpu is missing patch 0003)");
             }
             set_hook(&impl::graph_hook, this);
+            if (!slots_on_gpu && std::any_of(groups.begin(), groups.end(), [](const group & g) { return g.byte_stride; })) {
+                throw std::runtime_error("expert store: byte stride requires GPU slot maps; retry with LLAMA_EXPERT_STORE_BYTE_STRIDE=0");
+            }
             if (slots_on_gpu) {
                 auto * set_cuda_hook2 = (void (*)(cuda_host_bank_hook_t, void *)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_set_host_bank_hook");
                 set_cuda_hook2(&impl::cuda_hook, this);
@@ -3477,8 +3510,8 @@ struct llama_moe_cache::impl {
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0);
             for (const group & g : groups) {
                 if (g.id == (int32_t) id) {
-                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%), %d of them on the HBM node\n", __func__,
-                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]), g.lru.n_hbm);
+                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%), %d of them on the HBM node, stride %zu B (%s)\n", __func__,
+                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]), g.lru.n_hbm, g.slot_stride, g.byte_stride ? "bytes" : "blocks");
                 }
             }
         }
