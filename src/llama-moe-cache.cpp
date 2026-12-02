@@ -4665,6 +4665,7 @@ struct llama_moe_cache::impl {
     void fill_bank(int32_t il, const int32_t * selected, size_t n) {
         const auto t0 = std::chrono::steady_clock::now();
         lock_memory_once();
+        trace_fill(il, selected, n, TRACE_PROMPT_BANK); // prompt batches select experts too (one record per layer per ubatch)
         la_finish();
         prediction_discard();
         layer & l = layers[il];
@@ -4709,6 +4710,35 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // LLAMA_EXPERT_STORE_TRACE=<file>: append every real fill as int32 [layer, n_ids, ids...] (cache policy studies).
+    // kimi-k3-spark patch 0081: written from every fill path: the split decode ones (fill_early, fill_early_cols)
+    // and the prompt-batch bank fill (fill_bank, a record of the whole ubatch's selections per layer); it used to
+    // sit in fill_decode only, which the split production servers never call.
+    static FILE * trace_file() {
+        static FILE * trace = [] {
+            const char * p = getenv("LLAMA_EXPERT_STORE_TRACE");
+            return p != nullptr ? fopen(p, "wb") : nullptr;
+        }();
+        return trace;
+    }
+    // record: int32 [layer, n_ids, kind, ids...]; kind 0 = decode fill of one token (8 real ids), 1 = decode fill of
+    // several columns (8 x columns), 2 = prompt ubatch through the prefill bank (the ubatch's selections, with
+    // multiplicity), 3 = staged prefill (the set of used experts, no multiplicity). The pre-0081 record had no kind.
+    enum trace_kind : int32_t { TRACE_DECODE = 0, TRACE_DECODE_COLS = 1, TRACE_PROMPT_BANK = 2, TRACE_PROMPT_STAGED = 3 };
+    void trace_fill(int32_t il, const int32_t * ids_data, size_t n_ids, int32_t kind) {
+        FILE * trace = trace_file();
+        if (trace == nullptr) {
+            return;
+        }
+        const int32_t hdr[3] = { il, (int32_t) n_ids, kind };
+        fwrite(hdr, sizeof(hdr), 1, trace);
+        fwrite(ids_data, sizeof(int32_t), n_ids, trace);
+        static uint32_t n_traced = 0;
+        if (++n_traced % 1024 == 0) {
+            fflush(trace);
+        }
+    }
+
     void fill_decode(int32_t il, const int32_t * ids_data, size_t n_ids) {
         lock_memory_once();
         la_finish();
@@ -4730,20 +4760,7 @@ struct llama_moe_cache::impl {
                 n_dec_gaps++;
             }
         }
-        // LLAMA_EXPERT_STORE_TRACE=<file>: append every fill as int32 [layer, n_ids, ids...] (cache policy studies)
-        static FILE * trace = [] {
-            const char * p = getenv("LLAMA_EXPERT_STORE_TRACE");
-            return p != nullptr ? fopen(p, "wb") : nullptr;
-        }();
-        if (trace != nullptr) {
-            const int32_t hdr[2] = { il, (int32_t) n_ids };
-            fwrite(hdr, sizeof(hdr), 1, trace);
-            fwrite(ids_data, sizeof(int32_t), n_ids, trace);
-            static uint32_t n_traced = 0;
-            if (++n_traced % 1024 == 0) {
-                fflush(trace);
-            }
-        }
+        trace_fill(il, ids_data, n_ids, n_ids > (size_t) n_expert_used ? TRACE_DECODE_COLS : TRACE_DECODE);
         size_t n_hit = 0;
         // a batch of more than 32 tokens is prefill: its fills must not evict the generation's working set
         const bool promote = prefill_promote || n_expert_used <= 0 || n_ids <= (size_t) 32*n_expert_used;
@@ -4973,6 +4990,7 @@ struct llama_moe_cache::impl {
     void fill_early_cols(int32_t il, const int32_t * ids_data, size_t n_ids) {
         lock_memory_once();
         GGML_ASSERT(split_cols && n_ids > 8 && n_ids <= 8*8 && n_ids % 8 == 0);
+        trace_fill(il, ids_data, n_ids, TRACE_DECODE_COLS);
         layer & l = layers[il];
         group & g = groups[l.ig];
         if (split_il >= 0) {
@@ -5058,6 +5076,7 @@ struct llama_moe_cache::impl {
         layer & l = layers[il];
         group & g = groups[l.ig];
         GGML_ASSERT(split && n_ids == (size_t) n_expert_used);
+        trace_fill(il, ids_data, n_ids, TRACE_DECODE);
         prediction_measure(il, ids_data, n_ids);
         const auto t0 = std::chrono::steady_clock::now();
         if (split_il >= 0) {
@@ -6375,6 +6394,13 @@ struct llama_moe_cache::impl {
         const binding & b = it->second;
         group & g = groups[layers[b.il].ig];
         const expert_store_entry * e = store.find(b.il);
+        if (trace_file() != nullptr) {
+            // patch 0081: the staged prefill (prefill bank off) selects experts too: one record of the *set* of used
+            // experts (a bitmap here, so no per-token multiplicity: kind 3)
+            std::vector<int32_t> sel;
+            for (size_t x = 0; x < used.size(); ++x) { if (used[x]) { sel.push_back((int32_t) x); } }
+            trace_fill(b.il, sel.data(), sel.size(), TRACE_PROMPT_STAGED);
+        }
         GGML_ASSERT(e != nullptr);
         const size_t  rec      = g.record_size;
         const int64_t n_expert = (int64_t) store.n_expert;
