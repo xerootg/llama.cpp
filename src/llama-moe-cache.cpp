@@ -594,8 +594,60 @@ struct io_pool {
 #endif
     }
 
+    // kimi-k3-spark patch 0078: device bank. Jobs whose destination lies in a device region are read into the pinned
+    // staging and copied to the device with `upload` before the run completes; the callers' job lists do not change.
+    typedef bool (*upload_fn)(void *, const void *, size_t);
+    void add_device_region(const void * begin, size_t size) { dev_ranges.push_back({ (uintptr_t) begin, (uintptr_t) begin + size }); }
+    void set_device_staging(void * p, size_t size, upload_fn fn) { dev_staging = (char *) p; dev_staging_size = size; upload = fn; }
+    bool in_device(const void * p) const {
+        const uintptr_t a = (uintptr_t) p;
+        for (const auto & r : dev_ranges) { if (a >= r.first && a < r.second) { return true; } }
+        return false;
+    }
+
     // read all the jobs from fd, blocks until they are done; false if a read failed
     bool run(int fd, const std::vector<job> & in, bool bank = false) {
+        if (in.empty()) {
+            return true;
+        }
+        if (!dev_ranges.empty() && in.front().swap_with == nullptr && in_device(in.front().dst)) {
+            return run_staged(fd, in, bank);
+        }
+        return run_direct(fd, in, bank);
+    }
+
+    bool run_staged(int fd, const std::vector<job> & in, bool bank) {
+        GGML_ASSERT(dev_staging != nullptr && upload != nullptr);
+        std::lock_guard<std::mutex> lock(staged_mutex); // the staging is shared by every caller
+        size_t i = 0;
+        while (i < in.size()) {
+            staged.clear();
+            size_t off = 0, j = i;
+            for (; j < in.size(); ++j) {
+                GGML_ASSERT(in[j].swap_with == nullptr && in_device(in[j].dst));
+                const size_t need = (in[j].len + 4095) & ~(size_t) 4095; // O_DIRECT alignment of every job
+                GGML_ASSERT(need <= dev_staging_size);
+                if (off + need > dev_staging_size) {
+                    break;
+                }
+                staged.push_back({ dev_staging + off, in[j].len, in[j].off });
+                off += need;
+            }
+            if (!run_direct(fd, staged, bank)) {
+                return false;
+            }
+            for (size_t k = i; k < j; ++k) {
+                if (!upload(in[k].dst, staged[k - i].dst, in[k].len)) {
+                    LLAMA_LOG_ERROR("%s: expert store: device bank: copying a record of %zu bytes to the device failed\n", __func__, in[k].len);
+                    return false;
+                }
+            }
+            i = j;
+        }
+        return true;
+    }
+
+    bool run_direct(int fd, const std::vector<job> & in, bool bank = false) {
         if (in.empty()) {
             return true;
         }
@@ -777,6 +829,13 @@ public:
     }
     bool use_uring = false;
     int  spin_us   = 0; // LLAMA_EXPERT_STORE_SPIN_US: busy-wait this long before sleeping, workers and the caller
+    // patch 0078
+    std::vector<std::pair<uintptr_t, uintptr_t>> dev_ranges;
+    char *    dev_staging = nullptr;
+    size_t    dev_staging_size = 0;
+    upload_fn upload = nullptr;
+    std::mutex staged_mutex;
+    std::vector<job> staged;
 
     static inline void cpu_relax() {
 #if defined(__aarch64__)
@@ -1402,7 +1461,8 @@ struct spec_reader {
     };
 
     // the ring is created by the reader thread itself (like the pool's thread-local rings), not by the caller
-    spec_reader(int fd, size_t piece, unsigned depth, bool uring, store_landed_fn landed, void * landed_ctx) : landed(landed), landed_ctx(landed_ctx), fd(fd), piece(piece ? piece : (size_t) 1 << 20), depth(std::max(1u, depth)), uring(uring) {
+    // patch 0078: with a device bank, staging holds depth pieces (pinned) and upload copies a finished piece to its slot
+    spec_reader(int fd, size_t piece, unsigned depth, bool uring, store_landed_fn landed, void * landed_ctx, char * staging = nullptr, io_pool::upload_fn upload = nullptr) : landed(landed), landed_ctx(landed_ctx), fd(fd), piece(piece ? piece : (size_t) 1 << 20), depth(std::max(1u, depth)), uring(uring), staging(staging), upload(upload) {
         thread = std::thread([this] { main(); });
         std::unique_lock<std::mutex> lock(mutex);
         cv.wait(lock, [&] { return started; });
@@ -1457,6 +1517,10 @@ private:
         size_t len;
         off_t  off;
         int    n_zero = 0;
+        char * buf  = nullptr; // where the read lands: dst, or the piece's staging with a device bank (patch 0078)
+        char * dst0 = nullptr; // the whole piece, for the upload
+        char * buf0 = nullptr;
+        size_t len0 = 0;
     };
     struct active_t {
         rec      r;
@@ -1488,7 +1552,7 @@ private:
             size_t got = 0;
             int    res = 0;
             while (got < pc.len) {
-                const ssize_t n = pread(fd, pc.dst + got, pc.len - got, pc.off + (off_t) got);
+                const ssize_t n = pread(fd, pc.buf + got, pc.len - got, pc.off + (off_t) got);
                 if (n < 0) {
                     if (errno == EINTR) {
                         continue;
@@ -1604,6 +1668,10 @@ private:
                     free_pieces.pop_back();
                     const size_t len = std::min(piece, a.r.len - a.next_off);
                     pieces[p] = { cur, a.r.dst + a.next_off, len, a.r.off + (off_t) a.next_off, 0 };
+                    pieces[p].buf  = staging != nullptr ? staging + (size_t) p*piece : pieces[p].dst;
+                    pieces[p].dst0 = pieces[p].dst;
+                    pieces[p].buf0 = pieces[p].buf;
+                    pieces[p].len0 = len;
                     a.next_off += len;
                     a.n_out++;
                 }
@@ -1616,7 +1684,7 @@ private:
                         sqe = io_uring_get_sqe(&ring);
                         GGML_ASSERT(sqe != nullptr);
                     }
-                    io_uring_prep_read(sqe, fd, pieces[p].dst, (unsigned) pieces[p].len, pieces[p].off);
+                    io_uring_prep_read(sqe, fd, pieces[p].buf, (unsigned) pieces[p].len, pieces[p].off);
                     io_uring_sqe_set_data64(sqe, (uint64_t) p);
 #endif
                 } else {
@@ -1680,10 +1748,14 @@ private:
                     GGML_ABORT("expert store: speculative read failed: %zu bytes at offset %lld: %s", pc.len, (long long) pc.off, strerror(-res));
                 } else if ((size_t) res < pc.len) {
                     pc.dst += res;
+                    pc.buf += res;
                     pc.len -= (size_t) res;
                     pc.off += res;
                     retry.push_back(p);
                 } else {
+                    if (staging != nullptr && !upload(pc.dst0, pc.buf0, pc.len0)) {
+                        GGML_ABORT("expert store: speculative read: copying a piece of %zu bytes to the device bank failed", pc.len0);
+                    }
                     a.n_out--;
                     free_pieces.push_back(p);
                     if (a.n_out == 0 && a.next_off >= a.r.len) {
@@ -1708,6 +1780,8 @@ private:
     size_t   piece;
     unsigned depth;
     bool     uring;
+    char *   staging = nullptr;          // patch 0078
+    io_pool::upload_fn upload = nullptr;
     bool     warned_zero = false;
 #if defined(LLAMA_HAVE_LIBURING)
     io_uring ring;
@@ -2260,6 +2334,14 @@ struct llama_moe_cache::impl {
     bool   staging_pinned = false;
     ggml_backend_buffer_ptr staging_buf; // the registration of the staging with the GPU, when it has one
     bool   bank_on_gpu = false;      // the cache regions are registered with the GPU and the expert matmuls run there
+    // patch 0078: LLAMA_EXPERT_STORE_DEVICE_BANK=1: the regions are device memory (cudaMalloc), filled through pinned
+    // staging and copies; no memory valve, no THP, no record check, no HBM tier
+    bool   device_bank = false;
+    ggml_backend_buffer_t (*dev_bank_alloc)(size_t) = nullptr;
+    bool (*dev_bank_upload)(void *, const void *, size_t) = nullptr;
+    bool (*dev_bank_memset)(void *, int, size_t) = nullptr;
+    ggml_backend_buffer_ptr dev_pool_staging;
+    ggml_backend_buffer_ptr dev_spec_staging;
     ggml_backend_reg_t gpu_reg = nullptr;
     ggml_backend_t gpu_backend = nullptr;
     // the slot maps are registered with the GPU as well: the lookup runs there (no CPU split per layer) and the
@@ -2700,6 +2782,10 @@ struct llama_moe_cache::impl {
     }
 
     void valve_start() {
+        if (device_bank) {
+            LLAMA_LOG_INFO("%s: expert store: memory valve off: the regions are device memory (patch 0078)\n", __func__);
+            return;
+        }
         if (!valve_on || !use_store) {
             return;
         }
@@ -3222,6 +3308,38 @@ struct llama_moe_cache::impl {
             pool = std::make_unique<io_pool>(n_io, chunk);
             if (record_check.fd >= 0) { pool->landed = check_record; pool->landed_ctx = this; }
             pool_chunk = chunk;
+            {
+                const char * env_dev = getenv("LLAMA_EXPERT_STORE_DEVICE_BANK");
+                if (env_dev != nullptr && env_dev[0] == '1') {
+                    if (gpu_reg == nullptr) {
+                        throw std::runtime_error("expert store: LLAMA_EXPERT_STORE_DEVICE_BANK needs a GPU backend");
+                    }
+                    dev_bank_alloc  = (ggml_backend_buffer_t (*)(size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_device_bank_buffer_alloc");
+                    dev_bank_upload = (bool (*)(void *, const void *, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_upload");
+                    dev_bank_memset = (bool (*)(void *, int, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_memset");
+                    if (dev_bank_alloc == nullptr || dev_bank_upload == nullptr || dev_bank_memset == nullptr) {
+                        throw std::runtime_error("expert store: LLAMA_EXPERT_STORE_DEVICE_BANK needs the CUDA backend's device bank");
+                    }
+                    device_bank = true;
+                    ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(ggml_backend_reg_dev_get(gpu_reg, 0));
+                    if (pinned == nullptr) {
+                        throw std::runtime_error("expert store: device bank: no pinned host buffer type");
+                    }
+                    const size_t pool_staging_size = (size_t) 512 << 20;
+                    dev_pool_staging.reset(ggml_backend_buft_alloc_buffer(pinned, pool_staging_size));
+                    // the CUDA host allocator falls back to an ordinary CPU buffer when pinning fails: the staged
+                    // O_DIRECT reads and the asynchronous copies need the pinned one
+                    if (!dev_pool_staging || ggml_backend_buffer_get_type(dev_pool_staging.get()) != pinned) {
+                        throw std::runtime_error("expert store: device bank: pinned staging allocation failed (or fell back to pageable memory)");
+                    }
+                    pool->set_device_staging(ggml_backend_buffer_get_base(dev_pool_staging.get()), pool_staging_size, dev_bank_upload);
+                    if (record_check.fd >= 0) {
+                        pool->landed = nullptr; // it reads the landed bytes, which are on the device now
+                        LLAMA_LOG_WARN("%s: expert store: device bank: the buffered record check is off\n", __func__);
+                    }
+                    LLAMA_LOG_INFO("%s: expert store: device bank on: regions in device memory, reads land in %zu MiB of pinned staging; memory valve off\n", __func__, pool_staging_size >> 20);
+                }
+            }
             if (getenv("LLAMA_EXPERT_STORE_SPIN_US") != nullptr) {
                 pool->spin_us = std::max(0, atoi(getenv("LLAMA_EXPERT_STORE_SPIN_US")));
             }
@@ -3651,7 +3769,21 @@ struct llama_moe_cache::impl {
                 // one region of records; each expert tensor's bank is a view with the record as its expert stride
                 const size_t landing_off = alloc_size(g, g.n_slots);
                 g.region_size = landing_off + (prefill_bank ? landing_bytes : 0);
-                if (!model.no_alloc()) {
+                if (!model.no_alloc() && device_bank) {
+                    // patch 0078: the whole region (slots, zero record, prefill landing) in device memory
+                    if (g.lru.n_hbm > 0) {
+                        throw std::runtime_error("expert store: device bank: no HBM tier");
+                    }
+                    ggml_backend_buffer_t region_buf = dev_bank_alloc(g.region_size);
+                    if (region_buf == nullptr) {
+                        throw std::runtime_error("expert store: failed to allocate " + std::to_string(g.region_size/1024/1024) + " MiB of device cache");
+                    }
+                    g.region_buf.reset(region_buf);
+                    g.region = ggml_backend_buffer_get_base(region_buf);
+                    ggml_backend_buffer_set_usage(g.region_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    bank_on_gpu = true;
+                    pool->add_device_region(g.region, g.region_size);
+                } else if (!model.no_alloc()) {
                     std::string err;
                     g.region = store_region_alloc(g.region_size, err, (size_t) g.lru.n_hbm*g.slot_stride, landing.fd, landing_off, thp_bank);
                     if (g.region == nullptr) {
@@ -3934,7 +4066,9 @@ struct llama_moe_cache::impl {
                     }
                     const int32_t d = g.n_slots;
                     ggml_backend_tensor_set(g.dummy_const, &d, 0, sizeof(d));
-                    if (g.region != nullptr) {
+                    if (g.region != nullptr && device_bank) {
+                        GGML_ASSERT(dev_bank_memset((char *) g.region + (size_t) g.n_slots*g.slot_stride, 0, g.record_size));
+                    } else if (g.region != nullptr) {
                         memset((char *) g.region + (size_t) g.n_slots*g.slot_stride, 0, g.record_size);
                     }
                 }
@@ -4200,7 +4334,17 @@ struct llama_moe_cache::impl {
 #if !defined(LLAMA_HAVE_LIBURING)
                 spec_uring = false;
 #endif
-                spec = std::make_unique<spec_reader>(store.fd, pool_chunk, spec_depth, spec_uring, pool->landed, this);
+                char * spec_staging = nullptr;
+                if (device_bank) {
+                    const size_t sp = pool_chunk ? pool_chunk : (size_t) 1 << 20;
+                    ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(ggml_backend_reg_dev_get(gpu_reg, 0));
+                    dev_spec_staging.reset(ggml_backend_buft_alloc_buffer(pinned, sp*spec_depth));
+                    if (!dev_spec_staging || ggml_backend_buffer_get_type(dev_spec_staging.get()) != pinned) {
+                        throw std::runtime_error("expert store: device bank: pinned staging for the speculative reader failed (or fell back to pageable memory)");
+                    }
+                    spec_staging = (char *) ggml_backend_buffer_get_base(dev_spec_staging.get());
+                }
+                spec = std::make_unique<spec_reader>(store.fd, pool_chunk, spec_depth, spec_uring, pool->landed, this, spec_staging, device_bank ? dev_bank_upload : nullptr);
                 if (!spec->ok) {
                     spec.reset();
                 }
@@ -4337,8 +4481,11 @@ struct llama_moe_cache::impl {
             staging_buf.reset();
             store_region_free(staging, staging_size);
             for (group & g : groups) {
-                g.region_buf.reset();
-                store_region_free(g.region, g.region_size);
+                g.region_buf.reset(); // a device bank (patch 0078) is freed by its CUDA buffer; the host region below
+                if (!device_bank) {
+                    store_region_free(g.region, g.region_size);
+                }
+                g.region = nullptr;
             }
         }
     }

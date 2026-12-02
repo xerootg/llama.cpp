@@ -43,6 +43,10 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 // wrap caller-owned host memory as a "host bank" buffer: registered with the driver and read in place by the
 // kernels of an integrated device; NULL if the device cannot do that (also via ggml_backend_reg_get_proc_address)
 GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_host_bank_buffer_from_ptr(void * ptr, size_t size);
+// kimi-k3-spark patch 0078: the bank in device memory; the store fills it through pinned staging and these copies
+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_device_bank_buffer_alloc(size_t size);
+GGML_BACKEND_API bool ggml_backend_cuda_bank_upload(void * dst, const void * src, size_t n);
+GGML_BACKEND_API bool ggml_backend_cuda_bank_memset(void * dst, int value, size_t n);
 
 // called right before a GET_ROWS whose src0 is a host-bank tensor, with that src0 (the MoE cache's slot map, a
 // tensor that outlives the graph), the kind of lookup (from the node's name) and its (contiguous, I32) ids read back
