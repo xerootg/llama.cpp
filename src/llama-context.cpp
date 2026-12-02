@@ -583,6 +583,13 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    // patch 0061: the prompt scheduler and a pending prompt go first (they use the same backends)
+    if (pp_swapped) {
+        pp_swap();
+    }
+    pp_pend = pp_pending_t();
+    pp_alt  = pp_sched_set();
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.hparams.no_alloc && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -770,6 +777,27 @@ void llama_context::sched_reserve() {
 
     sched_new(max_nodes, cparams.pipeline_parallel);
 
+    // patch 0061: LLAMA_PREFILL_SLICE_LAYERS=<k> needs isolated prompts (patch 0059's one-sequence prompt graph): the
+    // prompt graph gets a scheduler of its own, the main one keeps the decode graphs only
+    {
+        const char * v = getenv("LLAMA_PREFILL_SLICE_LAYERS");
+        const int k = v ? atoi(v) : 0;
+        pp_slice_layers = (k > 0 && pp_reserve_one_seq()) ? k : 0;
+        if (k > 0 && pp_slice_layers == 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_PREFILL_SLICE_LAYERS needs LLAMA_PREFILL_ISOLATE=1 and --parallel > 1, ignored\n", __func__);
+        }
+    }
+    GGML_ASSERT(!pp_pend.active && "sched_reserve with a prompt in pieces");
+    if (pp_slice_layers > 0) {
+        pp_swap();
+        for (auto & res : gf_res_prev) {
+            res.reset();
+        }
+        gf_res_prev_active = nullptr;
+        sched_new(max_nodes, false);
+        pp_swap();
+    }
+
     llama_memory_context_ptr mctx;
     if (memory) {
         LLAMA_LOG_DEBUG("%s: reserving full memory module\n", __func__);
@@ -808,8 +836,27 @@ void llama_context::sched_reserve() {
     }
     const llama_memory_context_i * mctx_pp = mctx_pp_own ? mctx_pp_own.get() : mctx.get();
 
+    // patch 0061: with prompts in pieces the prompt graph is reserved on the prompt scheduler only
+    if (pp_slice_layers > 0) {
+        pp_swap();
+        auto * gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx_pp);
+        if (!gf) {
+            pp_swap();
+            throw std::runtime_error("failed to allocate compute pp buffers (prompt scheduler)");
+        }
+        graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            const size_t sz = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            if (sz > 1) {
+                LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB (prompt scheduler, pieces of %d layers)\n", __func__,
+                    ggml_backend_buft_name(backend_buft[i]), sz/1024.0/1024.0, pp_slice_layers);
+            }
+        }
+        pp_swap();
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
-    {
+    if (pp_slice_layers == 0) {
         auto * gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx_pp,
                 model.hparams.no_alloc, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
@@ -838,7 +885,17 @@ void llama_context::sched_reserve() {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
     } else {
-        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.hparams.no_alloc);
+        // patch 0061: with prompts in pieces the decode graph has a buffer of its own, which a decode at full depth in
+        // every slot would size at ~10 GB (five 1M streams on the GH200). It is reserved for streams viewed at
+        // LLAMA_PREFILL_SLICE_TG_CELLS (default 65536) and grows when a deeper batch first needs it.
+        llama_memory_context_ptr mctx_tg;
+        if (pp_slice_layers > 0 && memory) {
+            static const int cap = [] { const char * v = getenv("LLAMA_PREFILL_SLICE_TG_CELLS"); return v ? atoi(v) : 65536; }();
+            llama_kv_cache_set_reserve_n_kv_cap((uint32_t) std::max(256, cap));
+            mctx_tg = memory->init_full();
+            llama_kv_cache_set_reserve_n_kv_cap(0);
+        }
+        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx_tg ? mctx_tg.get() : mctx.get(), model.hparams.no_alloc);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute tg buffers");
         }
@@ -850,7 +907,7 @@ void llama_context::sched_reserve() {
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
-    {
+    if (pp_slice_layers == 0) { // patch 0061: the prompt scheduler has its own
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
         ggml_cgraph * gf = nullptr;
@@ -1055,7 +1112,10 @@ bool llama_context::memory_update(bool optimize) {
 
         // patch 0059: the same one-sequence prompt graph as sched_reserve()
         llama_memory_context_ptr mctx_pp = pp_reserve_one_seq() ? pp_reserve_mctx() : nullptr;
-        auto * gf = graph_reserve(n_tokens, mctx_pp ? 1 : n_seqs, n_outputs_max, mctx_pp ? mctx_pp.get() : mctx.get());
+        // patch 0061: with prompts in pieces the main scheduler keeps the decode graph only (and never while a prompt
+        // is pending: its graph lives in the prompt scheduler)
+        auto * gf = pp_slice_layers > 0 ? graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get())
+                                        : graph_reserve(n_tokens, mctx_pp ? 1 : n_seqs, n_outputs_max, mctx_pp ? mctx_pp.get() : mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
@@ -1625,7 +1685,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    ggml_status status;
+    if (pp_pend.part_mode) {
+        // patch 0061: the first piece of a prompt computed in pieces
+        bool done = false;
+        pp_pend.part = {};
+        pp_pend.t_us = 0;
+        pp_pend.last_layer = -1;
+        // short prompt ubatches cost about as much as a few decode steps: they run whole
+        static const uint32_t min_tokens = [] { const char * v = getenv("LLAMA_PREFILL_SLICE_MIN_TOKENS"); return (uint32_t) (v ? atoi(v) : 512); }();
+        pp_pend.cut_ok = ubatch.n_tokens >= min_tokens;
+        status = graph_compute_piece(res->get_gf(), true, done);
+        pp_pend.part_more = !done;
+        pp_pend.res = res;
+    } else {
+        status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -1876,6 +1951,362 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// kimi-k3-spark patch 0061: prompt ubatches computed in pieces (see llama-context.h)
+
+void llama_context::pp_swap() {
+    std::swap(sched, pp_alt.sched);
+    std::swap(gf_res_prev, pp_alt.gf_res_prev);
+    std::swap(gf_res_prev_active, pp_alt.gf_res_prev_active);
+    pp_swapped = !pp_swapped;
+}
+
+// a prompt ubatch: one sequence, more tokens than there are slots, one ubatch, no embeddings output. Decode steps (one
+// token per sequence) and prompts of at most n_seq_max tokens keep the main scheduler, whose buffer is sized for the
+// batched decode graph (patch 0059), so its graphs stay that small.
+bool llama_context::pp_route(const llama_batch_ext & batch) const {
+    if (cparams.embeddings || batch.tokens.size() <= std::max<size_t>(1, cparams.n_seq_max) || batch.tokens.size() > cparams.n_ubatch) {
+        return false;
+    }
+    llama_seq_id seq = -1;
+    for (const auto & tok : batch.tokens) {
+        if (tok.seq_ids.size() != 1) {
+            return false;
+        }
+        const llama_seq_id s = *tok.seq_ids.begin();
+        if (seq >= 0 && s != seq) {
+            return false;
+        }
+        seq = s;
+    }
+    return seq >= 0;
+}
+
+// the layer index of a node from its name ("attn_norm-12", "ffn_moe_out-12 (reshaped)"), -1 if none
+static int pp_layer_of(const ggml_tensor * t) {
+    const char * n = t->name;
+    const char * dash = nullptr;
+    for (const char * p = n; *p; ++p) {
+        if (*p == '-' && p[1] >= '0' && p[1] <= '9') {
+            dash = p;
+        }
+    }
+    if (dash == nullptr) {
+        return -1;
+    }
+    int v = 0;
+    const char * p = dash + 1;
+    for (; *p >= '0' && *p <= '9'; ++p) {
+        v = v*10 + (*p - '0');
+    }
+    return (*p == '\0' || *p == ' ') ? v : -1;
+}
+
+// a piece ends between the last node of layer L and the first node of layer L + 1, where L + 1 is a multiple of k:
+// every node of layer L (the MoE lookups and the matmuls that read the looked-up slots included) has run, nothing of
+// layer L + 1 has
+// (nodes without a layer name, such as views and unnamed intermediates, count for the last named layer before them; the
+// scan runs forward over the graph, so the last named layer is carried across calls)
+bool llama_context::pp_can_stop(const ggml_tensor * prev, const ggml_tensor * next, void * ud) {
+    auto * c = static_cast<llama_context *>(ud);
+    const int lp = pp_layer_of(prev);
+    if (lp >= 0) {
+        c->pp_pend.last_layer = lp;
+    }
+    const int ln = pp_layer_of(next);
+    return c->pp_pend.cut_ok && c->pp_pend.last_layer >= 0 && ln == c->pp_pend.last_layer + 1 && ln % c->pp_slice_layers == 0;
+}
+
+ggml_status llama_context::graph_compute_piece(ggml_cgraph * gf, bool first, bool & done) {
+    const int64_t t0 = ggml_time_us();
+    if (first) {
+        int n_threads = cparams.n_threads_batch;
+        if (backend_cpu != nullptr) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+            if (set_threadpool_fn) {
+                set_threadpool_fn(backend_cpu, threadpool_batch);
+            }
+        }
+        for (const auto & set_n_threads_fn : set_n_threads_fns) {
+            set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+        }
+        copy_experts.reset();
+        if (moe_cache) {
+            moe_cache->prefill_reset();
+        }
+    } else {
+        // the decodes in between set their own thread counts
+        if (backend_cpu != nullptr) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+            if (set_threadpool_fn) {
+                set_threadpool_fn(backend_cpu, threadpool_batch);
+            }
+        }
+        for (const auto & set_n_threads_fn : set_n_threads_fns) {
+            set_n_threads_fn.second(set_n_threads_fn.first, cparams.n_threads_batch);
+        }
+    }
+    const ggml_status status = ggml_backend_sched_graph_compute_part(sched.get(), gf, &pp_pend.part, 1, pp_can_stop, this, &done);
+    ggml_backend_sched_synchronize(sched.get());
+    pp_pend.t_us += ggml_time_us() - t0;
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_part failed with error %d\n", __func__, status);
+    }
+    return status;
+}
+
+int32_t llama_context::decode_resume() {
+    if (!pp_pend.active) {
+        LLAMA_LOG_ERROR("%s: no prompt is being computed in pieces\n", __func__);
+        return -1;
+    }
+    pp_swap();
+    bool done = false;
+    const ggml_status status = graph_compute_piece(pp_pend.res->get_gf(), false, done);
+    if (status != GGML_STATUS_SUCCESS) {
+        // as decode() does for a failed ubatch: remove its positions from the memory
+        const auto & ub = *pp_pend.ubatch;
+        llama_pos pos_min = std::numeric_limits<llama_pos>::max();
+        llama_seq_id seq = ub.seq_id[0][0];
+        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+            pos_min = std::min(pos_min, ub.pos[i]);
+        }
+        pp_pend = pp_pending_t();
+        pp_swap();
+        LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, seq, pos_min);
+        memory->seq_rm(seq, pos_min, -1);
+        return status == GGML_STATUS_ABORTED ? 2 : -3;
+    }
+    if (!done) {
+        pp_swap();
+        return 3;
+    }
+    // the last piece: the outputs as decode() would have left them
+    std::swap(balloc, pp_pend.balloc);
+    if (output_reserve(pp_pend.n_outputs_all) < pp_pend.n_outputs_all) {
+        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, (int) pp_pend.n_outputs_all);
+        pp_pend = pp_pending_t();
+        pp_swap();
+        return -2;
+    }
+    output_swaps.clear();
+    embd_batch_idxs.clear();
+    embd_seq.clear();
+    for (const auto & entry : sampling.samplers) {
+        llama_sampler_backend_begin(entry.second);
+    }
+    n_outputs = pp_pend.n_outputs_ub;
+    decode_ubatch_out(pp_pend.res, *pp_pend.ubatch, 0, 0, pp_pend.n_outputs_all, pp_pend.has_samplers);
+    decode_map_outputs(pp_pend.n_outputs_all);
+    static const bool log_pieces = getenv("LLAMA_PREFILL_SLICE_LOG") != nullptr;
+    if (log_pieces) {
+        LLAMA_LOG_INFO("%s: prompt ubatch of %u tokens done in %d pieces, %.1f ms of GPU time\n", __func__,
+            pp_pend.ubatch->n_tokens, pp_pend.part.n_calls, pp_pend.t_us/1000.0);
+    }
+    pp_pend = pp_pending_t();
+    pp_swap();
+    return 0;
+}
+
+// patch 0061: the per-ubatch output extraction of decode(), also run when a prompt computed in pieces finishes
+void llama_context::decode_ubatch_out(const llm_graph_result * res, const llama_ubatch & ubatch, int64_t n_outputs_prev, int64_t n_tokens_prev,
+        int64_t n_outputs_all, bool has_samplers) {
+    const auto & hparams = model.hparams;
+    const int64_t n_vocab = model.vocab.n_tokens();
+    GGML_UNUSED(n_tokens_prev);
+    // plot the computation graph in dot format (for debugging purposes)
+    //if (n_past%100 == 0) {
+    //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
+    //}
+
+    auto * t_logits  = res->get_logits();
+    auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+    auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+
+    if (t_embd && res->get_embd_pooled()) {
+        t_embd = res->get_embd_pooled();
+    }
+
+    static const bool dbg_logits_fnv = getenv("LLAMA_LOGITS_FNV") != nullptr;
+    if (dbg_logits_fnv && t_logits && n_outputs > 0) {
+        ggml_backend_sched_synchronize(sched.get());
+        g_dbg_logits = t_logits;
+        g_dbg_logits_row = n_outputs - 1;
+        llama_dbg_logits_hash();
+    }
+
+    // extract logits
+    if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+        GGML_ASSERT(backend_res != nullptr);
+        GGML_ASSERT(logits.data != nullptr);
+
+        float * logits_out = logits.data + n_outputs_prev*n_vocab;
+
+        if (n_outputs) {
+            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+            GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+            ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+        }
+    }
+
+    // extract embeddings
+    if (embd.data && t_embd && n_outputs > 0) {
+        ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+        GGML_ASSERT(backend_embd != nullptr);
+
+        switch (cparams.pooling_type) {
+            case LLAMA_POOLING_TYPE_NONE:
+                {
+                    // extract token embeddings
+                    GGML_ASSERT(embd.data != nullptr);
+                    const uint32_t n_embd_out = hparams.n_embd_out();
+                    float * embd_out = embd.data + n_outputs_prev*n_embd_out;
+
+                    if (n_outputs) {
+                        GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                        GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                    }
+                } break;
+            case LLAMA_POOLING_TYPE_MEAN:
+            case LLAMA_POOLING_TYPE_CLS:
+            case LLAMA_POOLING_TYPE_LAST:
+                {
+                    // extract sequence embeddings (cleared before processing each batch)
+                    auto & embd_seq_out = embd_seq;
+
+                    // use n_embd_out (not n_embd_inp) - the pooled embedding has the model's
+                    // output dimension, which differs from input dimension for deepstack models (e.g. qwen3vl)
+                    const uint32_t n_embd_out = hparams.n_embd_out();
+
+                    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                        const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
+                        const int32_t      seq_idx = ubatch.seq_idx[seq_id];
+
+                        embd_seq_out[seq_id].resize(n_embd_out);
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_embd_out*seq_idx)*sizeof(float), n_embd_out*sizeof(float));
+                    }
+                } break;
+            case LLAMA_POOLING_TYPE_RANK:
+                {
+                    // extract the rerank score - n_cls_out floats per sequence
+                    auto & embd_seq_out = embd_seq;
+
+                    const uint32_t n_cls_out = hparams.n_cls_out;
+
+                    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                        const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
+                        const int32_t      seq_idx = ubatch.seq_idx[seq_id];
+
+                        embd_seq_out[seq_id].resize(n_cls_out);
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_cls_out*seq_idx)*sizeof(float), n_cls_out*sizeof(float));
+                    }
+                } break;
+            case LLAMA_POOLING_TYPE_UNSPECIFIED:
+                {
+                    GGML_ABORT("unknown pooling type");
+                }
+        }
+    }
+
+    // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+    bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+
+    // extract nextn embeddings before
+    // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
+    {
+        const bool masked    = cparams.embeddings_nextn_masked;
+        const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
+        const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
+
+        if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+            ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+            GGML_ASSERT(backend_h != nullptr);
+
+            const uint32_t n_embd  = hparams.n_embd_out();
+            float * embd_nextn_out = embd_nextn.data + offset*n_embd;
+
+            GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+            ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+            extract_all_idxs = extract_all_idxs || !masked;
+        }
+    }
+
+    if (extract_all_idxs) {
+        GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+        GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+        const auto & batch_idxs = ubatch.data->batch_idxs;
+        embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+    }
+
+    if (has_samplers) {
+        const auto stride = n_vocab;
+
+        // async copy the sampling data from the backend to the host
+        copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+        copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+        copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+        copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+    }
+
+}
+
+// patch 0061: the output mapping at the end of decode()
+void llama_context::decode_map_outputs(int64_t n_outputs_all) {
+    // set to total number of outputs in the batch, for use in llama_get_logits_ith
+    n_outputs = n_outputs_all;
+
+    // set output mappings
+    if (n_outputs > 0) {
+        bool sorted_output = true;
+
+        auto & out_ids = balloc->get_out_ids();
+
+        GGML_ASSERT(out_ids.size() == (size_t) n_outputs);
+
+        for (int64_t i = 0; i < n_outputs; ++i) {
+            int64_t out_id = out_ids[i];
+            output_ids[out_id] = i;
+            if (out_id != i) {
+                sorted_output = false;
+            }
+        }
+
+        // make the outputs have the same order they had in the user-provided batch
+        // note: this is mostly relevant for recurrent models atm
+        if (!sorted_output && n_outputs > 1) {
+            GGML_ASSERT((size_t) n_outputs == out_ids.size());
+
+            // TODO: is there something more efficient which also minimizes swaps?
+            // selection sort, to minimize swaps (from https://en.wikipedia.org/wiki/Selection_sort)
+            for (uint32_t i = 0; i < n_outputs - 1; ++i) {
+                uint32_t j_min = i;
+                for (uint32_t j = i + 1; j < n_outputs; ++j) {
+                    if (out_ids[j] < out_ids[j_min]) {
+                        j_min = j;
+                    }
+                }
+                if (j_min == i) {
+                    continue;
+                }
+                std::swap(out_ids[i], out_ids[j_min]);
+
+                // remember the swaps and apply them lazily upon logits/embeddings access
+                output_swaps.push_back({ i, j_min });
+            }
+
+            std::fill(output_ids.begin(), output_ids.end(), -1);
+
+            for (uint32_t i = 0; i < n_outputs; ++i) {
+                output_ids[out_ids[i]] = i;
+            }
+        }
+    }
+
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -1972,6 +2403,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     sched_reserve();
 
+    // patch 0061: a prompt ubatch goes to the prompt scheduler and may be computed in pieces
+    if (pp_pend.active) {
+        if (pp_route(batch_inp)) {
+            LLAMA_LOG_ERROR("%s: a prompt is still being computed in pieces, call llama_decode_resume first\n", __func__);
+            return -1;
+        }
+    }
+    struct pp_guard_t {
+        llama_context * c = nullptr;
+        ~pp_guard_t() { if (c) { c->pp_pend.part_mode = false; c->pp_swap(); } }
+    } pp_guard;
+    if (pp_slice_layers > 0 && !pp_pend.active && pp_route(batch_inp)) {
+        pp_swap();
+        pp_pend.part_mode = true;
+        pp_pend.part_more = false;
+        pp_guard.c = this;
+    }
+
     bool did_optimize = false;
 
     // handle any pending shifts/copies
@@ -2059,6 +2508,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
+        if (res && pp_pend.part_mode && pp_pend.part_more) {
+            // patch 0061: more pieces to go. Keep what finishing needs; the batch allocator goes with the prompt (its
+            // output ids), the context gets a fresh one for the decodes in between
+            GGML_ASSERT(!pp_pend.active);
+            pp_pend.active        = true;
+            pp_pend.balloc        = std::move(balloc);
+            balloc                = std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd());
+            pp_pend.ubatch        = &ubatch;
+            pp_pend.mctx          = std::move(mctx);
+            pp_pend.n_outputs_all = n_outputs_all;
+            pp_pend.n_outputs_ub  = n_outputs;
+            pp_pend.has_samplers  = has_samplers;
+            return 3;
+        }
+
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
@@ -2090,195 +2554,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
-        // plot the computation graph in dot format (for debugging purposes)
-        //if (n_past%100 == 0) {
-        //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
-        //}
-
-        auto * t_logits  = res->get_logits();
-        auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
-        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
-
-        if (t_embd && res->get_embd_pooled()) {
-            t_embd = res->get_embd_pooled();
-        }
-
-        static const bool dbg_logits_fnv = getenv("LLAMA_LOGITS_FNV") != nullptr;
-        if (dbg_logits_fnv && t_logits && n_outputs > 0) {
-            ggml_backend_sched_synchronize(sched.get());
-            g_dbg_logits = t_logits;
-            g_dbg_logits_row = n_outputs - 1;
-            llama_dbg_logits_hash();
-        }
-
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
-
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
-
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
-            }
-        }
-
-        // extract embeddings
-        if (embd.data && t_embd && n_outputs > 0) {
-            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
-            GGML_ASSERT(backend_embd != nullptr);
-
-            switch (cparams.pooling_type) {
-                case LLAMA_POOLING_TYPE_NONE:
-                    {
-                        // extract token embeddings
-                        GGML_ASSERT(embd.data != nullptr);
-                        const uint32_t n_embd_out = hparams.n_embd_out();
-                        float * embd_out = embd.data + n_outputs_prev*n_embd_out;
-
-                        if (n_outputs) {
-                            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                            GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_MEAN:
-                case LLAMA_POOLING_TYPE_CLS:
-                case LLAMA_POOLING_TYPE_LAST:
-                    {
-                        // extract sequence embeddings (cleared before processing each batch)
-                        auto & embd_seq_out = embd_seq;
-
-                        // use n_embd_out (not n_embd_inp) - the pooled embedding has the model's
-                        // output dimension, which differs from input dimension for deepstack models (e.g. qwen3vl)
-                        const uint32_t n_embd_out = hparams.n_embd_out();
-
-                        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                            const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
-                            const int32_t      seq_idx = ubatch.seq_idx[seq_id];
-
-                            embd_seq_out[seq_id].resize(n_embd_out);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_embd_out*seq_idx)*sizeof(float), n_embd_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_RANK:
-                    {
-                        // extract the rerank score - n_cls_out floats per sequence
-                        auto & embd_seq_out = embd_seq;
-
-                        const uint32_t n_cls_out = hparams.n_cls_out;
-
-                        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                            const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
-                            const int32_t      seq_idx = ubatch.seq_idx[seq_id];
-
-                            embd_seq_out[seq_id].resize(n_cls_out);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_cls_out*seq_idx)*sizeof(float), n_cls_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_UNSPECIFIED:
-                    {
-                        GGML_ABORT("unknown pooling type");
-                    }
-            }
-        }
-
-        // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
-
-        // extract nextn embeddings before
-        // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
-        {
-            const bool masked    = cparams.embeddings_nextn_masked;
-            const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
-            const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
-
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
-                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
-                GGML_ASSERT(backend_h != nullptr);
-
-                const uint32_t n_embd  = hparams.n_embd_out();
-                float * embd_nextn_out = embd_nextn.data + offset*n_embd;
-
-                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
-                extract_all_idxs = extract_all_idxs || !masked;
-            }
-        }
-
-        if (extract_all_idxs) {
-            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
-            GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
-            const auto & batch_idxs = ubatch.data->batch_idxs;
-            embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
-        }
-
-        if (has_samplers) {
-            const auto stride = n_vocab;
-
-            // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
-        }
+        decode_ubatch_out(res, ubatch, n_outputs_prev, n_tokens_prev, n_outputs_all, has_samplers);
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
 
-    // set to total number of outputs in the batch, for use in llama_get_logits_ith
-    n_outputs = n_outputs_all;
-
-    // set output mappings
-    if (n_outputs > 0) {
-        bool sorted_output = true;
-
-        auto & out_ids = balloc->get_out_ids();
-
-        GGML_ASSERT(out_ids.size() == (size_t) n_outputs);
-
-        for (int64_t i = 0; i < n_outputs; ++i) {
-            int64_t out_id = out_ids[i];
-            output_ids[out_id] = i;
-            if (out_id != i) {
-                sorted_output = false;
-            }
-        }
-
-        // make the outputs have the same order they had in the user-provided batch
-        // note: this is mostly relevant for recurrent models atm
-        if (!sorted_output && n_outputs > 1) {
-            GGML_ASSERT((size_t) n_outputs == out_ids.size());
-
-            // TODO: is there something more efficient which also minimizes swaps?
-            // selection sort, to minimize swaps (from https://en.wikipedia.org/wiki/Selection_sort)
-            for (uint32_t i = 0; i < n_outputs - 1; ++i) {
-                uint32_t j_min = i;
-                for (uint32_t j = i + 1; j < n_outputs; ++j) {
-                    if (out_ids[j] < out_ids[j_min]) {
-                        j_min = j;
-                    }
-                }
-                if (j_min == i) {
-                    continue;
-                }
-                std::swap(out_ids[i], out_ids[j_min]);
-
-                // remember the swaps and apply them lazily upon logits/embeddings access
-                output_swaps.push_back({ i, j_min });
-            }
-
-            std::fill(output_ids.begin(), output_ids.end(), -1);
-
-            for (uint32_t i = 0; i < n_outputs; ++i) {
-                output_ids[out_ids[i]] = i;
-            }
-        }
-    }
+    decode_map_outputs(n_outputs_all);
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
@@ -4729,7 +5011,7 @@ int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
     const int ret = ctx->decode(batch);
-    if (ret != 0 && ret != 1) {
+    if (ret != 0 && ret != 1 && ret != 3) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
     }
 
@@ -4800,6 +5082,14 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+int32_t llama_decode_resume(llama_context * ctx) {
+    return ctx->decode_resume();
+}
+
+bool llama_decode_pending(const llama_context * ctx) {
+    return ctx->decode_pending();
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {

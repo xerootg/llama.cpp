@@ -247,6 +247,49 @@ private:
     // from backend into host-side embd_layer_inp buffers
     bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
 
+public:
+    // kimi-k3-spark patch 0061: a prompt ubatch computed in pieces (LLAMA_PREFILL_SLICE_LAYERS=<k>). decode() of a prompt
+    // ubatch computes its first k layers and returns 3 (pending); decode_resume() computes the next k layers and returns
+    // 3 until the last piece, then 0 with the outputs in place as decode() would have left them. Other decode() calls
+    // (one token per sequence, other slots) may run between the pieces: they use their own scheduler and compute buffer,
+    // and a piece always ends between two layers. Every piece runs the kernels of the whole graph, so the prompt's bytes
+    // do not depend on where it was cut.
+    int32_t decode_resume();
+    bool    decode_pending() const { return pp_pend.active; }
+private:
+    struct pp_sched_set {
+        ggml_backend_sched_ptr sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result * gf_res_prev_active = nullptr;
+    } pp_alt;
+    int  pp_slice_layers = 0;     // LLAMA_PREFILL_SLICE_LAYERS (0: off)
+    bool pp_swapped      = false; // the prompt scheduler is in `sched` right now
+    void pp_swap();
+    bool pp_route(const llama_batch_ext & batch) const;
+    ggml_status graph_compute_piece(ggml_cgraph * gf, bool first, bool & done);
+    static bool pp_can_stop(const ggml_tensor * prev, const ggml_tensor * next, void * ud);
+    struct pp_pending_t {
+        bool active    = false;
+        bool part_mode = false;   // decode() routed this batch to the prompt scheduler
+        bool part_more = false;   // process_ubatch() left pieces
+        std::unique_ptr<llama_batch_allocr> balloc;
+        llama_memory_context_ptr mctx;
+        const llama_ubatch * ubatch = nullptr;
+        llm_graph_result * res = nullptr;
+        ggml_backend_sched_part part = {};
+        int64_t n_outputs_all = 0;
+        int32_t n_outputs_ub  = 0;
+        bool    has_samplers  = false;
+        int64_t t_us = 0;          // GPU wall time of the pieces so far
+        int     last_layer = -1;   // pp_can_stop's scan state
+        bool    cut_ok = true;     // ubatch long enough to be cut (LLAMA_PREFILL_SLICE_MIN_TOKENS)
+    } pp_pend;
+private:
+    // patch 0061: parts of decode() shared with a prompt computed in pieces
+    void decode_ubatch_out(const llm_graph_result * res, const llama_ubatch & ubatch, int64_t n_outputs_prev, int64_t n_tokens_prev,
+            int64_t n_outputs_all, bool has_samplers);
+    void decode_map_outputs(int64_t n_outputs_all);
+
     //
     // graph
     //

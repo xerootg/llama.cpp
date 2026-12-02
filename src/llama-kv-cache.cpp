@@ -3369,9 +3369,22 @@ bool llama_kv_cache_get_reserve_one_stream() {
     return g_kv_reserve_one_stream;
 }
 
+static thread_local uint32_t g_kv_reserve_n_kv_cap = 0; // patch 0061
+
+void llama_kv_cache_set_reserve_n_kv_cap(uint32_t n) {
+    g_kv_reserve_n_kv_cap = n;
+}
+
+uint32_t llama_kv_cache_get_reserve_n_kv_cap() {
+    return g_kv_reserve_n_kv_cap;
+}
+
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
+    if (g_kv_reserve_n_kv_cap > 0) {
+        n_kv = std::min<int64_t>(n_kv, GGML_PAD(g_kv_reserve_n_kv_cap, 256u)); // patch 0061
+    }
 
     const uint32_t n_stream = g_kv_reserve_one_stream ? 1 : kv->get_n_stream();
 

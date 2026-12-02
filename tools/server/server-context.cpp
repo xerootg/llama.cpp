@@ -377,6 +377,7 @@ struct server_slot {
     // patch 0055: priority of the last task this slot served (its KV belongs to that client), decode steps it got
     int32_t last_priority = 0;
     int64_t n_steps_served = 0;
+    bool    pp_pending = false; // patch 0061: this slot's prompt ubatch is being computed in pieces
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -698,7 +699,7 @@ struct server_slot {
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
-            if (task->is_child() || task->is_stateless()) {
+            if ((task->is_child() || task->is_stateless()) && !pp_pending) { // patch 0060: not under a pending ubatch
                 prompt_clear();
             }
 
@@ -1118,6 +1119,21 @@ private:
 
     // slots / clients
     std::vector<server_slot> slots;
+
+    // kimi-k3-spark patch 0061: a lower class's prompt ubatch computed in pieces (LLAMA_PREFILL_SLICE_LAYERS) while a
+    // higher class generates, so the higher class keeps most of its decode speed and the prompt still moves:
+    // the pieces get LLAMA_PREFILL_SLICE_SHARE (default 0.12) of the time while a higher class is generating.
+    server_slot * pp_slot      = nullptr; // the slot whose prompt ubatch is pending
+    int32_t       pp_off       = 0;       // its sub-batch, for post_decode
+    int32_t       pp_n_tokens  = 0;
+    int32_t       pp_n_prompt  = 0;       // its prompt tokens (for the slot's stats and the metrics)
+    bool          pp_pended    = false;   // the decode just made returned "pending"
+    server_slot * pp_cur_prompt = nullptr; // the prompt slot of the batch pre_decode built (nullptr: a decode step)
+    int64_t       pp_t_pp_us   = 0;       // prompt pieces and decode steps while a higher class generates
+    int64_t       pp_t_dec_us  = 0;
+    int64_t       pp_n_pieces  = 0;
+    bool          pp_step_lower = false;  // the decode step pre_decode built has lower-class sequences next to a higher one
+    double        pp_solo_us    = 0;      // moving average of a decode step with the higher class only
     std::vector<server_slot *> generating_scratch, drafting_scratch;
     std::vector<const server_slot *> batch_allowed_scratch; // patch 0055
 
@@ -1811,7 +1827,7 @@ private:
             ret = get_slot_by_id(task.id_slot);
             if (ret) {
                 // a busy slot is returned untouched, the caller defers the task
-                if (ret->is_processing()) {
+                if (ret->is_processing() || ret->pp_pending) {
                     return ret;
                 }
 
@@ -1829,7 +1845,7 @@ private:
                 }
 
                 // skip the slot if it is not available
-                if (slot.is_processing()) {
+                if (slot.is_processing() || slot.pp_pending) {
                     SLT_TRC(slot, " - skipping, is_processing = %d\n", slot.is_processing());
                     continue;
                 }
@@ -1930,7 +1946,7 @@ private:
         }
 
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.is_processing() || slot.pp_pending) {
                 continue;
             }
 
@@ -3390,6 +3406,130 @@ private:
     };
 #endif
 
+    // patch 0061 helpers
+    static bool pp_slicing_enabled() {
+        static const bool on = env_int("LLAMA_PREFILL_SLICE_LAYERS", 0) > 0;
+        return on;
+    }
+
+    static double pp_share() {
+        static const double v = [] {
+            const char * e = std::getenv("LLAMA_PREFILL_SLICE_SHARE");
+            const double x = e ? atof(e) : 0.12;
+            return std::min(0.9, std::max(0.01, x));
+        }();
+        return v;
+    }
+
+    int pp_top_generating() const {
+        int hi = INT_MIN;
+        for (const auto & slot : slots) {
+            if (slot.task && slot.state == SLOT_STATE_GENERATING) {
+                hi = std::max(hi, (int) slot.task->params.client_priority);
+            }
+        }
+        return hi;
+    }
+
+    // LLAMA_PREFILL_SLICE_DECODE_SHARE=1: lower classes' decode steps also stay within the share while a higher class
+    // generates (they join its steps only while the share allows), so the higher class keeps its speed whatever the
+    // others do; their prompts still progress and their first tokens come when their prompts are done
+    static bool pp_decode_share() {
+        static const bool on = env_int("LLAMA_PREFILL_SLICE_DECODE_SHARE", 0) == 1;
+        return on;
+    }
+
+    // is a prompt of a lower class than `hi` waiting or pending, or (with the decode share) a lower class generating?
+    // (contention: its work shares the GPU with `hi`)
+    bool pp_lower_prompt(int hi) const {
+        for (const auto & slot : slots) {
+            if (slot.task && (slot.pp_pending || slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT ||
+                        (pp_decode_share() && slot.state == SLOT_STATE_GENERATING)) &&
+                    (int) slot.task->params.client_priority < hi) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // may a prompt of class `prio` use the GPU now? Yes unless a higher class is generating and the prompt pieces
+    // already had their share of the time while it did (a higher class's own prompt never waits for this). The
+    // accounts only run while there is contention, so a share never piles up while nobody waits.
+    bool pp_budget_ok(int prio) {
+        const int hi = pp_top_generating();
+        if (hi == INT_MIN || hi <= prio) {
+            return true;
+        }
+        const double share = pp_share();
+        return (double) pp_t_pp_us <= share/(1.0 - share)*(double) pp_t_dec_us;
+    }
+
+    // is a prompt of a higher class than `prio` waiting (it then gets the next prompt turn)?
+    bool pp_higher_prompt_waiting(int prio) const {
+        for (const auto & slot : slots) {
+            if (slot.task && !slot.pp_pending && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) &&
+                    (int) slot.task->params.client_priority > prio) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // the pending prompt ubatch: compute its next piece when its budget allows (or nothing else can run), true if
+    // this iteration is done
+    bool pp_step() {
+        if (pp_slot == nullptr) {
+            return false;
+        }
+        server_slot & ps = *pp_slot;
+        const int prio = ps.task ? (int) ps.task->params.client_priority : INT_MAX;
+        const bool must = !ps.task || pp_top_generating() == INT_MIN || pp_higher_prompt_waiting(prio);
+        if (!must && !pp_budget_ok(prio)) {
+            return false; // a decode step for the generating slots first
+        }
+        const int64_t t0 = ggml_time_us();
+        int ret = 0;
+        queue_tasks.yield_to_queue([&]() {
+            ret = llama_decode_resume(ctx_tgt);
+        });
+        if (pp_top_generating() > prio) {
+            pp_t_pp_us += ggml_time_us() - t0;
+        }
+        pp_n_pieces++;
+        if (ret == 3) {
+            return true;
+        }
+        pp_slot = nullptr;
+        ps.pp_pending = false;
+        if (ret != 0) {
+            SRV_ERR("llama_decode_resume failed, ret = %d\n", ret);
+            if (ps.is_processing()) {
+                send_error(ps, "Compute error.");
+                ps.release();
+            }
+            return true;
+        }
+        // the prompt stats metrics_post_decode() applies to a whole batch
+        if (ps.stats.is_set()) {
+            ps.stats.n_prompt_processed += pp_n_prompt;
+        }
+        metrics_queue_prompt(pp_n_prompt);
+        metrics_flush_prompt();
+        if (ps.stats.is_set()) {
+            ps.stats.set_prompt_last(ggml_time_us());
+        }
+        if (ps.task && (ps.state == SLOT_STATE_PROCESSING_PROMPT || ps.state == SLOT_STATE_DONE_PROMPT)) {
+            try {
+                scoped_timer t(t_post_decode, n_post_decode);
+                post_decode(pp_n_tokens, pp_off);
+            } catch (const std::exception & e) {
+                SRV_ERR("post_decode() failed: %s\n", e.what());
+                abort_all_slots("post_decode() failed: " + std::string(e.what()));
+            }
+        }
+        return true;
+    }
+
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -3409,7 +3549,7 @@ private:
             bool all_idle = true;
 
             for (auto & slot : slots) {
-                if (slot.is_processing()) {
+                if (slot.is_processing() || slot.pp_pending) { // patch 0061: a prompt ubatch in pieces keeps going
                     all_idle = false;
                     break;
                 }
@@ -3429,6 +3569,11 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             }
+        }
+
+        // patch 0061: the next piece of a pending prompt ubatch, or a decode step for the generating slots
+        if (pp_step()) {
+            return;
         }
 
         try {
@@ -3472,7 +3617,39 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
+                const int64_t t_dec0 = ggml_time_us();
+                const int hi_gen = pp_slicing_enabled() ? pp_top_generating() : INT_MIN;
                 bool ok = decode(n_batch, off);
+                if (pp_slicing_enabled() && hi_gen != INT_MIN && !pp_lower_prompt(hi_gen) && !pp_pended) {
+                    pp_t_pp_us = pp_t_dec_us = 0; // no contention: nothing to account
+                } else if (pp_slicing_enabled() && hi_gen != INT_MIN) {
+                    // patch 0061: time of decode steps and of prompt pieces while a higher class generates
+                    const int64_t dt = ggml_time_us() - t_dec0;
+                    const bool is_prompt = pp_cur_prompt != nullptr && pp_cur_prompt->task &&
+                        (int) pp_cur_prompt->task->params.client_priority < hi_gen;
+                    if (is_prompt) {
+                        pp_t_pp_us += dt;
+                    } else if (pp_cur_prompt == nullptr) {
+                        if (pp_step_lower && pp_solo_us > 0) {
+                            // a joint step: what it took beyond the higher class's own step is the others' time
+                            const int64_t others = std::max<int64_t>(0, dt - (int64_t) pp_solo_us);
+                            pp_t_pp_us  += others;
+                            pp_t_dec_us += dt - others;
+                        } else {
+                            pp_t_dec_us += dt;
+                            if (!pp_step_lower) {
+                                pp_solo_us = pp_solo_us > 0 ? 0.9*pp_solo_us + 0.1*dt : dt;
+                            }
+                        }
+                    }
+                }
+                if (pp_pended) {
+                    // the prompt ubatch continues in pieces (pp_step); its post_decode runs after the last one
+                    pp_pended = false;
+                    pp_off = off;
+                    pp_n_tokens = n_tokens;
+                    break;
+                }
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -3573,7 +3750,7 @@ private:
         // LLAMA_ELASTIC_KV_STREAM_MAX), map each slot's cells before its tokens enter the batch; a slot whose growth is
         // refused gets an error and gives its memory back, the others continue
         iterate(slots, [&](server_slot & slot) {
-            if (!slot.task || !(slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_GENERATING)) {
+            if (!slot.task || slot.pp_pending || !(slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_GENERATING)) {
                 return;
             }
             int32_t n_need = slot.state == SLOT_STATE_GENERATING ? slot.prompt.n_tokens() + 1 :
@@ -3654,6 +3831,16 @@ private:
             }
         }
 
+        // patch 0061: while a prompt ubatch is pending in pieces no other prompt starts (the prompt scheduler holds it);
+        // a lower class's prompt starts only within its share of the time while a higher class is generating
+        if (pp_slicing_enabled() && slot_prefill != nullptr) {
+            if (pp_slot != nullptr) {
+                slot_prefill = nullptr;
+            } else if (slot_prefill->task && !pp_budget_ok((int) slot_prefill->task->params.client_priority)) {
+                slot_prefill = nullptr;
+            }
+        }
+
         // kimi-k3-spark patch 0052: LLAMA_SLOT_SERIAL=1 serves one request at a time, the oldest (lowest task id),
         // prompt and generation, while the other slots wait with their KV kept. Every client then gets the bytes it
         // would get alone (batched decode changes them), and several conversations stay resident without re-reading.
@@ -3673,6 +3860,11 @@ private:
                 slot_prefill = (slot_only->state == SLOT_STATE_STARTED || slot_only->state == SLOT_STATE_PROCESSING_PROMPT) ? slot_only : nullptr;
             }
         }
+
+        pp_cur_prompt = slot_prefill; // patch 0061
+        pp_step_lower = false;
+        const int  pp_hi_now      = pp_slicing_enabled() ? pp_top_generating() : INT_MIN;
+        const bool pp_lower_ok_now = pp_slicing_enabled() && pp_decode_share() && pp_budget_ok(INT_MIN + 1);
 
         auto & generating = generating_scratch;
         auto & drafting = drafting_scratch;
@@ -3713,6 +3905,12 @@ private:
             }
             if (slot_batch_max > 0 && std::find(batch_allowed.begin(), batch_allowed.end(), &slot) == batch_allowed.end()) {
                 return; // patch 0055: not this step
+            }
+            if (pp_slicing_enabled() && pp_decode_share() && slot.task && (int) slot.task->params.client_priority < pp_hi_now) {
+                if (!pp_lower_ok_now) {
+                    return; // patch 0061: a higher class is generating and the lower classes had their share
+                }
+                pp_step_lower = true;
             }
 
             // check if we can batch this slot with the previous one
@@ -3850,6 +4048,9 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
+                if (slot.pp_pending) {
+                    return; // patch 0061: its prompt ubatch is still being computed in pieces
+                }
                 // A prompt owns the entire batch, including its final token.
                 // With no pending prompt the usual decode batching is unchanged.
                 if (slot_prefill && slot_prefill != &slot) {
@@ -4568,6 +4769,22 @@ private:
             }
         });
 
+        if (ret == 3) {
+            // patch 0061: the prompt ubatch continues in pieces (LLAMA_PREFILL_SLICE_LAYERS); its stats are applied
+            // when the last piece is done (pp_step)
+            GGML_ASSERT(pp_cur_prompt != nullptr && pp_slot == nullptr);
+            pp_slot = pp_cur_prompt;
+            pp_slot->pp_pending = true;
+            pp_pended = true;
+            pp_n_prompt = 0;
+            for (int i = off; i < off + batch.view.size(); ++i) {
+                if (batch.tokens[i].is_prompt && batch.tokens[i].id_slot == pp_slot->id) {
+                    pp_n_prompt++;
+                }
+            }
+            return true;
+        }
+
         if (ret != 0) {
             {
                 std::string err;
@@ -4688,6 +4905,9 @@ private:
         };
 
         iterate(slots, [&](server_slot & slot) {
+            if (slot.pp_pending) {
+                return; // patch 0061: not this batch's
+            }
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {

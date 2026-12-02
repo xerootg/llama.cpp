@@ -1013,6 +1013,14 @@ extern "C" {
             struct llama_context * ctx,
               struct llama_batch   batch);
 
+    // kimi-k3-spark patch 0061: with LLAMA_PREFILL_SLICE_LAYERS=<k> a prompt ubatch (one sequence, >= 32 tokens) may
+    // be computed in pieces of k layers: llama_decode (or llama_process) returns 3 after the first piece, and
+    // llama_decode_resume computes the next piece, returning 3 while pieces remain and 0 when the outputs are ready (as
+    // llama_decode would have returned). Decode batches of other sequences may be run in between; another prompt may
+    // not. Errors as llama_decode.
+    LLAMA_API int32_t llama_decode_resume(struct llama_context * ctx);
+    LLAMA_API bool    llama_decode_pending(const struct llama_context * ctx);
+
     //
     // Extended batch API
     //
