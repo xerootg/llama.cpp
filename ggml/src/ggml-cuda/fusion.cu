@@ -3768,6 +3768,12 @@ void ggml_cuda_plan_gdn_state(ggml_backend_cuda_context * ctx, const ggml_cgraph
         }
         const ggml_tensor * table = gr->src[0];
         const ggml_tensor * ids   = gr->src[1];
+        // kimi-k3-spark patch 0052: only a single-sequence recurrent cache (--parallel 1). With several sequence
+        // slots the fused read faulted (illegal address) on the first one-sequence decode after another slot
+        // finished (window ek, 2026-11-08); not root-caused yet, so multi-slot servers keep the GET_ROWS
+        if (ggml_nrows(table) != 1) {
+            continue;
+        }
         if (gr->type != GGML_TYPE_F32 || table->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
                 gr->ne[0] != D || gr->ne[1] != n_seqs || ggml_nrows(gr) != n_seqs || ids->ne[0] != n_seqs ||
                 !ggml_is_contiguous(ids) || table->ne[0] != D || table->nb[0] != sizeof(float) ||

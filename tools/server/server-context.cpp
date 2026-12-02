@@ -3843,6 +3843,23 @@ private:
             }
         });
 
+        // kimi-k3-spark patch 0052: with elastic KV per stream and a memory policy (LLAMA_ELASTIC_KV_REFUSE=1 or
+        // LLAMA_ELASTIC_KV_STREAM_MAX), map each slot's cells before its tokens enter the batch; a slot whose growth is
+        // refused gets an error and gives its memory back, the others continue
+        iterate(slots, [&](server_slot & slot) {
+            if (!slot.task || !(slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_GENERATING)) {
+                return;
+            }
+            const int32_t n_need = slot.state == SLOT_STATE_GENERATING ? slot.prompt.n_tokens() + 1 :
+                std::max<int32_t>((int32_t) slot.task->n_tokens(), slot.prompt.n_tokens()) + 1;
+            if (!llama_elastic_kv_reserve(ctx_tgt, slot.id, n_need)) {
+                SLT_WRN(slot, "elastic KV refused %d cells, failing this request\n", n_need);
+                send_error(slot, "out of KV cache memory: the server cannot hold this conversation now (elastic KV refused " + std::to_string(n_need) + " cells)", ERROR_TYPE_UNAVAILABLE);
+                slot.release();
+                slot.prompt_clear();
+            }
+        });
+
         // start populating the batch for this iteration
         batch.clear();
 
@@ -3871,6 +3888,26 @@ private:
             }
         }
 
+        // kimi-k3-spark patch 0052: LLAMA_SLOT_SERIAL=1 serves one request at a time, the oldest (lowest task id),
+        // prompt and generation, while the other slots wait with their KV kept. Every client then gets the bytes it
+        // would get alone (batched decode changes them), and several conversations stay resident without re-reading.
+        static const bool slot_serial = []() {
+            const char * value = std::getenv("LLAMA_SLOT_SERIAL");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        server_slot * slot_only = nullptr;
+        if (slot_serial) {
+            for (auto & slot : slots) {
+                if (slot.task && slot.is_processing() && slot.state != SLOT_STATE_WAIT_OTHER &&
+                        (slot_only == nullptr || slot.task->id < slot_only->task->id)) {
+                    slot_only = &slot;
+                }
+            }
+            if (slot_only) {
+                slot_prefill = (slot_only->state == SLOT_STATE_STARTED || slot_only->state == SLOT_STATE_PROCESSING_PROMPT) ? slot_only : nullptr;
+            }
+        }
+
         auto & generating = generating_scratch;
         auto & drafting = drafting_scratch;
         generating.clear();
@@ -3880,6 +3917,9 @@ private:
         iterate(slots, [&](server_slot & slot) {
             if (slot_prefill || slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
+            }
+            if (slot_only && slot_only != &slot) {
+                return; // patch 0052: LLAMA_SLOT_SERIAL
             }
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
@@ -4024,6 +4064,9 @@ private:
                 // With no pending prompt the usual decode batching is unchanged.
                 if (slot_prefill && slot_prefill != &slot) {
                     return;
+                }
+                if (slot_only && slot_only != &slot) {
+                    return; // patch 0052: LLAMA_SLOT_SERIAL
                 }
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots

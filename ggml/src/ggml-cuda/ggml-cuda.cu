@@ -1226,6 +1226,12 @@ struct ggml_cuda_elastic_map {
     size_t chunk  = 0;              // bytes per chunk
     size_t mapped = 0;              // bytes mapped now
     std::vector<uint8_t> is_mapped; // [chunk]
+#if defined(GGML_USE_VMM)
+    // kimi-k3-spark patch 0052: a backed elastic buffer maps one shared, zeroed chunk at every address that has no
+    // memory of its own, so a kernel that reads past the ranges its owner mapped (a multi-stream KV view at the batch's
+    // longest extent, a sentinel row) reads finite values instead of faulting. Only rows the mask drops are read there.
+    CUmemGenericAllocationHandle backing = 0; // 0: not backed (patch 0045 behaviour)
+#endif
 };
 
 struct ggml_backend_cuda_buffer_context {
@@ -1257,9 +1263,12 @@ struct ggml_backend_cuda_buffer_context {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaDeviceSynchronize());
             for (size_t i = 0; i < elastic->is_mapped.size(); ++i) {
-                if (elastic->is_mapped[i]) {
+                if (elastic->is_mapped[i] || elastic->backing != 0) {
                     CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr + i*elastic->chunk, elastic->chunk));
                 }
+            }
+            if (elastic->backing != 0) {
+                CU_CHECK(cuMemRelease(elastic->backing));
             }
             CU_CHECK(cuMemAddressFree((CUdeviceptr) dev_ptr, va_size));
             return;
@@ -1624,7 +1633,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 
 // kimi-k3-spark patch 0045: an elastic buffer of the device's ordinary buffer type (so the scheduler, the graph
 // checks and the copy paths treat it as any CUDA buffer) with nothing mapped. nullptr without VMM.
-static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc(int device, size_t size) {
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc_impl(int device, size_t size, bool backed) {
 #if defined(GGML_USE_VMM)
     if (device < 0 || device >= ggml_backend_cuda_get_device_count() || !ggml_cuda_info().devices[device].vmm) {
         return nullptr;
@@ -1645,12 +1654,50 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc(int device, 
     ctx->elastic.reset(new ggml_cuda_elastic_map);
     ctx->elastic->chunk = chunk;
     ctx->elastic->is_mapped.assign(va_size/chunk, 0);
+    if (backed) {
+        // patch 0052: one zeroed chunk behind every address of the buffer
+        CUdevice cu_dev;
+        CU_CHECK(cuDeviceGet(&cu_dev, ggml_cuda_get_physical_device(device)));
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = (int) cu_dev;
+        CUmemAccessDesc access = {};
+        access.location = prop.location;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        const int64_t t0 = ggml_time_us();
+        if (cuMemCreate(&ctx->elastic->backing, chunk, &prop, 0) != CUDA_SUCCESS) {
+            GGML_LOG_ERROR("%s: creating the backing chunk failed\n", __func__);
+            ctx->elastic->backing = 0;
+            delete ctx;
+            CU_CHECK(cuMemAddressFree(base, va_size));
+            return nullptr;
+        }
+        for (size_t c = 0; c < va_size/chunk; ++c) {
+            CU_CHECK(cuMemMap(base + c*chunk, chunk, 0, ctx->elastic->backing, 0));
+        }
+        CU_CHECK(cuMemSetAccess(base, va_size, &access, 1));
+        CUDA_CHECK(cudaMemset((void *) base, 0, chunk));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        GGML_LOG_INFO("%s: backed elastic buffer: %.2f GiB of address space on one %zu KiB zero chunk (%.1f ms)\n", __func__,
+            va_size/1024.0/1024.0/1024.0, chunk/1024, (ggml_time_us() - t0)/1000.0);
+    }
     return ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(device), ggml_backend_cuda_buffer_interface, ctx, size);
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(size);
+    GGML_UNUSED(backed);
     return nullptr;
 #endif
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc(int device, size_t size) {
+    return ggml_backend_cuda_elastic_buffer_alloc_impl(device, size, false);
+}
+
+// patch 0052: the backed variant (see ggml_cuda_elastic_map::backing)
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc_backed(int device, size_t size) {
+    return ggml_backend_cuda_elastic_buffer_alloc_impl(device, size, true);
 }
 
 #if defined(__linux__)
@@ -1801,6 +1848,7 @@ static size_t ggml_backend_cuda_elastic_buffer_set_ranges(ggml_backend_buffer_t 
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     const CUdeviceptr base = (CUdeviceptr) ctx->dev_ptr;
     bool failed = false;
+    bool synced = false;
     for (size_t c = 0; c < n_chunks && !failed;) {
         if (!want[c] || m.is_mapped[c]) {
             c++;
@@ -1813,8 +1861,20 @@ static size_t ggml_backend_cuda_elastic_buffer_set_ranges(ggml_backend_buffer_t 
                 failed = true;
                 break;
             }
+            if (m.backing != 0) {
+                // patch 0052: the backing chunk leaves this address; a kernel still running may read it
+                if (!synced) {
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    synced = true;
+                }
+                CU_CHECK(cuMemUnmap(base + e*m.chunk, m.chunk));
+            }
             if (cuMemMap(base + e*m.chunk, m.chunk, 0, h, 0) != CUDA_SUCCESS) {
                 cuMemRelease(h);
+                if (m.backing != 0) {
+                    CU_CHECK(cuMemMap(base + e*m.chunk, m.chunk, 0, m.backing, 0));
+                    CU_CHECK(cuMemSetAccess(base + e*m.chunk, m.chunk, &access, 1));
+                }
                 failed = true;
                 break;
             }
@@ -1843,6 +1903,11 @@ static size_t ggml_backend_cuda_elastic_buffer_set_ranges(ggml_backend_buffer_t 
                     synced = true;
                 }
                 CU_CHECK(cuMemUnmap(base + c*m.chunk, m.chunk));
+                if (m.backing != 0) {
+                    // patch 0052: back to the shared zero chunk (kept zero: nothing the owner maps writes there)
+                    CU_CHECK(cuMemMap(base + c*m.chunk, m.chunk, 0, m.backing, 0));
+                    CU_CHECK(cuMemSetAccess(base + c*m.chunk, m.chunk, &access, 1));
+                }
                 m.is_mapped[c] = 0;
                 m.mapped -= m.chunk;
             }
@@ -6213,6 +6278,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_elastic_buffer_alloc") == 0) {
         return (void *)ggml_backend_cuda_elastic_buffer_alloc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_buffer_alloc_backed") == 0) {
+        return (void *)ggml_backend_cuda_elastic_buffer_alloc_backed;
     }
     if (strcmp(name, "ggml_backend_cuda_host_kv_buffer_alloc") == 0) {
         return (void *)ggml_backend_cuda_host_kv_buffer_alloc;
