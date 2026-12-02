@@ -1992,10 +1992,10 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_pool_alloc<char> src1_q8_pool;
     char * src1_q8_1 = nullptr;
     bool q8_ready = false;
-    if (retain_q8) {
-        ctx.reserve_exact_q8(q8_bytes);
-        src1_q8_1 = (char *) ctx.exact_q8[ctx.curr_stream_no]->ptr;
-    } else if (ctx.q8_reuse_active && ctx.curr_stream_no == 0 && q8_bytes <= ctx.Q8_REUSE_CAP && ctx.q8_reuse[0].buf &&
+    // The reuse slots come first: with the N-column exact path on (retain_q8) they used to be bypassed, so every
+    // MMVQ quantized again (825 launches per decode token measured 2026-12-02, window prof). The slots are
+    // persistent cudaMalloc buffers like the exact arena, so the exact-columns path reads them the same way.
+    if (ctx.q8_reuse_active && ctx.curr_stream_no == 0 && q8_bytes <= ctx.Q8_REUSE_CAP && ctx.q8_reuse[0].buf &&
                src1->buffer && ggml_backend_buffer_get_usage(src1->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         auto * victim = &ctx.q8_reuse[0];
         for (auto & s : ctx.q8_reuse) {
@@ -2023,6 +2023,9 @@ void ggml_cuda_mul_mat_vec_q(
             victim->ne[0] = ne10; victim->ne[1] = ne11; victim->ne[2] = ne12; victim->ne[3] = ne13;
             victim->nb[0] = nb10; victim->nb[1] = nb11; victim->nb[2] = nb12; victim->nb[3] = nb13;
         }
+    } else if (retain_q8) {
+        ctx.reserve_exact_q8(q8_bytes);
+        src1_q8_1 = (char *) ctx.exact_q8[ctx.curr_stream_no]->ptr;
     } else {
         src1_q8_1 = src1_q8_pool.alloc(ctx.pool(), q8_bytes);
     }

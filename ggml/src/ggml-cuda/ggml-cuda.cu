@@ -7703,6 +7703,13 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
 }
 
+void ggml_backend_cuda_q8_reuse_stats(ggml_backend_t backend, uint64_t * hits, uint64_t * misses) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend));
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    if (hits)   { *hits   = ctx->q8_reuse_hits; }
+    if (misses) { *misses = ctx->q8_reuse_misses; }
+}
+
 int ggml_backend_cuda_get_device_count() {
     return ggml_cuda_info().device_count;
 }
@@ -8617,6 +8624,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_prefill_mmid_ms") == 0) {
         return (void *) ggml_cuda_prefill_mmid_ms;
+    }
+    if (strcmp(name, "ggml_backend_cuda_q8_reuse_stats") == 0) {
+        return (void *)ggml_backend_cuda_q8_reuse_stats;
     }
     if (strcmp(name, "ggml_backend_cuda_set_host_bank_hook") == 0) {
         return (void *)ggml_backend_cuda_set_host_bank_hook;
