@@ -3097,6 +3097,11 @@ struct llama_moe_cache::impl {
                         ggml_format_name(cached_split, "moe_cache_split.%s", l.experts[ip]->name);
                         ggml_backend_view_init(cached_split);
                         bindings[l.experts[ip]].cached_split = cached_split;
+                        const char * skip_zero = getenv("LLAMA_EXPERT_STORE_SPLIT_SKIP_ZERO");
+                        if (skip_zero != nullptr && strcmp(skip_zero, "1") == 0) {
+                            // src0 op_params[8]: zero slot + 1; CUDA mmvq only, ordinary banks stay unmarked.
+                            cached_split->op_params[8] = g.n_slots + 1;
+                        }
                     }
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
