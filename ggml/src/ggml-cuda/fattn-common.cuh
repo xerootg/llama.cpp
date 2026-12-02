@@ -1097,6 +1097,16 @@ void launch_fattn(
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
 
+    // patch 0056: batch-invariant split of decode attention. With GGML_CUDA_BATCH_INVARIANT=1 one query per stream
+    // (decode) on the sparse gather path splits each output tile's index list into fixed chunks of
+    // GGML_CUDA_BI_ATTN_CHUNK cells (rounded down to whole KV tiles of the kernel, at least one), one block per chunk, and combines
+    // the partial results of a tile in a fixed order (the uniform stream-K fixup, last chunk first). A chunk covers the
+    // same cells of the stream's own list whatever else is in the batch; the chunks past the stream's live count are
+    // empty and combine as exact no-ops, so the number of chunks (it follows the batch's longest list) does not change
+    // the bytes. At least two chunks per tile always, so every tile takes the same combine path.
+    const bool bi_split = use_sparse && stream_k && ggml_cuda_batch_invariant() && Q->ne[1] == 1 && ggml_cuda_bi_attn_chunk() > 0;
+    int bi_chunk_tiles  = 0;
+
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
     if (use_sparse) {
@@ -1104,6 +1114,12 @@ void launch_fattn(
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
         GGML_ASSERT(n_kv_max_query > 0);
         n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+        if (bi_split) {
+            // the lists get padded with -1 up to a whole number of chunks, at least two
+            bi_chunk_tiles = std::max(1, ggml_cuda_bi_attn_chunk() / nbatch_fa);
+            const int chunk = bi_chunk_tiles*nbatch_fa;
+            n_kv_max = std::max(2*chunk, ((n_kv_max + chunk - 1) / chunk) * chunk);
+        }
 
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
@@ -1172,7 +1188,11 @@ void launch_fattn(
         blocks_num.y = 1;
         blocks_num.z = 1;
 
-        if(use_stream_k) {
+        if (bi_split) {
+            // patch 0056: one block per chunk of every tile; ntiles_KV is a multiple of the chunk (see above)
+            GGML_ASSERT(ntiles_KV % bi_chunk_tiles == 0 && ntiles_KV / bi_chunk_tiles >= 2);
+            blocks_num.x = ntiles_dst * (ntiles_KV / bi_chunk_tiles);
+        } else if(use_stream_k) {
             const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
             // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
             // Only do this if the occupancy loss from rounding is acceptable.

@@ -1539,7 +1539,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stream);
             };
 
-            if (!batch_invariant && should_use_small_k(c_ncols_dst)) {
+            // patch 0056: small-K only packs more rows into a block, each row keeps the same warps and K partition, so
+            // it computes the same bits and batch-invariant mode may keep it (GGML_CUDA_BI_FUSE=1); halve-iters doubles
+            // the warps of a row and stays off
+            if ((!batch_invariant || ggml_cuda_bi_fuse()) && should_use_small_k(c_ncols_dst) &&
+                    (!batch_invariant || calc_nwarps(type, 1, table_id, true) == calc_nwarps(type, 1, table_id))) {
                 launch(std::true_type{},  std::false_type{});
             } else if (!batch_invariant && should_halve_iters()) {
                 launch(std::false_type{}, std::true_type{});
