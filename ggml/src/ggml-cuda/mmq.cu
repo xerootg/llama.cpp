@@ -7,15 +7,48 @@
 
 // kimi-k3-spark patch 0003: the experts of a MoE cache bank number in the tens of thousands (its slots), a batch uses
 // a few hundred of them at most, and the kernel's z dimension walks every expert. Compact the ones with columns into
-// a list: out[0] = count, out[1..] = the expert indices (any order).
+// a list: out[0] = count, out[1..] = the expert indices.
+// Patch 0042: the list is in ascending expert order. An atomicAdd compaction gave a different order every run, and
+// the stream-k decomposition walks the list in order, so an expert's K split points (its summation order) changed
+// from run to run: identical inputs and weights, different bytes (found on the GH200, whose prefill uses this path).
+// One block of 1024 threads does a stable ballot/prefix compaction; the list is tiny and n_experts is ~20k.
 static __global__ void k_mmq_compact_experts(const int32_t * __restrict__ expert_bounds, const int n_experts, int32_t * __restrict__ out) {
-    const int e = blockIdx.x*blockDim.x + threadIdx.x;
-    if (e >= n_experts) {
-        return;
+    __shared__ int warp_counts[32];
+    __shared__ int base;
+    const int lane    = threadIdx.x & 31;
+    const int warp    = threadIdx.x >> 5;
+    const int n_warps = blockDim.x >> 5;
+    if (threadIdx.x == 0) {
+        base = 0;
     }
-    if (expert_bounds[e + 1] > expert_bounds[e]) {
-        const int i = atomicAdd(out, 1);
-        out[1 + i] = e;
+    __syncthreads();
+    for (int e0 = 0; e0 < n_experts; e0 += blockDim.x) {
+        const int e = e0 + threadIdx.x;
+        const bool used = e < n_experts && expert_bounds[e + 1] > expert_bounds[e];
+        const unsigned mask = __ballot_sync(0xffffffff, used);
+        if (lane == 0) {
+            warp_counts[warp] = __popc(mask);
+        }
+        __syncthreads();
+        int off = base;
+        for (int w = 0; w < warp; ++w) {
+            off += warp_counts[w];
+        }
+        if (used) {
+            out[1 + off + __popc(mask & ((1u << lane) - 1u))] = e;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int total = 0;
+            for (int w = 0; w < n_warps; ++w) {
+                total += warp_counts[w];
+            }
+            base += total;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[0] = base;
     }
 }
 
@@ -475,7 +508,7 @@ void ggml_cuda_mul_mat_q(
         } else if (ne02 > 1024 && !no_compact) {
             expert_list.alloc(ne02 + 1);
             CUDA_CHECK(cudaMemsetAsync(expert_list.get(), 0, sizeof(int32_t), stream));
-            k_mmq_compact_experts<<<(ne02 + 255)/256, 256, 0, stream>>>(expert_bounds.get(), (int) ne02, expert_list.get());
+            k_mmq_compact_experts<<<1, 1024, 0, stream>>>(expert_bounds.get(), (int) ne02, expert_list.get());
             CUDA_CHECK(cudaGetLastError());
             cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
