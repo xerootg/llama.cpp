@@ -59,6 +59,13 @@ GGML_BACKEND_API bool ggml_backend_cuda_bank_memset(void * dst, int value, size_
 typedef void (*ggml_backend_cuda_host_bank_hook_t)(void * user_data, const struct ggml_tensor * slot_map, int kind, const int32_t * ids, int64_t n_ids);
 GGML_BACKEND_API void ggml_backend_cuda_set_host_bank_hook(ggml_backend_cuda_host_bank_hook_t fn, void * user_data);
 
+// GGML_CUDA_Q8_REUSE: how many MMVQ activations were served from a reuse slot (hits) or quantized into one
+// (misses) on this backend since it was created. Counted when a graph is evaluated or captured, not on a CUDA graph
+// replay. Also via ggml_backend_reg_get_proc_address("ggml_backend_cuda_q8_reuse_stats"), for builds that load the
+// CUDA backend dynamically.
+typedef void (*ggml_backend_cuda_q8_reuse_stats_t)(ggml_backend_t backend, uint64_t * hits, uint64_t * misses);
+GGML_BACKEND_API void ggml_backend_cuda_q8_reuse_stats(ggml_backend_t backend, uint64_t * hits, uint64_t * misses);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
 #ifdef  __cplusplus

@@ -387,6 +387,12 @@ else()
     llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
 endif()
 
+if (GGML_CUDA)
+    # Q8 reuse slots under the exact-columns path; finds the CUDA backend through the registry, so it also works
+    # with GGML_BACKEND_DL
+    llama_build_and_test(test-cuda-q8-reuse.cpp LINK ggml)
+endif()
+
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
