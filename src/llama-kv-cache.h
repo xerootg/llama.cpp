@@ -361,8 +361,13 @@ private:
         bool     refuse     = false;             // LLAMA_ELASTIC_KV_REFUSE=1
         size_t   floor      = (size_t) 2048 << 20; // LLAMA_ELASTIC_KV_FLOOR_MIB
         uint32_t stream_max = 0;                 // LLAMA_ELASTIC_KV_STREAM_MAX (cells, 0 = the stream's size)
+        uint32_t floor_cells = 0;                // patch 0060: LLAMA_ELASTIC_KV_FLOOR_CELLS, guaranteed share per stream
     };
     static const elastic_policy_t & elastic_policy();
+public:
+    static uint32_t elastic_floor_cells() { return elastic_policy().floor_cells; }
+    static size_t   elastic_policy_floor_bytes() { return elastic_policy().floor; }
+private:
     static void elastic_registry_add(llama_kv_cache * kv, const llama_model * mdl);
 public:
     // patch 0052: make sure the stream of seq_id has cells [0, n_cells) mapped (plus the usual pad and margin).
@@ -370,8 +375,21 @@ public:
     // would keep less than LLAMA_ELASTIC_KV_FLOOR_MIB after the expert cache gave back what it could, and
     // LLAMA_ELASTIC_KV_STREAM_MAX (cells) caps each stream (a fixed share). Always true when neither is set.
     bool elastic_reserve(llama_seq_id seq_id, uint32_t n_cells);
+
+    // patch 0060: guaranteed floor + burst (LLAMA_ELASTIC_KV_FLOOR_CELLS with LLAMA_ELASTIC_KV_REFUSE=1). Every stream may
+    // always grow to the floor; growth past it is allowed only while the memory that is free, plus what the expert cache
+    // can still release, covers it AND what the other streams need to reach their floors. llama_elastic_kv_reserve()
+    // does the accounting over all caches of the model, these are its per-cache parts.
+    bool     elastic_floor_mode() const { return elastic_ms && elastic_policy().refuse && elastic_policy().floor_cells > 0; }
+    uint32_t elastic_stream_of(llama_seq_id seq_id) const { return seq_to_stream[seq_id]; }
+    uint32_t elastic_target(uint32_t n_cells) const;   // cells mapped by a reserve of n_cells
+    uint32_t elastic_mapped(uint32_t s) const { return elastic_cells_s[s]; }
+    size_t   elastic_bytes_per_cell() const { return elastic_cell_bytes; }
+    size_t   elastic_floor_deficit(uint32_t s_excl) const; // bytes the other streams need to reach the floor
+    bool     elastic_reserve_floor(llama_seq_id seq_id, uint32_t n_cells, bool burst);
 private:
-    bool elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrink, bool may_refuse, const char * why);
+    std::vector<uint32_t> elastic_reserved_s; // patch 0060: cells of each stream's last reservation (no shrink below)
+    bool elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrink, bool may_refuse, const char * why, bool check_avail = true);
     void elastic_fit_used_ms(bool shrink, const char * why);
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())

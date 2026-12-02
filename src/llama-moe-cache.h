@@ -129,3 +129,10 @@ using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
 // reserve with those bytes taken. The valve re-arms them by itself once the memory is free again. No-op without a
 // running valve.
 void llama_moe_cache_make_room(size_t bytes);
+
+// kimi-k3-spark patch 0060: bytes of host cache slots the memory valve could still release (down to its floor), so a
+// caller can tell whether a growth of the KV cache can be met without taking memory that is promised elsewhere.
+// SIZE_MAX when there is no valve (nothing to account against).
+size_t llama_moe_cache_releasable();
+// patch 0060: host MemAvailable the valve keeps besides a make_room() request (0 without a valve)
+size_t llama_moe_cache_valve_reserve();
