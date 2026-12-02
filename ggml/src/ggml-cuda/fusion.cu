@@ -973,9 +973,12 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 
     // SPLIT_COLS retains a scratch expert row between tokens. Only the
     // singleton replay path can consume this layout with the production kernel.
+    // patch 0067: batch-invariant mode takes it too. Without the fold an N-column split step computes MUL and seven ADDs
+    // where every other step computes the fused fold (its sum contracts to FMAs): other bits, so a client's bytes moved
+    // with LLAMA_EXPERT_STORE_SPLIT_COLS=1 and with the size of the batch.
     auto exact_experts = [](const ggml_tensor * t) {
         const int64_t n = t->ne[2] * t->ne[3];
-        return ggml_cuda_exact_cols() && n >= 2 && n <= 8 &&
+        return (ggml_cuda_exact_cols() || ggml_cuda_batch_invariant()) && n >= 2 && n <= 8 &&
             t->nb[0] == sizeof(float) && t->nb[1] == t->ne[0] * sizeof(float) &&
             t->nb[2] >= t->ne[1] * t->nb[1] && t->nb[3] >= t->ne[2] * t->nb[2];
     };
@@ -2878,7 +2881,10 @@ static void ggml_cuda_exact_moe_weighted_reduction(
         ggml_backend_cuda_context & ctx, const ggml_tensor * experts,
         const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst) {
     const int64_t n = experts->ne[2] * experts->ne[3];
-    if (!ggml_cuda_exact_cols() || n < 2 || n > 8) {
+    // patch 0067: in batch-invariant mode only the strided split-column layout is folded token by token (the kernel
+    // is per token, so the bits are those of the one launch); contiguous experts keep the one launch
+    const bool strided = ggml_cuda_batch_invariant() && !ggml_is_contiguous(experts);
+    if ((!ggml_cuda_exact_cols() && !strided) || n < 2 || n > 8) {
         ggml_cuda_op_moe_weighted_reduction(ctx, experts, expert_scale, weights, dst);
         return;
     }
