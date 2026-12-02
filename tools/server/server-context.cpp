@@ -15,6 +15,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "../../src/llama-ext.h" // staging API: llama_set_exact_verify (patch 0070)
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
@@ -30,6 +31,7 @@
 #include <utility>
 #include <fstream>
 #include <climits>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 
@@ -341,6 +343,91 @@ int server_client_priority(const std::map<std::string, std::string> & headers, s
     return it->second.priority;
 }
 
+// kimi-k3-spark patch 0070: exact speculative decoding.
+//
+// LLAMA_SPEC_EXACT=1 (exact value, inert when unset) makes speculation invisible in the output: a slot's bytes are the
+// same with and without drafts, alone and batched. Three parts:
+//  - the draft is verified with the sampler of the slot, one sample and one accept per emitted token, so the sampler
+//    state (RNG included) advances exactly as without drafts; a draft token is kept only if it is the token that was
+//    sampled (the rejection and replay verifiers, which change the output distribution's realisation, are not used);
+//  - the batch that holds draft tokens is computed with llama_set_exact_verify, so every logits row has the bits of
+//    the single-token decode step it replaces, and it holds no prompt tokens (LLAMA_PREFILL_ISOLATE=1 is required);
+//  - the slot's token list, context and stop checks advance one emitted token at a time, as without drafts.
+// Every sequence of such a batch gets the same number of draft tokens, so the batch is one ubatch (one forward pass)
+// and the rollback snapshots of the recurrent layers are valid without [TAG_RECURRENT_ROLLBACK_SPLITS].
+//
+// LLAMA_SPEC_EXACT_COLS (default 4): columns (sequences x tokens) of a batch with drafts; with G slots generating
+// each gets floor(cols / G) - 1 draft tokens, so drafting stops by itself when the step is already full of clients.
+// LLAMA_SPEC_EXACT_TRACE=1 (debug): log slot, index, token and an FNV-1a hash of the logits row of every sampled token.
+static bool server_spec_exact() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SPEC_EXACT");
+        if (e == nullptr || std::strcmp(e, "1") != 0) {
+            return false;
+        }
+        // a prompt ubatch must not share a batch with draft tokens: it would be computed with the verification graph
+        const char * iso = std::getenv("LLAMA_PREFILL_ISOLATE");
+        if (iso == nullptr || std::strcmp(iso, "1") != 0) {
+            GGML_ABORT("LLAMA_SPEC_EXACT=1 requires LLAMA_PREFILL_ISOLATE=1");
+        }
+        return true;
+    }();
+    return on;
+}
+
+static int server_spec_exact_cols() {
+    static const int cols = [] {
+        const char * e = std::getenv("LLAMA_SPEC_EXACT_COLS");
+        const int v = e != nullptr ? atoi(e) : 4;
+        return std::max(1, std::min(v, 64));
+    }();
+    return cols;
+}
+
+// kimi-k3-spark patch 0070: the draft context shares the expert store and the backend's host-bank mailbox with the
+// target context, and its catch-up decode (common_speculative_process, after every target batch) is launched without
+// a synchronize. If it is still on the GPU when the target's next decode reaches its first expert lookup, the two
+// contexts' requests collide in the mailbox: wrong experts in a lookup, or the expert store's abort ("has slot -1
+// after the plan"; seen once on the Spark, window mtp2 leg S3). So the draft context is synchronized before every
+// target decode. LLAMA_SPEC_DFT_SYNC=0 turns that off (only to demonstrate the collision; the backend then aborts
+// by itself unless GGML_CUDA_HOST_BANK_OWNER_CHECK=0).
+static bool server_spec_dft_sync() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SPEC_DFT_SYNC");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+// LLAMA_SPEC_EXACT_COUPLED (default 1; 0 = the drafter's own greedy pick): the drafter samples every draft token with
+// a copy of the slot's sampler, i.e. with the chain and the random draws the target will use. It changes which
+// tokens are drafted, never what is emitted.
+static bool server_spec_exact_coupled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SPEC_EXACT_COUPLED");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+static void server_spec_trace(int slot_id, int64_t i_gen, llama_token id, llama_context * ctx, int idx) {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SPEC_EXACT_TRACE");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    if (!on) {
+        return;
+    }
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    const size_t n = (size_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))) * sizeof(float);
+    const uint8_t * b = (const uint8_t *) logits;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h = (h ^ b[i]) * 1099511628211ULL;
+    }
+    fprintf(stderr, "SPEC_TRACE %d %lld %d %016llx\n", slot_id, (long long) i_gen, (int) id, (unsigned long long) h);
+}
+
 struct server_slot {
     int id;
 
@@ -360,6 +447,9 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+
+    // patch 0070: the copy of smpl the drafter samples with (coupled drafting), remade for every draft
+    common_sampler_ptr spec_smpl_cpl;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -4073,7 +4163,12 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+
+                if (server_spec_exact() && slot.task->params.sampling.n_probs > 0) {
+                    // patch 0070: the verification path fills no token probabilities, so such a request decodes plainly
+                    n_draft_max = 0;
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4100,7 +4195,8 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
-                        const bool spec_reject = slot.use_spec_rejection();
+                        // patch 0070: exact mode drafts greedily and verifies by sample-and-match
+                        const bool spec_reject = slot.use_spec_rejection() && !server_spec_exact();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -4114,17 +4210,63 @@ private:
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
 
+                        if (server_spec_exact() && server_spec_exact_coupled()) {
+                            // patch 0070: the drafter samples with a copy of this slot's sampler, which stands
+                            // where the target will sample the first draft position
+                            slot.spec_smpl_cpl.reset(common_sampler_clone(slot.smpl.get()));
+                            common_speculative_get_draft_params(spec.get(), slot.id).smpl_cpl = slot.spec_smpl_cpl.get();
+                        }
+
                         drafting.push_back(&slot);
                     }
                 }
             }
         });
 
+        if (server_spec_exact() && spec) {
+            // patch 0070: the draft budget of this step follows the number of slots that decode in it
+            const int n_gen  = (int) generating.size();
+            const int n_step = n_gen > 0 ? server_spec_exact_cols() / n_gen - 1 : 0;
+
+            bool reuse = false;
+            for (auto * slot : generating) {
+                reuse = reuse || (std::find(drafting.begin(), drafting.end(), slot) == drafting.end() && !slot->spec_draft.empty());
+            }
+            GGML_ASSERT(!reuse && "exact speculation never replays a draft");
+
+            for (auto * slot : drafting) {
+                auto & dp = common_speculative_get_draft_params(spec.get(), slot->id);
+                dp.n_max = std::min(dp.n_max, n_step);
+                if (dp.n_max <= 0) {
+                    dp.drafting = false;
+                }
+            }
+            if (n_step <= 0) {
+                drafting.clear();
+            }
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+        }
+
+        if (server_spec_exact() && spec && !drafting.empty()) {
+            // patch 0070: the same number of draft tokens for every slot of the step (none if one slot has none), so
+            // the step stays one ubatch and every rollback finds its snapshot
+            size_t n_equal = std::numeric_limits<size_t>::max();
+            for (auto * slot : generating) {
+                const bool drafted = std::find(drafting.begin(), drafting.end(), slot) != drafting.end();
+                n_equal = std::min(n_equal, drafted ? slot->spec_draft.size() : (size_t) 0);
+            }
+            for (auto * slot : drafting) {
+                if (slot->spec_draft.size() > n_equal) {
+                    slot->spec_draft.resize(n_equal);
+                }
+                GGML_ASSERT(slot->spec_draft_q.empty());
+            }
         }
 
         // make checkpoints if needed
@@ -4905,8 +5047,24 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        if (server_spec_exact()) {
+            // patch 0070: a batch with draft tokens computes every token as a single-token decode step would
+            bool has_draft = false;
+            for (auto & slot : slots) {
+                has_draft = has_draft || !slot.spec_i_batch.empty();
+            }
+            // a generation step is a few tokens, so it is never cut into several llama_process calls
+            GGML_ASSERT((!has_draft || (off == 0 && batch.view.size() == batch.size())) &&
+                    "exact speculation: the batch with draft tokens must be decoded in one piece");
+            llama_set_exact_verify(ctx_tgt, has_draft);
+        }
+
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            if (ctx_dft != nullptr && server_spec_dft_sync()) {
+                // patch 0070: the draft context's catch-up decode must be off the GPU before the target's lookups
+                llama_synchronize(ctx_dft);
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
@@ -5111,6 +5269,7 @@ private:
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
+            server_spec_trace(slot.id, slot.stats.n_gen, id, slot.ctx_tgt, tok_idx);
 
             slot.i_batch = -1;
 
@@ -5174,7 +5333,13 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (server_spec_exact()) {
+                    // patch 0070: one sample and one accept per emitted token, as without drafts
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    for (size_t i = 0; i < accepted.size(); ++i) {
+                        server_spec_trace(slot.id, slot.stats.n_gen + (int64_t) i, accepted[i], slot.ctx_tgt, slot.spec_i_batch[i]);
+                    }
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
@@ -5195,6 +5360,9 @@ private:
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rollback > llama_n_rs_seq(ctx_tgt));
+
+                GGML_ASSERT(!(server_spec_exact() && n_rollback > 0 && use_ckpt_tgt) &&
+                        "exact speculation rolls back with the recurrent snapshots only");
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5255,6 +5423,50 @@ private:
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
+            }
+
+            if (server_spec_exact()) {
+                // patch 0070: emit the tokens one at a time. Each stop check sees the token list it sees without
+                // drafts (the tokens before the one being emitted), and a stop leaves the list and the context where
+                // a plain decode leaves them: nothing after the last emitted token stays.
+                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+
+                bool stopped = false;
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    completion_token_output result;
+
+                    result.tok          = ids[i];
+                    result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                    result.prob         = 1.0f;
+
+                    slot.stats.n_gen += 1;
+
+                    if (!process_token(result, slot)) {
+                        stopped = true;
+                        break;
+                    }
+
+                    if (i + 1 < ids.size()) {
+                        slot.prompt.tokens.push_back(ids[i]); // an accepted draft token, already in the context
+                    }
+                }
+
+                // one rollback for the rejected draft tokens and for the accepted ones after a stop
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+                if (stopped) {
+                    slot.print_timings();
+                    send_final_response(slot);
+                    slot.release();
+
+                    return;
+                }
+
+                slot.sampled = ids.back(); // the next token to decode
+
+                slot.print_timings_tg();
+
+                return;
             }
 
             // add accepted tokens to the prompt

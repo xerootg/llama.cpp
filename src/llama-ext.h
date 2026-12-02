@@ -103,6 +103,13 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
 LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
+// kimi-k3-spark patch 0070: exact verification of speculative drafts.
+// While set, a ubatch that holds several tokens per sequence computes every token with the arithmetic of a
+// single-token decode step (glm5-next: one attention call per token index, one query per stream), so its logits are
+// bitwise those of decoding the tokens one step at a time. Meant for generation-only batches (the sampled token plus
+// its draft tokens); leave it off for prompt batches, whose arithmetic it would change.
+LLAMA_API void llama_set_exact_verify(struct llama_context * ctx, bool value);
+
 // Select which appended NextN block the DECODER_MTP graph runs (offset past
 // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
 // chain multiple trained NextN heads. Default 0 (first head).

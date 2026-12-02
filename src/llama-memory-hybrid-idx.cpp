@@ -111,7 +111,17 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                     return e != nullptr && strcmp(e, "1") == 0;
                 }();
 
-                ubatch = balloc.split_equal(n_ubatch, !unified && !stream_holes, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                // kimi-k3-spark patch 0070: LLAMA_RS_KEEP_TAIL=0 (exact value, inert when unset) splits a batch as
+                // without rollback snapshots, so that a prompt is cut into the same ubatches (and so computes the same
+                // bytes) whether speculation is configured or not. The caller then has to give every sequence of a
+                // batch it may roll back the same number of tokens (the server's exact speculation does); a rollback
+                // into a plane that was not written is refused (llama_memory_recurrent::rs_valid).
+                static const bool keep_tail = [] {
+                    const char * e = getenv("LLAMA_RS_KEEP_TAIL");
+                    return !(e != nullptr && strcmp(e, "0") == 0);
+                }();
+
+                ubatch = balloc.split_equal(n_ubatch, !unified && !stream_holes, n_rs_seq > 0 && keep_tail ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {

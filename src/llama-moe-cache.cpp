@@ -4357,6 +4357,27 @@ struct llama_moe_cache::impl {
         impl * self = static_cast<impl *>(ud);
         const uint64_t t_hook = self->remote_trace_on ? remote_ns() : 0; // LLAMA_EXPERT_STORE_REMOTE_TRACE
         const auto it = self->layer_of.find(slot_map);
+        {
+            // LLAMA_EXPERT_STORE_TEST_HOOK_DELAY=<layer>:<ms> (tests only, patch 0070): the hook of that layer sleeps
+            // first, as a fill with slow reads would; with layer 45 (the MTP block) it holds the draft context's
+            // lookup in service long enough for an unsynchronized target decode to collide with it
+            static const std::pair<int, int> test_delay = [] {
+                std::pair<int, int> r(-1, 0);
+                const char * e = getenv("LLAMA_EXPERT_STORE_TEST_HOOK_DELAY");
+                if (e != nullptr && sscanf(e, "%d:%d", &r.first, &r.second) != 2) {
+                    r = { -1, 0 };
+                }
+                return r;
+            }();
+            if (test_delay.second > 0 && it != self->layer_of.end() && (int) it->second == test_delay.first) {
+                static std::atomic<bool> told{false};
+                if (!told.exchange(true)) {
+                    LLAMA_LOG_WARN("%s: LLAMA_EXPERT_STORE_TEST_HOOK_DELAY: the hook of layer %d sleeps %d ms on every call (tests only)\n",
+                        __func__, test_delay.first, test_delay.second);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(test_delay.second));
+            }
+        }
         if (it == self->layer_of.end()) {
             if (kind == 0) {
                 // a real lookup the GPU is waiting for: without its fill it would read -1 as an expert slot

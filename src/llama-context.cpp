@@ -208,6 +208,7 @@ llama_context::llama_context(
     cparams.embeddings              = params.embeddings;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
+    cparams.exact_verify            = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
     cparams.warmup                  = false;
@@ -1527,6 +1528,13 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
     cparams.embeddings_nextn        = value;
     cparams.embeddings_nextn_masked = masked;
+}
+
+void llama_context::set_exact_verify(bool value) {
+    // kimi-k3-spark patch 0070: the flag is part of the graph parameters (llm_graph_params::allow_reuse), so a change
+    // rebuilds the graph. It needs no new reservation: the per-token attention calls of a verify ubatch (a few tokens)
+    // are far below the worst case that was reserved (a full prompt ubatch).
+    cparams.exact_verify = value;
 }
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
@@ -4788,6 +4796,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+void llama_set_exact_verify(llama_context * ctx, bool value) {
+    ctx->set_exact_verify(value);
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

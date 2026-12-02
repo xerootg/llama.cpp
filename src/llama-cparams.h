@@ -35,6 +35,8 @@ struct llama_cparams {
     bool embeddings;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+    bool exact_verify;            // kimi-k3-spark patch 0070: several tokens of a sequence in one ubatch compute each token
+                                  //   with the arithmetic of a single-token decode step (speculative verification)
     bool causal_attn;
     bool offload_kqv;
     bool flash_attn;
