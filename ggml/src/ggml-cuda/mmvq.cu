@@ -1489,7 +1489,23 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return idle * 8 <= iters_wide * 2;
     };
 
-    if (has_ids && ncols_dst > 1) {
+    // patch 0054: batch invariance. Every MUL_MAT_ID width (1 included) runs the one-warp-per-token MoE kernel, so a
+    // token's expert rows do not depend on how many tokens share the launch. Dense widths keep the 4-warp K partition
+    // of widths 1..4: wider batches run in chunks of at most four columns, and width 1 drops small-K and halve-iters.
+    const bool batch_invariant = ggml_cuda_batch_invariant();
+    if (batch_invariant && !has_ids && ncols_dst > 4) {
+        for (int c0 = 0; c0 < ncols_dst; c0 += 4) {
+            const int nc = std::min(4, ncols_dst - c0);
+            mul_mat_vec_q_switch_ncols_dst<type>(
+                vx, (const block_q8_1 *) vy + int64_t(c0) * stride_col_y, ids, fusion, dst + int64_t(c0) * stride_col_dst,
+                ncols_x, nrows_x, nc, stride_row_x, stride_col_y, stride_col_dst,
+                nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+        }
+        return;
+    }
+
+    if (has_ids && (ncols_dst > 1 || batch_invariant)) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
@@ -1523,9 +1539,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stream);
             };
 
-            if (should_use_small_k(c_ncols_dst)) {
+            if (!batch_invariant && should_use_small_k(c_ncols_dst)) {
                 launch(std::true_type{},  std::false_type{});
-            } else if (should_halve_iters()) {
+            } else if (!batch_invariant && should_halve_iters()) {
                 launch(std::false_type{}, std::true_type{});
             } else {
                 launch(std::false_type{}, std::false_type{});
@@ -1621,7 +1637,7 @@ static bool mul_mat_vec_q6_K_tma_try(
         const char * env = getenv("GGML_CUDA_MMVQ_Q6K_TMA");
         return env == nullptr ? 1 : atoi(env);
     }();
-    if (mode == 0) {
+    if (mode == 0 || ggml_cuda_batch_invariant()) {
         return false;
     }
     const int device = ggml_cuda_get_device();

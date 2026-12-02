@@ -15,6 +15,8 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
                               ggml_sort_order  order,
                               cudaStream_t     stream);
 #endif  // GGML_CUDA_USE_CUB
+void argsort_f32_i32_cuda_bi(ggml_cuda_pool & pool, const float * x, int * dst, const int ncols, const int nrows,
+                             ggml_sort_order order, cudaStream_t stream);
 void argsort_f32_i32_cuda_bitonic(const float *   x,
                                   int *           dst,
                                   const int       ncols,

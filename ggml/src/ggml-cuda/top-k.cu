@@ -296,6 +296,22 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int device = ggml_cuda_get_device();
 
+    // patch 0054: batch invariance. The k first entries of the total-order argsort: the selected set (and its order)
+    // does not depend on the number of rows, the row width beyond the live entries or tie handling of a kernel.
+    if (ggml_cuda_batch_invariant()) {
+        const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) ncols * sizeof(int), nrows);
+        ggml_cuda_pool_alloc<int> tmp_alloc(pool, (size_t) ncols * chunk_nrows);
+        for (int64_t i = 0; i < nrows; i += chunk_nrows) {
+            const int iter_nrows = std::min(chunk_nrows, nrows - i);
+            argsort_f32_i32_cuda_bi(pool, src0_d, tmp_alloc.get(), ncols, iter_nrows, GGML_SORT_ORDER_DESC, stream);
+            CUDA_CHECK(cudaMemcpy2DAsync(dst_d, k * sizeof(int), tmp_alloc.get(), ncols * sizeof(int), k * sizeof(int), iter_nrows,
+                                         cudaMemcpyDeviceToDevice, stream));
+            src0_d += (size_t) ncols * iter_nrows;
+            dst_d  += (size_t) k     * iter_nrows;
+        }
+        return;
+    }
+
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;

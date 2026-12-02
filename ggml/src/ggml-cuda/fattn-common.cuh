@@ -1163,7 +1163,10 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        // patch 0054: batch invariance. Decode (one query per stream) gives every output tile one block that walks the
+        // tile's whole KV range in order: stream-K seams move with the number of streams and the KV length.
+        const bool bi_decode    = ggml_cuda_batch_invariant() && Q->ne[1] == 1;
+        const bool use_stream_k = !bi_decode && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;

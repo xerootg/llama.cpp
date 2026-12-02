@@ -3016,6 +3016,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
         return ggml_cuda_should_fuse_mul_mat_vec_f(&one);
     }
 
+    // patch 0054: the vector-kernel fusions only exist for one column, a batch computes the unfused ops
+    if (ggml_cuda_batch_invariant()) {
+        return false;
+    }
+
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -3062,6 +3067,12 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return ggml_cuda_should_fuse_mul_mat_vec_q(&one);
     }
 
+    // patch 0054: dense (MUL_MAT) fusions only exist for one column; MUL_MAT_ID fusions run the per-token MoE kernel
+    // at every width and stay
+    if (ggml_cuda_batch_invariant() && tensor->op == GGML_OP_MUL_MAT) {
+        return false;
+    }
+
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -3092,6 +3103,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (ggml_cuda_fusion_class_disabled(ggml_cuda_fusion_class::shared_expert)) { return false; }
+    // patch 0054: the shared expert computes as a plain dense matvec at every width
+    if (ggml_cuda_batch_invariant()) { return false; }
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
         return false;
     }
@@ -3254,6 +3267,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // patch 0054: batch invariance. The float vector kernel's reduction depends on K only, keep every width up to
+    // MMVF_MAX_BATCH_SIZE on it instead of switching to MMF/cuBLAS (TF32 tensor cores) at 3-4 columns.
+    if (ggml_cuda_batch_invariant() && ne11 <= MMVF_MAX_BATCH_SIZE &&
+            ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, 1)) {
+        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+        return;
+    }
 
     if (ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.

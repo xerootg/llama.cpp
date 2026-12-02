@@ -167,11 +167,39 @@ static inline __device__ void ggml_cuda_swap(T & a, T & b) {
     b = tmp;
 }
 
-// One compare-exchange of the bitonic network at (k, j) for column col.
+// patch 0054: a total order for batch invariance. a goes before b when its value comes first in the sort order, or
+// when the values are equal (+0 and -0 included) and a has the lower index; padding columns go last. The sorted row is
+// then unique: it does not depend on the padded width, the algorithm or the number of rows sorted together.
 template<ggml_sort_order order>
+static inline __device__ bool bitonic_before(const float * x_row, const int ncols, const int a, const int b) {
+    if (a >= ncols) {
+        return false;
+    }
+    if (b >= ncols) {
+        return true;
+    }
+    const float xa = x_row[a];
+    const float xb = x_row[b];
+    if (xa != xb) {
+        return order == GGML_SORT_ORDER_ASC ? xa < xb : xa > xb;
+    }
+    return a < b;
+}
+
+// One compare-exchange of the bitonic network at (k, j) for column col.
+template<ggml_sort_order order, bool tiebreak = false>
 static inline __device__ void bitonic_step(const float * x_row, int * dst_row, const int ncols, const int col, const int k, const int j) {
     const int ixj = col ^ j;
     if (ixj <= col) {
+        return;
+    }
+    if constexpr (tiebreak) {
+        const bool swap = (col & k) == 0 ?
+            bitonic_before<order>(x_row, ncols, dst_row[ixj], dst_row[col]) :
+            bitonic_before<order>(x_row, ncols, dst_row[col], dst_row[ixj]);
+        if (swap) {
+            ggml_cuda_swap(dst_row[col], dst_row[ixj]);
+        }
         return;
     }
     if ((col & k) == 0) {
@@ -198,7 +226,7 @@ static inline __device__ void bitonic_step(const float * x_row, int * dst_row, c
 // shared memory limit) sort with several columns per thread. Every
 // (k, j) stage runs all owned columns before the barrier; a pair
 // (col, col ^ j) is exchanged by the owner of its lower index only.
-template<ggml_sort_order order>
+template<ggml_sort_order order, bool tiebreak = false>
 static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int ncols, int ncols_pad) {
     const int row = blockIdx.x;
 
@@ -215,7 +243,7 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int n
     for (int k = 2; k <= ncols_pad; k *= 2) {
         for (int j = k / 2; j > 0; j /= 2) {
             for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
-                bitonic_step<order>(x_row, dst_row, ncols, col, k, j);
+                bitonic_step<order, tiebreak>(x_row, dst_row, ncols, col, k, j);
             }
             __syncthreads();
         }
@@ -264,6 +292,74 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     }
 }
 
+#ifdef GGML_CUDA_USE_CUB
+static __global__ void k_argsort_canonical_keys(const float * x, float * keys, const int64_t n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = x[i];
+        keys[i] = v == 0.0f ? 0.0f : v; // -0 sorts with +0, as in bitonic_before
+    }
+}
+
+static __global__ void k_argsort_row_offsets(int * offsets, const int ncols, const int nrows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i <= nrows) {
+        offsets[i] = i * ncols;
+    }
+}
+#endif // GGML_CUDA_USE_CUB
+
+// patch 0054: argsort in the total order of bitonic_before. Rows that fit in shared memory use the bitonic network
+// with the index tie-break; longer rows a stable segmented radix sort of the keys with -0 folded into +0 (stable: equal
+// keys keep ascending index order). Both give the same permutation.
+void argsort_f32_i32_cuda_bi(ggml_cuda_pool & pool, const float * x, int * dst, const int ncols, const int nrows,
+                             ggml_sort_order order, cudaStream_t stream) {
+    const int    ncols_pad  = next_power_of_2(ncols);
+    const size_t shared_mem = ncols_pad * sizeof(int);
+    if (shared_mem <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb) {
+        const dim3 block_dims(ncols_pad < CUDA_ARGSORT_BLOCK_SIZE ? ncols_pad : CUDA_ARGSORT_BLOCK_SIZE, 1, 1);
+        const dim3 block_nums(nrows, 1, 1);
+        if (order == GGML_SORT_ORDER_ASC) {
+            k_argsort_f32_i32<GGML_SORT_ORDER_ASC, true><<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        } else {
+            k_argsort_f32_i32<GGML_SORT_ORDER_DESC, true><<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        }
+        return;
+    }
+#ifdef GGML_CUDA_USE_CUB
+    const int64_t n = int64_t(ncols) * nrows;
+    ggml_cuda_pool_alloc<int>   idx_alloc(pool, n);
+    ggml_cuda_pool_alloc<float> keys_alloc(pool, n);
+    ggml_cuda_pool_alloc<float> keys_out_alloc(pool, n);
+    ggml_cuda_pool_alloc<int>   offsets_alloc(pool, nrows + 1);
+    static const int block_size = 256;
+    init_indices<<<dim3((ncols + block_size - 1) / block_size, nrows), block_size, 0, stream>>>(idx_alloc.get(), ncols, nrows);
+    k_argsort_canonical_keys<<<(n + block_size - 1) / block_size, block_size, 0, stream>>>(x, keys_alloc.get(), n);
+    // offsets on the device: no host copy or synchronization, so the sort can be captured into a CUDA graph
+    k_argsort_row_offsets<<<(nrows + 1 + block_size - 1) / block_size, block_size, 0, stream>>>(offsets_alloc.get(), ncols, nrows);
+    const int * off = offsets_alloc.get();
+    size_t temp_bytes = 0;
+    if (order == GGML_SORT_ORDER_ASC) {
+        CUDA_CHECK(DeviceSegmentedRadixSort::SortPairs(nullptr, temp_bytes, keys_alloc.get(), keys_out_alloc.get(),
+            idx_alloc.get(), dst, n, nrows, off, off + 1, 0, sizeof(float) * 8, stream));
+    } else {
+        CUDA_CHECK(DeviceSegmentedRadixSort::SortPairsDescending(nullptr, temp_bytes, keys_alloc.get(), keys_out_alloc.get(),
+            idx_alloc.get(), dst, n, nrows, off, off + 1, 0, sizeof(float) * 8, stream));
+    }
+    ggml_cuda_pool_alloc<uint8_t> temp_alloc(pool, temp_bytes);
+    if (order == GGML_SORT_ORDER_ASC) {
+        CUDA_CHECK(DeviceSegmentedRadixSort::SortPairs(temp_alloc.get(), temp_bytes, keys_alloc.get(), keys_out_alloc.get(),
+            idx_alloc.get(), dst, n, nrows, off, off + 1, 0, sizeof(float) * 8, stream));
+    } else {
+        CUDA_CHECK(DeviceSegmentedRadixSort::SortPairsDescending(temp_alloc.get(), temp_bytes, keys_alloc.get(), keys_out_alloc.get(),
+            idx_alloc.get(), dst, n, nrows, off, off + 1, 0, sizeof(float) * 8, stream));
+    }
+#else
+    GGML_UNUSED(pool);
+    GGML_ABORT("batch-invariant argsort of rows wider than shared memory needs CUB");
+#endif // GGML_CUDA_USE_CUB
+}
+
 void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const float * src0_d = (const float *)src0->data;
@@ -278,6 +374,17 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t nrows = ggml_nrows(src0);
 
     enum ggml_sort_order order = (enum ggml_sort_order) dst->op_params[0];
+
+    if (ggml_cuda_batch_invariant()) {
+        const int chunk_nrows = ggml_cuda_chunk_nrows(src0->nb[1], nrows);
+        for (int64_t i = 0; i < nrows; i += chunk_nrows) {
+            const int iter_nrows = std::min((int64_t) chunk_nrows, nrows - i);
+            argsort_f32_i32_cuda_bi(ctx.pool(), src0_d, (int *) dst_d, ncols, iter_nrows, order, stream);
+            src0_d += ncols * iter_nrows;
+            dst_d  += ncols * iter_nrows;
+        }
+        return;
+    }
 
 #ifdef GGML_CUDA_USE_CUB
     const int    ncols_pad      = next_power_of_2(ncols);
