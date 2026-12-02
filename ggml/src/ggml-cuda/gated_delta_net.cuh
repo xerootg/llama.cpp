@@ -15,6 +15,7 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     const float *   state_base = nullptr;
     const int32_t * state_ids  = nullptr;
     int64_t         state_row_stride = 0;
+    int64_t         state_n_rows     = 0; // > 0 (GGML_CUDA_GDN_STATE_CHECK=1): the kernel traps on a row outside the table
 };
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
