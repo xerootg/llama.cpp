@@ -263,6 +263,8 @@ private:
         llm_graph_result * gf_res_prev_active = nullptr;
     } pp_alt;
     int  pp_slice_layers = 0;     // LLAMA_PREFILL_SLICE_LAYERS (0: off)
+    uint32_t reserve_cap_pp = 0;    // patch 0062: KV cells the prompt graph is reserved for (0 = full depth)
+    uint32_t reserve_cap_tg = 0;    // patch 0062: KV cells per stream the decode graph is reserved for (0 = full depth)
     bool pp_swapped      = false; // the prompt scheduler is in `sched` right now
     void pp_swap();
     bool pp_route(const llama_batch_ext & batch) const;

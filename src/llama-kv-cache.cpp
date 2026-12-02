@@ -1652,6 +1652,18 @@ uint32_t llama_kv_cache::elastic_target(uint32_t n_cells) const {
     return std::min<uint32_t>(GGML_PAD(n_cells, pad) + pad + elastic_margin, get_size());
 }
 
+bool llama_kv_cache::elastic_any_stream_past(uint32_t n_cells) const {
+    if (!elastic_ms) {
+        return false;
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (std::max(v_cells[s].used_max_p1(), elastic_reserved_s.empty() ? 0u : elastic_reserved_s[s]) > n_cells) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t llama_kv_cache::elastic_floor_deficit(uint32_t s_excl) const {
     const uint32_t fl = elastic_target(elastic_policy().floor_cells);
     size_t r = 0;
@@ -1680,6 +1692,32 @@ bool llama_kv_cache::elastic_reserve_floor(llama_seq_id seq_id, uint32_t n_cells
             __func__, elastic_tag, elastic_tag[0] ? " " : "", s, n_cells, elastic_policy().floor_cells);
     }
     return ok;
+}
+
+// patch 0062: the prompt graph's compute buffer (see llama-kv-cache.h)
+static uint32_t g_pp_cap        = 0;   // cells the prompt graph is reserved for
+static double   g_pp_per_cell   = 0;   // bytes per cell past it
+static uint32_t g_pp_cells_now  = 0;   // cells the buffer has been granted up to
+
+void llama_elastic_kv_set_pp_compute(uint32_t cap, double per_cell) {
+    std::lock_guard<std::mutex> lock(elastic_registry_mutex);
+    g_pp_cap = cap;
+    g_pp_per_cell = per_cell;
+    g_pp_cells_now = cap;
+}
+
+bool llama_elastic_kv_pp_trim_wanted() {
+    std::lock_guard<std::mutex> lock(elastic_registry_mutex);
+    if (g_pp_cap == 0 || g_pp_cells_now <= g_pp_cap) {
+        return false;
+    }
+    for (auto & [kv, m] : elastic_registry) {
+        if (kv->elastic_any_stream_past(g_pp_cap)) {
+            return false;
+        }
+    }
+    g_pp_cells_now = g_pp_cap;
+    return true;
 }
 
 bool llama_elastic_kv_reserve(llama_context * ctx, llama_seq_id seq_id, int32_t n_cells) {
@@ -1713,6 +1751,13 @@ bool llama_elastic_kv_reserve(llama_context * ctx, llama_seq_id seq_id, int32_t 
             }
             deficit += kv->elastic_floor_deficit(s);
         }
+        // the prompt graph's compute buffer grows with the deepest conversation past its reserve (counted once)
+        size_t pp_grow = 0;
+        if (g_pp_cap > 0 && n > g_pp_cells_now) {
+            pp_grow = (size_t) ((double) (n - g_pp_cells_now)*g_pp_per_cell);
+            grow  += pp_grow;
+            burst += pp_grow;
+        }
         if (burst > 0) {
             const size_t avail = elastic_mem_available();
             const size_t rel   = llama_moe_cache_releasable();
@@ -1728,6 +1773,9 @@ bool llama_elastic_kv_reserve(llama_context * ctx, llama_seq_id seq_id, int32_t 
                 "growth %.2f + other slots' floors %.2f + reserve %.2f GB\n",
                 __func__, seq_id, n, burst/1e9, avail/1e9, rel == SIZE_MAX ? 0.0 : rel/1e9, grow/1e9, deficit/1e9, keep/1e9);
         }
+        if (pp_grow > 0) {
+            llama_moe_cache_make_room(pp_grow); // the compute buffer grows when the deep prompt graph first runs
+        }
         bool ok = true;
         for (auto & [kv, m] : elastic_registry) {
             if ((mdl == nullptr || m == mdl) && kv->elastic_floor_mode()) {
@@ -1736,6 +1784,9 @@ bool llama_elastic_kv_reserve(llama_context * ctx, llama_seq_id seq_id, int32_t 
                     break;
                 }
             }
+        }
+        if (ok && pp_grow > 0) {
+            g_pp_cells_now = n;
         }
         return ok;
     }
