@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cassert>
 #include <numeric>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 //
 // llama_kv_cache_dsa
@@ -28,6 +31,11 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     const layer_filter_cb & filter_lid,
     const  layer_reuse_cb & reuse) :
     hparams_lid(model.hparams), n_stream(unified ? 1 : n_seq_max) {
+
+    const char * exact = std::getenv("LLAMA_EXACT_ATTN_COLS");
+    if (exact && std::strcmp(exact, "1") == 0 && unified && n_seq_max > 1) {
+        throw std::runtime_error("LLAMA_EXACT_ATTN_COLS requires non-unified DSA KV streams for parallel requests");
+    }
 
     LLAMA_LOG_INFO("%s: creating main KV cache, size = %u cells\n", __func__, kv_size);
 

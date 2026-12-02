@@ -4342,7 +4342,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
         const char * value = std::getenv("LLAMA_EXACT_ATTN_COLS");
         return value && std::strcmp(value, "1") == 0;
     }();
-    if (exact && ubatch.n_tokens <= 8 &&
+    if (exact && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 8 &&
             ubatch.n_tokens == ubatch.n_seqs_unq && ubatch.n_seq_tokens == 1) {
         const auto ns = mctx_cur->get_mla()->get_n_stream();
         GGML_ASSERT(ns == ubatch.n_tokens && "exact DSA requires separate KV streams");
