@@ -2003,8 +2003,17 @@ static const char * ggml_backend_cuda_host_bank_buffer_type_name(ggml_backend_bu
     GGML_UNUSED(buft);
 }
 
+// patch 0078: the same bank in device memory (cudaMalloc); the hooks, the split GEMV and the scheduler treat it as
+// the host bank, but it is not host-addressable
+static const char * ggml_backend_cuda_device_bank_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    return GGML_CUDA_NAME "_DevBank";
+
+    GGML_UNUSED(buft);
+}
+
 static bool ggml_backend_buft_is_cuda_host_bank(ggml_backend_buffer_type_t buft) {
-    return buft->iface.get_name == ggml_backend_cuda_host_bank_buffer_type_name;
+    return buft->iface.get_name == ggml_backend_cuda_host_bank_buffer_type_name ||
+           buft->iface.get_name == ggml_backend_cuda_device_bank_buffer_type_name;
 }
 
 static void ggml_backend_cuda_host_bank_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -2038,6 +2047,31 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_host_bank_buffer_type() {
     };
 
     return &ggml_backend_cuda_buffer_type_host_bank;
+}
+
+static bool ggml_backend_cuda_device_bank_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    return false;
+
+    GGML_UNUSED(buft);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_device_bank_buffer_type() {
+    static struct ggml_backend_buffer_type ggml_backend_cuda_buffer_type_device_bank = {
+        /* .iface    = */ {
+            /* .get_name            = */ ggml_backend_cuda_device_bank_buffer_type_name,
+            /* .alloc_buffer        = */ ggml_backend_cuda_host_bank_buffer_type_alloc_buffer,
+            /* .alloc_buffer_n      = */ NULL,
+            /* .get_alignment       = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
+            /* .get_max_size        = */ NULL,
+            /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
+            /* .get_alloc_size_n    = */ NULL,
+            /* .is_host             = */ ggml_backend_cuda_device_bank_buffer_type_is_host,
+        },
+        /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), 0),
+        /* .context  = */ nullptr,
+    };
+
+    return &ggml_backend_cuda_buffer_type_device_bank;
 }
 
 // kimi-k3-spark patch 0003: a host callback before GET_ROWS of a host-bank tensor (the MoE cache's slot maps). The
@@ -2085,6 +2119,9 @@ static int ggml_cuda_host_bank_kind(const ggml_tensor * node) {
 static ggml_cuda_bank_mailbox * g_bank_mb   = nullptr; // host view, GGML_CUDA_MAX_STREAMS of them
 static ggml_cuda_bank_mailbox * g_bank_mb_d = nullptr; // device view
 static std::thread              g_bank_poller;
+// patch 0078: real lookups served per stream, host-only (the poller publishes with release, the launcher that waits
+// outside stream capture reads with acquire); the mailbox itself stays GPU/CPU shared memory
+static std::atomic<uint32_t>    g_bank_served[GGML_CUDA_MAX_STREAMS];
 static std::atomic<bool>        g_bank_poller_stop{false};
 static std::atomic<uint64_t>    g_bank_async_requests{0};
 
@@ -2178,6 +2215,7 @@ static void ggml_cuda_bank_poller_main() {
             call_hook(mb, 0);
             std::atomic_thread_fence(std::memory_order_seq_cst); // the fills and the slot map before the flag
             mb->done = 1;
+            g_bank_served[s].fetch_add(1, std::memory_order_release);
             served = true;
         }
         if (served) {
@@ -2321,11 +2359,28 @@ static void ggml_cuda_host_bank_request_async(ggml_backend_cuda_context & ctx, c
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    // patch 0078 (GGML_CUDA_HOST_BANK_LAUNCHER_WAIT=1, needed with the device bank): outside stream capture the
+    // launching thread waits here until the poller has served this lookup. Otherwise it runs thousands of launches
+    // ahead into a full launch queue while the GPU waits on the mailbox, and the poller's record copies into the
+    // device bank are never executed (deadlock seen 2026-11-27). The GPU keeps the queued work meanwhile.
+    static const bool launcher_wait = [] { const char * e = getenv("GGML_CUDA_HOST_BANK_LAUNCHER_WAIT"); return e != nullptr && e[0] == '1'; }();
+    const uint32_t expect = launcher_wait ? g_bank_served[s].load(std::memory_order_acquire) + 1 : 0;
     k_bank_request<<<1, threads, 0, stream>>>((const int32_t *) ids->data, n, &g_bank_mb_d[s], slot_map, (uint32_t) kind);
     CUDA_CHECK(cudaGetLastError());
     const CUdeviceptr done = (CUdeviceptr) (uintptr_t) &g_bank_mb_d[s].done;
     CU_CHECK(cuStreamWaitValue32((CUstream) stream, done, 1, CU_STREAM_WAIT_VALUE_EQ));
     CU_CHECK(cuStreamWriteValue32((CUstream) stream, done, 0, CU_STREAM_WRITE_VALUE_DEFAULT));
+    if (launcher_wait) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
+        if (cs == cudaStreamCaptureStatusNone) {
+            while ((int32_t) (g_bank_served[s].load(std::memory_order_acquire) - expect) < 0) {
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+            }
+        }
+    }
     if (!ggml_cuda_host_bank_hook_lean()) {
         g_bank_async_requests++;
     }
@@ -2564,6 +2619,125 @@ ggml_backend_buffer_t ggml_backend_cuda_host_bank_buffer_from_ptr(void * ptr, si
 
 static ggml_backend_buffer_t ggml_backend_cuda_prefill_bank_buffer_from_ptr(void * ptr, size_t size) {
     return ggml_backend_cuda_host_bank_buffer_impl(ptr, size, true);
+}
+
+// kimi-k3-spark patch 0078: the expert bank in device memory. On the GB10 the host bank (anonymous memory registered
+// with cudaHostRegister, read through the host page tables) streams at ~165 GB/s where the same kernel reads a
+// cudaMalloc allocation at ~227 GB/s (tools: mmvq-bench2, 2026-11-27). The CPU cannot write device memory, so the
+// store lands its reads in pinned staging and copies every record in with ggml_backend_cuda_bank_upload before it
+// is published. The buffer carries the host-bank buffer type, so the lookup hooks, the split GEMV and the scheduler
+// treat it exactly as the registered bank; only the address the kernels read from changes.
+ggml_backend_buffer_t ggml_backend_cuda_device_bank_buffer_alloc(size_t size) {
+#ifndef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+    GGML_LOG_ERROR("%s: the device bank needs the CUDA driver API (stream memory operations)\n", __func__);
+    GGML_UNUSED(size);
+    return nullptr;
+#else
+    ggml_cuda_set_device(0);
+    void * p = nullptr;
+    cudaError_t err = cudaMalloc(&p, size);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        GGML_LOG_ERROR("%s: cudaMalloc of %.2f MiB for the device bank failed: %s\n", __func__, size/1024.0/1024.0, cudaGetErrorString(err));
+        return nullptr;
+    }
+    CUDA_CHECK(cudaMemset(p, 0, size));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(0, p);
+    GGML_LOG_INFO("%s: device bank: %.2f MiB in device memory at %p\n", __func__, size/1024.0/1024.0, p);
+    return ggml_backend_buffer_init(ggml_backend_cuda_device_bank_buffer_type(), ggml_backend_cuda_buffer_interface, ctx, size);
+#endif
+}
+
+// One non-blocking stream for the bank copies. The callers (the poller inside the lookup hook, the fill thread, the
+// speculative reader) never call a blocking CUDA API: a cudaStreamSynchronize from the poller did not return while
+// the main thread spun in cuLaunchKernelEx on a full launch queue and the GPU waited on the mailbox (2026-11-27).
+// Instead the copy stream writes a sequence number to mapped host memory after each copy (cuStreamWriteValue32)
+// and the caller spins on that word. Needs the driver API, like the mailbox: without it the device bank is
+// unsupported (the allocation returns nullptr) and the copies report failure.
+#ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+struct ggml_cuda_bank_copy_state {
+    cudaStream_t         stream = nullptr;
+    volatile uint32_t *  seq_h  = nullptr;
+    CUdeviceptr          seq_d  = 0;
+    uint32_t             next   = 0;
+    std::mutex           mutex;
+    bool                 ok     = false;
+};
+static ggml_cuda_bank_copy_state & ggml_cuda_bank_copy() {
+    static ggml_cuda_bank_copy_state st;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        ggml_cuda_set_device(0);
+        void * p = nullptr;
+        if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaHostAlloc(&p, 4096, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+            void * d = nullptr;
+            memset(p, 0, 4096);
+            if (cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess) {
+                st.seq_h = (volatile uint32_t *) p;
+                st.seq_d = (CUdeviceptr) (uintptr_t) d;
+                st.ok = true;
+            }
+        }
+        (void) cudaGetLastError();
+    });
+    return st;
+}
+// enqueue op(stream) and the sequence write behind it; 0 when nothing was queued (op failed), otherwise the
+// sequence to wait for. A write-value failure after a queued op leaves a copy in flight without a marker: abort,
+// as a caller that gave up would reuse the staging and the slot under it.
+template <typename F> static uint32_t ggml_cuda_bank_copy_enqueue(F op) {
+    ggml_cuda_bank_copy_state & st = ggml_cuda_bank_copy();
+    if (!st.ok) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const uint32_t seq = ++st.next == 0 ? ++st.next : st.next;
+    if (op(st.stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    if (cuStreamWriteValue32((CUstream) st.stream, st.seq_d, seq, CU_STREAM_WRITE_VALUE_DEFAULT) != CUDA_SUCCESS) {
+        GGML_ABORT("device bank: a copy was queued but its completion marker could not be (sequence %u)", seq);
+    }
+    return seq;
+}
+static bool ggml_cuda_bank_copy_wait(uint32_t seq) {
+    if (seq == 0) {
+        return false;
+    }
+    ggml_cuda_bank_copy_state & st = ggml_cuda_bank_copy();
+    const auto t0 = std::chrono::steady_clock::now();
+    while ((int32_t) (*st.seq_h - seq) < 0) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) {
+            // the copy is still queued and would land in buffers the caller is about to reuse: no recovery
+            GGML_ABORT("device bank: a copy did not complete in 60 s (sequence %u, last completed %u)", seq, *st.seq_h);
+        }
+    }
+    return true;
+}
+#endif // GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+
+bool ggml_backend_cuda_bank_upload(void * dst, const void * src, size_t n) {
+#ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+    return ggml_cuda_bank_copy_wait(ggml_cuda_bank_copy_enqueue([&](cudaStream_t s) { return cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, s); }));
+#else
+    GGML_UNUSED(dst); GGML_UNUSED(src); GGML_UNUSED(n);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_bank_memset(void * dst, int value, size_t n) {
+#ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+    return ggml_cuda_bank_copy_wait(ggml_cuda_bank_copy_enqueue([&](cudaStream_t s) { return cudaMemsetAsync(dst, value, n, s); }));
+#else
+    GGML_UNUSED(dst); GGML_UNUSED(value); GGML_UNUSED(n);
+    return false;
+#endif
 }
 
 /// kernels
@@ -8421,6 +8595,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_host_bank_buffer_from_ptr") == 0) {
         return (void *)ggml_backend_cuda_host_bank_buffer_from_ptr;
+    }
+    if (strcmp(name, "ggml_backend_cuda_device_bank_buffer_alloc") == 0) {
+        return (void *)ggml_backend_cuda_device_bank_buffer_alloc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_bank_upload") == 0) {
+        return (void *)ggml_backend_cuda_bank_upload;
+    }
+    if (strcmp(name, "ggml_backend_cuda_bank_memset") == 0) {
+        return (void *)ggml_backend_cuda_bank_memset;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
