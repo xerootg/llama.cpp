@@ -16,6 +16,9 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -281,8 +284,21 @@ llama_kv_cache::llama_kv_cache(
         const char * v = getenv("LLAMA_ELASTIC_KV");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
-    const bool elastic_ok = elastic_env && !hparams.no_alloc && other == nullptr && n_stream == 1 && (!v_trans || is_mla);
-    if (elastic_env && !elastic_ok) {
+    // kimi-k3-spark patch 0051: LLAMA_KV_HOST=1 puts the KV buffers of GPU layers in registered host memory that the
+    // GPU reads directly; the buffers keep the GPU's buffer type, so attention and the indexer still run on the GPU
+    // (unlike --no-kv-offload, which moves them to the CPU). LLAMA_KV_HOST_THP=0/1 overrides the huge-page default (on
+    // with 4 KiB base pages, off with 64 KiB ones, where a THP is 512 MiB). Replaces elastic KV: the whole context is
+    // allocated (in host memory) up front.
+    static const bool host_env = [] {
+        const char * v = getenv("LLAMA_KV_HOST");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    const bool host_ok = host_env && offload && !hparams.no_alloc;
+    if (host_ok && elastic_env) {
+        LLAMA_LOG_WARN("%s: LLAMA_KV_HOST=1: elastic KV off for this cache, the whole context goes to host memory\n", __func__);
+    }
+    const bool elastic_ok = elastic_env && !host_ok && !hparams.no_alloc && other == nullptr && n_stream == 1 && (!v_trans || is_mla);
+    if (elastic_env && !host_ok && !elastic_ok) {
         LLAMA_LOG_WARN("%s: LLAMA_ELASTIC_KV=1 ignored: needs one KV stream, no transposed V (flash attention) and unshared cells\n", __func__);
     }
     if (elastic_ok) {
@@ -334,17 +350,70 @@ llama_kv_cache::llama_kv_cache(
         return buf;
     };
 
+    // patch 0051: a host-memory buffer of the GPU's buffer type, with the context's tensors placed as the ordinary
+    // allocator would
+    auto host_alloc = [&](ggml_context * ctx, ggml_backend_buffer_type_t buft) -> ggml_backend_buffer_t {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev == nullptr || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            return nullptr;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto alloc_fn = (ggml_backend_buffer_t (*)(int, size_t, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_kv_buffer_alloc");
+        if (alloc_fn == nullptr || ggml_backend_dev_buffer_type(dev) != buft) {
+            return nullptr;
+        }
+        int idx = -1;
+        for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+            if (ggml_backend_reg_dev_get(reg, i) == dev) {
+                idx = (int) i;
+            }
+        }
+#if defined(__linux__)
+        int thp = sysconf(_SC_PAGESIZE) <= 4096 ? 1 : 0;
+#else
+        int thp = 0;
+#endif
+        if (const char * v = getenv("LLAMA_KV_HOST_THP")) {
+            thp = atoi(v) != 0;
+        }
+        const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
+        ggml_backend_buffer_t buf = idx >= 0 && size > 0 ? alloc_fn(idx, size, thp) : nullptr;
+        if (buf == nullptr) {
+            throw std::runtime_error("LLAMA_KV_HOST=1: could not allocate the KV cache in host memory");
+        }
+        ggml_tallocr talloc = ggml_tallocr_new(buf);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->data == nullptr && t->view_src == nullptr) {
+                if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
+                    ggml_backend_buffer_free(buf);
+                    throw std::runtime_error("LLAMA_KV_HOST=1: placing the KV tensors failed");
+                }
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr && t->buffer == nullptr) {
+                ggml_backend_view_init(t);
+            }
+        }
+        LLAMA_LOG_INFO("%s: LLAMA_KV_HOST: %s%s KV cache, %.2f MiB in host memory, read by %s directly\n", __func__,
+            name_tag, name_tag[0] ? "" : "attention", size/1024.0/1024.0, ggml_backend_dev_name(dev));
+        return buf;
+    };
+
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = nullptr;
-        if (elastic_ok) {
+        if (host_ok) {
+            buf = host_alloc(ctx.get(), buft);
+        }
+        if (buf == nullptr && elastic_ok) {
             buf = elastic_alloc(ctx.get(), buft);
             if (buf != nullptr) {
                 elastic_raw.push_back(buf);
             }
         }
         if (buf != nullptr) {
-            // elastic: placed above, nothing mapped yet
+            // elastic or host (0051): placed above
         } else if (hparams.no_alloc) {
             buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
