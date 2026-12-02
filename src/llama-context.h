@@ -58,6 +58,10 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // patch 0059: one-sequence prompt reserve under LLAMA_PREFILL_ISOLATE=1
+    bool pp_reserve_one_seq() const;
+    llama_memory_context_ptr pp_reserve_mctx();
+
     void synchronize();
 
     const llama_model   & get_model()   const;

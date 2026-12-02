@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -795,6 +796,29 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+// kimi-k3-spark patch 0059: with LLAMA_PREFILL_ISOLATE=1 (patch 0035) a prompt ubatch always holds one sequence, so the
+// prompt graph is reserved for one sequence over one KV stream. The default worst case spreads the ubatch over every slot,
+// and with non-unified KV each of them views its whole stream: on the GH200 five 1M slots reserved 40.2 GB of compute
+// buffer instead of 28.0 GB, and the HBM expert tier paid for the difference. Batched decode (n_seq_max sequences of one
+// token each) is still reserved as before.
+bool llama_context::pp_reserve_one_seq() const {
+    static const bool isolate = [] {
+        const char * v = getenv("LLAMA_PREFILL_ISOLATE");
+        return v != nullptr && strcmp(v, "1") == 0;
+    }();
+    return isolate && cparams.n_seq_max > 1 && !cparams.kv_unified;
+}
+
+llama_memory_context_ptr llama_context::pp_reserve_mctx() {
+    llama_kv_cache_set_reserve_one_stream(true);
+    llama_memory_context_ptr res = memory->init_full();
+    llama_kv_cache_set_reserve_one_stream(false);
+    if (!res) {
+        throw std::runtime_error("failed to initialize memory module");
+    }
+    return res;
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -859,9 +883,18 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    // patch 0059: an isolated prompt ubatch holds one sequence (see pp_reserve_one_seq)
+    const uint32_t n_seqs_pp = pp_reserve_one_seq() ? 1 : n_seqs;
+    llama_memory_context_ptr mctx_pp_own;
+    if (memory && n_seqs_pp != n_seqs) {
+        mctx_pp_own = pp_reserve_mctx();
+        LLAMA_LOG_INFO("%s: LLAMA_PREFILL_ISOLATE=1: the prompt graph is reserved for one sequence (%u slots)\n", __func__, n_seqs);
+    }
+    const llama_memory_context_i * mctx_pp = mctx_pp_own ? mctx_pp_own.get() : mctx.get();
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+        auto * gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx_pp,
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
@@ -872,7 +905,7 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx_pp);
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -918,7 +951,7 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens, n_seqs_pp, n_outputs_pp, mctx_pp, model.no_alloc());
         };
 
         if (!gf) {
@@ -1106,7 +1139,9 @@ bool llama_context::memory_update(bool optimize) {
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
+        // patch 0059: the same one-sequence prompt graph as sched_reserve()
+        llama_memory_context_ptr mctx_pp = pp_reserve_one_seq() ? pp_reserve_mctx() : nullptr;
+        auto * gf = graph_reserve(n_tokens, mctx_pp ? 1 : n_seqs, n_outputs_max, mctx_pp ? mctx_pp.get() : mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }

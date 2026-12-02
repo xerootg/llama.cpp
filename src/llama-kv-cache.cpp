@@ -3577,14 +3577,24 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
+static thread_local bool g_kv_reserve_one_stream = false; // patch 0059
+
+void llama_kv_cache_set_reserve_one_stream(bool on) {
+    g_kv_reserve_one_stream = on;
+}
+
+bool llama_kv_cache_get_reserve_one_stream() {
+    return g_kv_reserve_one_stream;
+}
+
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
 
+    const uint32_t n_stream = g_kv_reserve_one_stream ? 1 : kv->get_n_stream();
+
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
-
-    const uint32_t n_stream = kv->get_n_stream();
 
     // create a dummy slot info - the actual data is irrelevant. we just need to build the graph
     sinfos.resize(1);
