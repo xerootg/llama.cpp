@@ -266,6 +266,7 @@ private:
     uint32_t reserve_cap_pp = 0;    // patch 0062: KV cells the prompt graph is reserved for (0 = full depth)
     uint32_t reserve_cap_tg = 0;    // patch 0062: KV cells per stream the decode graph is reserved for (0 = full depth)
     bool pp_swapped      = false; // the prompt scheduler is in `sched` right now
+    bool pp_floor_reserve = false; // patch 0066: the prompt graph is reserved at the floor (its buffer size is reported)
     void pp_swap();
     bool pp_route(const llama_batch_ext & batch) const;
     ggml_status graph_compute_piece(ggml_cgraph * gf, bool first, bool & done);
