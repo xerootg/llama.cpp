@@ -656,11 +656,15 @@ struct io_pool {
                     bad = true;
                 };
                 pieced = false;
-                if (!run_direct(fd, staged, bank, &on_piece)) {
+                const bool read_ok = run_direct(fd, staged, bank, &on_piece);
+                // whatever happened, drain the copies already queued before the staging or the slots can be reused
+                // (a failed fill is caught by the snapshot restore, which goes on with a cold cache)
+                const bool drained = last == 0 || wait_seq(last);
+                if (!read_ok) {
                     return false;
                 }
                 if (pieced) {
-                    if (bad || (last != 0 && !wait_seq(last))) {
+                    if (bad || !drained) {
                         LLAMA_LOG_ERROR("%s: expert store: device bank: a pipelined piece copy failed\n", __func__);
                         return false;
                     }
@@ -690,8 +694,9 @@ struct io_pool {
         pieced = false;
 #if defined(LLAMA_HAVE_LIBURING)
         if (use_uring && in.front().swap_with == nullptr) {
-            // pieces of at most 1 MiB so that the pipelined uploads have something to overlap with
-            const size_t piece = on_piece != nullptr ? (chunk == 0 || chunk > ((size_t) 1 << 20) ? ((size_t) 1 << 20) : chunk) : chunk;
+            // pieces of at most 1 MiB so that the pipelined uploads have something to overlap with; the fixed bank
+            // reader (prepare_bank) reserved its entries with the configured chunk, so it keeps that size
+            const size_t piece = on_piece != nullptr && !bank ? (chunk == 0 || chunk > ((size_t) 1 << 20) ? ((size_t) 1 << 20) : chunk) : chunk;
             if (bank) {
                 GGML_ASSERT(bank_reader);
                 if (bank_reader->ok) {
