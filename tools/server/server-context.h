@@ -10,8 +10,15 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <map>
+#include <string>
 
 struct server_context_impl; // private implementation
+
+// kimi-k3-spark patch 0055: per-client priority. LLAMA_CLIENT_CLASSES=<file>, one "<api-key> <priority> <name>" per
+// line ('#' comments). The keys are accepted like --api-key values; a request's key gives its task the priority.
+void server_client_classes_load(common_params & params);
+int  server_client_priority(const std::map<std::string, std::string> & headers, std::string * name);
 
 struct server_context_meta {
     std::string build_info;

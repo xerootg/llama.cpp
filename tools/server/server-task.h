@@ -49,6 +49,10 @@ enum stop_type {
 };
 
 struct task_params {
+    // kimi-k3-spark patch 0055: client class of the request's API key (LLAMA_CLIENT_CLASSES), higher runs first
+    int32_t     client_priority = 0;
+    std::string client_name;
+
     bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt

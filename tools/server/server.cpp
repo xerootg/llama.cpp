@@ -207,6 +207,14 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
 
     std::optional<server_models_routes> models_routes{};
 
+    // kimi-k3-spark patch 0055: client classes add their keys to the accepted API keys before the HTTP server copies them
+    try {
+        server_client_classes_load(params);
+    } catch (const std::exception & e) {
+        SRV_ERR("%s\n", e.what());
+        return 1;
+    }
+
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
         SRV_ERR("%s", "failed to initialize HTTP server\n");
