@@ -27,6 +27,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -1139,6 +1141,7 @@ private:
 
     // slots / clients
     std::vector<server_slot> slots;
+    std::vector<server_slot *> generating_scratch, drafting_scratch;
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -1524,6 +1527,9 @@ private:
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
+
+        generating_scratch.reserve(slots.size());
+        drafting_scratch.reserve(slots.size());
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
@@ -3411,7 +3417,8 @@ private:
         return true;
     }
 
-    void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
+    template <typename Callback>
+    void iterate(std::vector<server_slot> & slots, Callback && callback) {
         for (int pass = 0; pass < 2; ++pass) {
             for (auto & slot : slots) {
                 const bool is_child = slot.is_processing() && slot.task->is_child();
@@ -3429,7 +3436,8 @@ private:
         }
     }
 
-    void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
+    template <typename Callback>
+    void iterate(std::vector<server_slot *> & slots, Callback && callback) {
         for (auto & slot : slots) {
             try {
                 callback(*slot);
@@ -3841,12 +3849,36 @@ private:
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
-        std::vector<server_slot *> generating;
-        std::vector<server_slot *> drafting;
+        // Opt-in exact prefill: select before collecting any decode/draft tokens.
+        // Continue an in-flight prompt before starting another one. Each batch
+        // then has the same capacity and split origin as a standalone request.
+        static const bool prefill_isolate = []() {
+            const char * value = std::getenv("LLAMA_PREFILL_ISOLATE");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        server_slot * slot_prefill = nullptr;
+        if (prefill_isolate) {
+            for (auto state : { SLOT_STATE_PROCESSING_PROMPT, SLOT_STATE_STARTED }) {
+                for (auto & slot : slots) {
+                    if (slot.state == state) {
+                        slot_prefill = &slot;
+                        break;
+                    }
+                }
+                if (slot_prefill) {
+                    break;
+                }
+            }
+        }
+
+        auto & generating = generating_scratch;
+        auto & drafting = drafting_scratch;
+        generating.clear();
+        drafting.clear();
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+            if (slot_prefill || slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
 
@@ -3988,6 +4020,11 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
+                // A prompt owns the entire batch, including its final token.
+                // With no pending prompt the usual decode batching is unchanged.
+                if (slot_prefill && slot_prefill != &slot) {
+                    return;
+                }
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
