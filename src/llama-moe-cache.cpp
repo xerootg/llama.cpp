@@ -4173,8 +4173,21 @@ struct llama_moe_cache::impl {
                         }
                         // LLAMA_EXPERT_STORE_REMOTE_WIRE=old: the 17-int single-token header (k3x/g53x servers) even for the
                         // single-token offload; those servers answer in the four-warp ncols_dst=1 order only
-                        rc->nd = ((remote_cols && split_cols) || remote_single_offload > 0) &&
-                                 !(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE"), "old") == 0);
+                        const bool wire_old = getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE"), "old") == 0;
+                        if (wire_old && remote_cols && split_cols) {
+                            LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_WIRE=old cannot carry the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1): remote experts off\n", __func__);
+                            remotes.clear();
+                            break;
+                        }
+                        const char * bi_env = getenv("GGML_CUDA_BATCH_INVARIANT");
+                        if (wire_old && remote_single_offload > 0 && bi_env != nullptr && strcmp(bi_env, "1") == 0) {
+                            // the 17-int header carries no row-order magic and those boxes answer in the four-warp order,
+                            // which is not the one-warp MoE order batch-invariant decode computes locally
+                            LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_WIRE=old with the single-token offload needs GGML_CUDA_BATCH_INVARIANT off (four-warp row order): remote experts off\n", __func__);
+                            remotes.clear();
+                            break;
+                        }
+                        rc->nd = ((remote_cols && split_cols) || remote_single_offload > 0) && !wire_old;
                         if (!rc->start(remote_hosts[bx], (int) bx, (int) r_in, (int) r_out)) {
                             LLAMA_LOG_WARN("%s: expert store: remote box %zu: '%s' is not ipv4:port, remote experts off\n", __func__, bx, remote_hosts[bx].c_str());
                             remotes.clear();
