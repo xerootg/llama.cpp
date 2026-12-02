@@ -59,6 +59,20 @@ public:
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 
+    // kimi-k3-spark patch 0069: the cell of a prompt ubatch that is being computed in pieces (-1 = none). Its row is
+    // built into the pending graph and is read and written layer by layer, piece by piece, so until the last piece no
+    // other ubatch may have it in its cell range: find_slot() refuses such a range, llama_rs_frozen_split avoids it.
+    int32_t frozen = -1;
+
+    // patch 0069, valid right after find_slot() of a ubatch: true if the ubatch reads and writes the recurrent state of
+    // exactly one cell in place (one cell in the range, its source row is its own row or the row is zeroed in place).
+    // Only then is the ubatch independent of the cells of other sequences between two of its layers.
+    bool state_in_place() const;
+
+    // patch 0069, debug only (LLAMA_RS_SUM): FNV-1a over the state rows of the cell of `seq_id` in every layer, read
+    // back from the device. 0 if the sequence has no cell. The caller synchronizes the backends first.
+    uint64_t seq_state_hash(llama_seq_id seq_id) const;
+
     bool get_can_shift() const override;
 
     // state write/load
@@ -139,6 +153,24 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
+};
+
+// kimi-k3-spark patch 0069: the ubatch split while a cell is frozen. A ubatch takes the contiguous cell range from its
+// lowest to its highest cell and rewrites all of it, so the sequences of a batch are split into groups whose ranges
+// cannot contain the frozen cell: the sequences that own a cell below it, those that own a cell above it, and every
+// sequence without a cell of its own (new, or sharing one after a copy: it gets an empty cell) alone. Without a frozen
+// cell there is one group of everything and the split is what it always was. Use: construct before the split loop,
+// and when a split comes back empty go on with next_group() until it returns false.
+struct llama_rs_frozen_split {
+    llama_rs_frozen_split(const llama_memory_recurrent * recr, llama_batch_allocr & balloc);
+    ~llama_rs_frozen_split();
+
+    bool next_group();
+
+private:
+    llama_batch_allocr & balloc;
+    std::vector<std::vector<bool>> groups;
+    size_t cur = 0;
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {

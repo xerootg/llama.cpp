@@ -633,6 +633,14 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             continue;
         }
 
+        // patch 0069: only the sequences of the current group (see llama_rs_frozen_split)
+        if (split_allowed != nullptr) {
+            const llama_seq_id sid = batch.seq_id[i][0];
+            if (sid < 0 || (size_t) sid >= split_allowed->size() || !(*split_allowed)[sid]) {
+                continue;
+            }
+        }
+
         bool add = true;
 
         for (uint32_t s = 0; s < cur_seq_set.size(); ++s) {

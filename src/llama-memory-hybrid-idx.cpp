@@ -83,6 +83,9 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        // kimi-k3-spark patch 0069: no ubatch may span the cell of a prompt that is being computed in pieces
+        llama_rs_frozen_split frozen_split(get_mem_recr(), balloc);
+
         while (true) {
             llama_ubatch ubatch;
 
@@ -112,6 +115,9 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
             }
 
             if (ubatch.n_tokens == 0) {
+                if (frozen_split.next_group()) {
+                    continue;
+                }
                 break;
             }
 

@@ -269,6 +269,9 @@ private:
     bool pp_floor_reserve = false; // patch 0066: the prompt graph is reserved at the floor (its buffer size is reported)
     void pp_swap();
     bool pp_route(const llama_batch_ext & batch) const;
+    class llama_memory_recurrent * pp_recr() const; // patch 0069
+    void pp_pend_reset();                           // patch 0069
+    void pp_rs_sum(const struct llama_ubatch & ubatch); // patch 0069, debug only (LLAMA_RS_SUM)
     ggml_status graph_compute_piece(ggml_cgraph * gf, bool first, bool & done);
     static bool pp_can_stop(const ggml_tensor * prev, const ggml_tensor * next, void * ud);
     struct pp_pending_t {
@@ -285,7 +288,7 @@ private:
         bool    has_samplers  = false;
         int64_t t_us = 0;          // GPU wall time of the pieces so far
         int     last_layer = -1;   // pp_can_stop's scan state
-        bool    cut_ok = true;     // ubatch long enough to be cut (LLAMA_PREFILL_SLICE_MIN_TOKENS)
+        bool    cut_ok = true;     // ubatch long enough to be cut (LLAMA_PREFILL_SLICE_MIN_TOKENS), recurrent state in place (0069)
     } pp_pend;
 private:
     // patch 0061: parts of decode() shared with a prompt computed in pieces
