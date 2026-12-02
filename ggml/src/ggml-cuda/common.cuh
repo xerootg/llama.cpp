@@ -1472,6 +1472,17 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+struct ggml_cuda_conv_state_args {
+    const float   * table;      // cache base (the GET_ROWS source)
+    const int32_t * ids;        // GET_ROWS ids (one row)
+    int64_t         row_stride; // floats between cache rows
+    int64_t         read_off;   // floats from the row start to this conv's taps ([d_conv-1] per channel)
+    const float   * xnew;       // newest input column, C floats
+    float         * write;      // where the CPY wrote the shifted taps ([d_conv-1] per channel)
+    const ggml_tensor * ssm_conv = nullptr; // the replaced SSM_CONV (weights) and SILU (output)
+    const ggml_tensor * silu     = nullptr;
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1489,6 +1500,49 @@ struct ggml_backend_cuda_context {
 
     struct exact_arena { void * ptr; size_t size; exact_arena * previous; };
     exact_arena * exact_scratch[GGML_CUDA_MAX_STREAMS] = {};
+    // GGML_CUDA_Q8_REUSE=1: MMVQ activations quantized to q8_1 are kept in a few retained slots during one
+    // graph evaluation, so later MMVQs with the same src1 skip the quantize kernel. A slot is dropped when any
+    // node writes over its source range. Same bytes as quantizing again; only the launch is saved.
+    struct q8_reuse_slot {
+        const void * src = nullptr;
+        int64_t      ne[4] = {};
+        size_t       nb[4] = {};
+        size_t       bytes = 0;
+        size_t       src_bytes = 0;
+        uint64_t     stamp = 0;
+        void       * buf = nullptr;
+        bool         valid = false;
+    };
+    // GGML_CUDA_FUSE_GDN_STATE: GATED_DELTA_NET nodes that read their input state straight from the cache,
+    // mapped to the GET_ROWS node they replace (that node is skipped). Rebuilt every evaluation.
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> gdn_state_plan;
+    std::unordered_map<const ggml_tensor *, int>                 gdn_state_skip;
+    std::unordered_map<const ggml_tensor *, ggml_cuda_conv_state_args> conv_state_plan; // GGML_CUDA_FUSE_CONV_STATE
+    static constexpr int    Q8_REUSE_SLOTS = 8;
+    static constexpr size_t Q8_REUSE_CAP   = 1u << 20;
+    q8_reuse_slot q8_reuse[Q8_REUSE_SLOTS];
+    uint64_t      q8_reuse_clock  = 0;
+    bool          q8_reuse_active = false;
+    uint64_t      q8_reuse_hits = 0, q8_reuse_misses = 0;
+    void q8_reuse_reserve() {
+        if (q8_reuse[0].buf) { return; }
+        ggml_cuda_set_device(device);
+        for (auto & s : q8_reuse) { CUDA_CHECK(cudaMalloc(&s.buf, Q8_REUSE_CAP)); }
+    }
+    void q8_reuse_reset() {
+        for (auto & s : q8_reuse) { s.valid = false; }
+    }
+    void q8_reuse_invalidate(const ggml_tensor * t) {
+        if (!t->data) { return; }
+        const char * b0 = (const char *) t->data;
+        const char * b1 = b0 + ggml_nbytes(t);
+        for (auto & s : q8_reuse) {
+            if (!s.valid) { continue; }
+            const char * a0 = (const char *) s.src;
+            const char * a1 = a0 + s.src_bytes;
+            if (a0 < b1 && b0 < a1) { s.valid = false; }
+        }
+    }
     exact_arena * exact_q8[GGML_CUDA_MAX_STREAMS] = {};
     void reserve_exact_q8(size_t bytes) {
         if (exact_q8[0] && exact_q8[0]->size >= bytes) { return; }

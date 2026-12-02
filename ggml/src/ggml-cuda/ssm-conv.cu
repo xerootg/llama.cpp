@@ -293,3 +293,76 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
                           out->nb[2], nc, nr, n_t, n_s, stream);
     }
 }
+
+// Same per-channel arithmetic as ssm_conv_f32 (token 0 of n_t, no bias): taps x[0..d_conv-2] from the cache,
+// x[d_conv-1] the new input, then sumf += x[j] * w[j] in j order, sumf += 0, optional silu.
+template <bool apply_silu, size_t split_d_inner, size_t d_conv>
+static __global__ void ssm_conv_state_f32(const ggml_cuda_conv_state_args a, const float * src1_ptr, const int src1_nb1,
+                                          float * dst_ptr) {
+    ggml_cuda_pdl_lc();
+    const int tid  = threadIdx.x;
+    const int bidy = blockIdx.y;
+
+    const float * w_block = (const float *) ((const char *) src1_ptr + bidy * split_d_inner * src1_nb1);
+    const int stride_w = src1_nb1 / sizeof(float);
+    const int64_t c = (int64_t) bidy * split_d_inner + tid;
+
+    float x[d_conv] = { 0.0f };
+    float w[d_conv] = { 0.0f };
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        w[j] = w_block[tid * stride_w + j];
+    }
+
+    float b = 0.0f;
+
+    const float * st = a.table + (int64_t) a.ids[0] * a.row_stride + a.read_off + c * (int64_t) (d_conv - 1);
+    for (size_t j = 0; j < d_conv - 1; j++) {
+        x[j] = st[j];
+    }
+    x[d_conv - 1] = a.xnew[c];
+
+    float sumf = 0.0f;
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        sumf += x[j % d_conv] * w[j];
+    }
+    sumf += b;
+    dst_ptr[c] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+
+    float * wr = a.write + c * (int64_t) (d_conv - 1);
+    for (size_t j = 0; j < d_conv - 1; j++) {
+        wr[j] = x[j + 1];
+    }
+}
+
+void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, ggml_tensor * ssm_conv, ggml_tensor * silu_dst,
+                                 const ggml_cuda_conv_state_args & a) {
+    const ggml_tensor * src1 = ssm_conv->src[1];  // conv1d.weight [d_conv, C]
+    ggml_tensor * out = silu_dst ? silu_dst : ssm_conv;
+    const int64_t nc = src1->ne[0];
+    const int64_t nr = src1->ne[1];
+    GGML_ASSERT(src1->nb[0] == sizeof(float) && out->nb[0] == sizeof(float) && ggml_nelements(out) == nr);
+    const int threads = 128;
+    GGML_ASSERT(nr % threads == 0);
+    const dim3 blocks(1, nr / threads, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+    auto launch = [&](auto NC) {
+        constexpr int kNC = decltype(NC)::value;
+        if (silu_dst) {
+            ggml_cuda_kernel_launch(ssm_conv_state_f32<true, threads, kNC>, launch_params, a, (const float *) src1->data,
+                (int) src1->nb[1], (float *) out->data);
+        } else {
+            ggml_cuda_kernel_launch(ssm_conv_state_f32<false, threads, kNC>, launch_params, a, (const float *) src1->data,
+                (int) src1->nb[1], (float *) out->data);
+        }
+    };
+    switch (nc) {
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        default: GGML_ABORT("conv-state fusion supports d_conv 3, 4, 5");
+    }
+}

@@ -66,6 +66,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
+#include "ggml-cuda/fused-small.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -298,6 +299,12 @@ static void ggml_cuda_host_prefetch_mul_mat_id(ggml_backend_cuda_context & ctx, 
 static bool ggml_cuda_fusion_disabled() {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
     return disabled;
+}
+
+// GGML_CUDA_Q8_REUSE=1: reuse quantized MMVQ activations within one graph evaluation (see common.cuh).
+static bool ggml_cuda_q8_reuse_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_Q8_REUSE");
+    return enabled;
 }
 
 static bool ggml_cuda_p2p_enabled() {
@@ -612,8 +619,17 @@ static ggml_cuda_device_info ggml_cuda_init() {
         // TODO: Check for future drivers the default scheduling strategy and
         // remove this call again when cudaDeviceScheduleSpin is default.
         if (prop.major == 12 && prop.minor == 1) {
+            // GGML_CUDA_SCHED=yield|blocking overrides the spin default (measurement: does a spinning host thread
+            // cost the GPU clock on the shared-power GB10?)
+            const char * sched = getenv("GGML_CUDA_SCHED");
+            unsigned flags = cudaDeviceScheduleSpin;
+            if (sched && strcmp(sched, "yield") == 0) {
+                flags = cudaDeviceScheduleYield;
+            } else if (sched && strcmp(sched, "blocking") == 0) {
+                flags = cudaDeviceScheduleBlockingSync;
+            }
             CUDA_CHECK(cudaSetDevice(physical_id));
-            CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
+            CUDA_CHECK(cudaSetDeviceFlags(flags));
         }
 
 #endif  // defined(GGML_USE_HIP)
@@ -4382,6 +4398,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            FILE * dump_f = ggml_cuda_dump_graph_file(cgraph);
+            ggml_cuda_plan_gdn_state(cuda_ctx, cgraph);
+            ggml_cuda_plan_conv_state(cuda_ctx, cgraph);
+            cuda_ctx->q8_reuse_reset();
+            cuda_ctx->q8_reuse_active = ggml_cuda_q8_reuse_enabled() && cuda_ctx->q8_reuse[0].buf != nullptr &&
+                stream_ctx.concurrent_events.empty();
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -4433,6 +4456,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                if (!cuda_ctx->conv_state_plan.empty() && node->op == GGML_OP_CONCAT) {
+                    const auto it = cuda_ctx->conv_state_plan.find(node);
+                    if (it != cuda_ctx->conv_state_plan.end()) {
+                        const ggml_cuda_conv_state_args & a = it->second;
+                        ggml_cuda_op_ssm_conv_state(*cuda_ctx, const_cast<ggml_tensor *>(a.ssm_conv), const_cast<ggml_tensor *>(a.silu), a);
+                        if (cuda_ctx->q8_reuse_active) {
+                            cuda_ctx->q8_reuse_invalidate(a.silu);
+                            cuda_ctx->q8_reuse_invalidate(node);
+                        }
+                        if (dump_f) { fprintf(dump_f, "E %d conv-state\n", i); }
+                        continue; // CONCAT replaced by the fused conv step (its SSM_CONV, SILU and CPY are skipped)
+                    }
+                }
+                if (!cuda_ctx->gdn_state_skip.empty() && cuda_ctx->gdn_state_skip.count(node)) {
+                    if (dump_f) { fprintf(dump_f, "E %d skip gdn-state\n", i); }
+                    continue; // GET_ROWS elided: its GATED_DELTA_NET reads the cache row directly
+                }
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 ggml_cuda_op_profile_begin(*cuda_ctx, node);
@@ -4444,6 +4484,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 if (nodes_to_skip != 0) {
                     ggml_cuda_op_profile_end(*cuda_ctx, node, true);
+                }
+                if (dump_f) { fprintf(dump_f, "E %d skip %d\n", i, nodes_to_skip); }
+                if (cuda_ctx->q8_reuse_active && nodes_to_skip != 0) {
+                    for (int k = i; k <= i + nodes_to_skip; ++k) {
+                        cuda_ctx->q8_reuse_invalidate(cgraph->nodes[k]);
+                    }
                 }
 
                 if (nodes_to_skip != 0) {
@@ -4494,6 +4540,29 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                // GGML_CUDA_DUP_SMALL=1 (measurement only): run small out-of-place nodes twice (same bytes) to
+                // measure what one more small kernel costs in the real pipeline.
+                static const bool dup_small = ggml_cuda_env_flag("GGML_CUDA_DUP_SMALL");
+                if (dup_small && ggml_nelements(node) <= 65536 && node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID &&
+                        node->op != GGML_OP_SET_ROWS && node->op != GGML_OP_CPY && node->op != GGML_OP_GATED_DELTA_NET &&
+                        node->op != GGML_OP_FLASH_ATTN_EXT && !ggml_cuda_host_bank_hook_node(node)) {
+                    bool overlap = false;
+                    const char * d0 = (const char *) node->data;
+                    const char * d1 = d0 + ggml_nbytes(node);
+                    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                        const ggml_tensor * s = node->src[j];
+                        if (!s || !s->data) { continue; }
+                        const char * s0 = (const char *) s->data;
+                        const char * s1 = s0 + ggml_nbytes(s);
+                        if (s0 < d1 && d0 < s1) { overlap = true; }
+                    }
+                    if (!overlap) {
+                        ggml_cuda_compute_forward(*cuda_ctx, node);
+                    }
+                }
+                if (cuda_ctx->q8_reuse_active) {
+                    cuda_ctx->q8_reuse_invalidate(node);
+                }
                 ggml_cuda_op_profile_end(*cuda_ctx, node, false);
                 if (ggml_cuda_host_bank_check_enabled() && ggml_cuda_host_bank_hook_node(node)) {
                     ggml_cuda_host_bank_check_node(*cuda_ctx, node);
@@ -4517,6 +4586,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+            if (dump_f) { fclose(dump_f); }
+            cuda_ctx->q8_reuse_active = false;
+            cuda_ctx->q8_reuse_reset();
+            cuda_ctx->gdn_state_plan.clear();
+            cuda_ctx->gdn_state_skip.clear();
+            cuda_ctx->conv_state_plan.clear();
+            static const bool q8_stats = ggml_cuda_env_flag("GGML_CUDA_Q8_REUSE_STATS");
+            if (q8_stats && cgraph->n_nodes > 1000) {
+                static int n_logged = 0;
+                if (n_logged++ < 6) {
+                    fprintf(stderr, "%s: q8 reuse: %llu hits, %llu misses (cumulative), graph nodes %d\n", __func__,
+                        (unsigned long long) cuda_ctx->q8_reuse_hits, (unsigned long long) cuda_ctx->q8_reuse_misses, cgraph->n_nodes);
+                }
+            }
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -4617,6 +4700,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    if (ggml_cuda_q8_reuse_enabled()) {
+        cuda_ctx->q8_reuse_reserve(); // outside any capture
+    }
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
