@@ -74,8 +74,9 @@ static run_result run_graphs() {
     ggml_backend_load_all();
     ggml_backend_dev_t dev = find_cuda_device();
     if (!dev) {
-        fprintf(stderr, "no CUDA device\n");
-        return res;
+        // not a failure of the code under test: tell CTest to mark the test skipped (SKIP_RETURN_CODE 77)
+        fprintf(stderr, "skipped: no CUDA device\n");
+        exit(77);
     }
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     auto q8_stats = (ggml_backend_cuda_q8_reuse_stats_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8_reuse_stats");
