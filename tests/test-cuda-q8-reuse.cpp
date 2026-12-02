@@ -24,10 +24,16 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #define popen  _popen
 #define pclose _pclose
+#define REF_PIPE_MODE "rb"   // the reference bytes are raw F32: text mode would translate newlines and stop at 0x1a
 static void set_env(const char * name, const char * value) { _putenv_s(name, value); }
+static void stdout_binary() { _setmode(_fileno(stdout), _O_BINARY); }
 #else
+#define REF_PIPE_MODE "r"
+static void stdout_binary() {}
 static void set_env(const char * name, const char * value) { setenv(name, value, 1); }
 #endif
 
@@ -160,6 +166,7 @@ int main(int argc, char ** argv) {
         if (!r.ok) {
             return 1;
         }
+        stdout_binary();
         const uint32_t magic = MAGIC;
         const uint64_t n = r.outputs.size();
         fwrite(&magic, sizeof(magic), 1, stdout);
@@ -171,7 +178,7 @@ int main(int argc, char ** argv) {
 
     // The reference, with reuse off, from a child process: this process has not touched the backend yet.
     const std::string cmd = std::string("\"") + argv[0] + "\" --reference";
-    FILE * pipe = popen(cmd.c_str(), "r");
+    FILE * pipe = popen(cmd.c_str(), REF_PIPE_MODE);
     if (!pipe) {
         fprintf(stderr, "could not run the reference process\n");
         return 1;
