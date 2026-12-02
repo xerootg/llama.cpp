@@ -214,6 +214,10 @@ public:
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
 
+    // kimi-k3-spark patch 0069: while set, split_equal only takes tokens whose (first) sequence id is marked in `allow`
+    // (indexed by sequence id; an id beyond its size is not taken). nullptr = every sequence. The caller owns `allow`.
+    void split_allow(const std::vector<bool> * allow) { split_allowed = allow; }
+
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
@@ -223,6 +227,8 @@ public:
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
 
 private:
+    const std::vector<bool> * split_allowed = nullptr; // patch 0069
+
     void clear();
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)

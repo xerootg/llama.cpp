@@ -8,6 +8,9 @@
 #include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -647,7 +650,7 @@ llama_context::~llama_context() {
     if (pp_swapped) {
         pp_swap();
     }
-    pp_pend = pp_pending_t();
+    pp_pend_reset();
     pp_alt  = pp_sched_set();
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -2094,6 +2097,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // short prompt ubatches cost about as much as a few decode steps: they run whole
         static const uint32_t min_tokens = [] { const char * v = getenv("LLAMA_PREFILL_SLICE_MIN_TOKENS"); return (uint32_t) (v ? atoi(v) : 512); }();
         pp_pend.cut_ok = ubatch.n_tokens >= min_tokens;
+        // patch 0069: and only a ubatch whose recurrent state stays in its own cell. One that copies its state from
+        // another cell (a sequence that shares a cell after a copy) reads that cell layer by layer, and the cell's
+        // owner may decode between two pieces: it runs whole.
+        if (pp_pend.cut_ok) {
+            const llama_memory_recurrent * recr = pp_recr();
+            if (recr != nullptr && !recr->state_in_place()) {
+                pp_pend.cut_ok = false;
+                static const bool log_pieces = getenv("LLAMA_PREFILL_SLICE_LOG") != nullptr;
+                if (log_pieces) {
+                    LLAMA_LOG_INFO("%s: prompt ubatch of %u tokens runs whole: its recurrent state is not in place\n", __func__, ubatch.n_tokens);
+                }
+            }
+        }
         status = graph_compute_piece(res->get_gf(), true, done);
         pp_pend.part_more = !done;
         pp_pend.res = res;
@@ -2375,6 +2391,48 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 // kimi-k3-spark patch 0061: prompt ubatches computed in pieces (see llama-context.h)
 
+// patch 0069: the recurrent part of the memory, if it has one (a pending prompt freezes its cell there)
+llama_memory_recurrent * llama_context::pp_recr() const {
+    llama_memory_i * mem = memory.get();
+    if (auto * m = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return m->get_mem_recr();
+    }
+    if (auto * m = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return m->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(mem);
+}
+
+// patch 0069, debug only: LLAMA_RS_SUM=N logs a hash of the recurrent state of every sequence of a finished ubatch with
+// at least N tokens per sequence (N = 1 hashes every decode step too: about 145 MiB read back per sequence). The same
+// prompt gives the same line whether it ran alone or between other clients' steps, whole or in pieces: the answer of a
+// long prompt can stay the same with a damaged state, this line cannot.
+void llama_context::pp_rs_sum(const llama_ubatch & ubatch) {
+    static const uint32_t min_tokens = [] { const char * v = getenv("LLAMA_RS_SUM"); return (uint32_t) (v ? std::max(1, atoi(v)) : 0); }();
+    if (min_tokens == 0 || ubatch.n_seq_tokens < min_tokens) {
+        return;
+    }
+    const llama_memory_recurrent * recr = pp_recr();
+    if (recr == nullptr) {
+        return;
+    }
+    synchronize();
+    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+        const uint32_t i = s*ubatch.n_seq_tokens;
+        const llama_seq_id seq = ubatch.seq_id[i][0];
+        LLAMA_LOG_INFO("RSSUM seq=%d pos=%d n=%u sum=%016llx\n", seq, ubatch.pos[i + ubatch.n_seq_tokens - 1], ubatch.n_seq_tokens,
+            (unsigned long long) recr->seq_state_hash(seq));
+    }
+}
+
+// patch 0069: the one place where a pending prompt ends (done, failed or dropped): its cell is free to move again
+void llama_context::pp_pend_reset() {
+    pp_pend = pp_pending_t();
+    if (llama_memory_recurrent * recr = pp_recr()) {
+        recr->frozen = -1;
+    }
+}
+
 void llama_context::pp_swap() {
     std::swap(sched, pp_alt.sched);
     std::swap(gf_res_prev, pp_alt.gf_res_prev);
@@ -2494,7 +2552,7 @@ int32_t llama_context::decode_resume() {
         for (uint32_t i = 0; i < ub.n_tokens; ++i) {
             pos_min = std::min(pos_min, ub.pos[i]);
         }
-        pp_pend = pp_pending_t();
+        pp_pend_reset();
         pp_swap();
         LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, seq, pos_min);
         memory->seq_rm(seq, pos_min, -1);
@@ -2508,7 +2566,7 @@ int32_t llama_context::decode_resume() {
     std::swap(balloc, pp_pend.balloc);
     if (output_reserve(pp_pend.n_outputs_all) < pp_pend.n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, (int) pp_pend.n_outputs_all);
-        pp_pend = pp_pending_t();
+        pp_pend_reset();
         pp_swap();
         return -2;
     }
@@ -2521,12 +2579,13 @@ int32_t llama_context::decode_resume() {
     n_outputs = pp_pend.n_outputs_ub;
     decode_ubatch_out(pp_pend.res, *pp_pend.ubatch, 0, 0, pp_pend.n_outputs_all, pp_pend.has_samplers);
     decode_map_outputs(pp_pend.n_outputs_all);
+    pp_rs_sum(*pp_pend.ubatch); // patch 0069, debug only
     static const bool log_pieces = getenv("LLAMA_PREFILL_SLICE_LOG") != nullptr;
     if (log_pieces) {
         LLAMA_LOG_INFO("%s: prompt ubatch of %u tokens done in %d pieces, %.1f ms of GPU time\n", __func__,
             pp_pend.ubatch->n_tokens, pp_pend.part.n_calls, pp_pend.t_us/1000.0);
     }
-    pp_pend = pp_pending_t();
+    pp_pend_reset();
     pp_swap();
     return 0;
 }
@@ -3022,6 +3081,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // patch 0061: more pieces to go. Keep what finishing needs; the batch allocator goes with the prompt (its
             // output ids), the context gets a fresh one for the decodes in between
             GGML_ASSERT(!pp_pend.active);
+            // patch 0069: until the last piece the prompt's recurrent cell stays where its graph expects it
+            if (llama_memory_recurrent * recr = pp_recr()) {
+                GGML_ASSERT(recr->state_in_place() && "a prompt ubatch was cut although its recurrent state is not in place");
+                recr->frozen = (int32_t) recr->head;
+            }
             pp_pend.active        = true;
             pp_pend.balloc        = std::move(balloc);
             balloc                = std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd());
@@ -3065,6 +3129,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         decode_ubatch_out(res, ubatch, n_outputs_prev, n_tokens_prev, n_outputs_all, has_samplers);
+
+        pp_rs_sum(ubatch); // patch 0069, debug only
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;

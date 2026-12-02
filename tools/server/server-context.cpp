@@ -1263,6 +1263,11 @@ private:
     int64_t       pp_turn_count = 0;      // patch 0065: prompt ubatches started, for the turns
     bool          pp_step_lower = false;  // the decode step pre_decode built has lower-class sequences next to a higher one
     double        pp_solo_us    = 0;      // moving average of a decode step with the higher class only
+    int           pp_hi_last    = INT_MIN; // patch 0069: the generating class the accounts belong to
+    int64_t       pp_lo_pp_us   = 0;      // patch 0069: the lower classes' share, split between their prompt pieces
+    int64_t       pp_lo_dec_us  = 0;      //             and their decode steps
+    int           pp_step_n_lower = 0;    // patch 0069: lower-class sequences and all sequences of the decode step built
+    int           pp_step_n_all   = 0;
     std::vector<server_slot *> generating_scratch, drafting_scratch;
     std::vector<const server_slot *> batch_allowed_scratch; // patch 0055
 
@@ -3796,12 +3801,62 @@ private:
         return false;
     }
 
+    // kimi-k3-spark patch 0069: the accounts belong to one generating class. When the top generating class changes (the
+    // higher class's answer ends, or it starts), they start again: before, a prompt held to 12 % while the higher class
+    // generated then ran alone until it had caught up to the same-class share (50 %) of that whole time, and the
+    // answers of its own class stopped for seconds after the higher class was done.
+    void pp_regime(int hi) {
+        if (hi != pp_hi_last) {
+            pp_hi_last = hi;
+            pp_t_pp_us = pp_t_dec_us = 0;
+            pp_lo_pp_us = pp_lo_dec_us = 0;
+            pp_solo_us = 0;
+        }
+    }
+
+    // is a prompt of a class lower than `hi` waiting or pending?
+    bool pp_lower_class_prompt(int hi) const {
+        for (const auto & slot : slots) {
+            if (slot.task && (slot.pp_pending || slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) &&
+                    (int) slot.task->params.client_priority < hi) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // kimi-k3-spark patch 0069: while a higher class generates (with the decode share), the lower classes' share of
+    // the time is split between their prompt pieces and their decode steps by LLAMA_PREFILL_SLICE_SHARE_SAME, as it
+    // is between them when the higher class is not there. Before, the prompt pieces took the share whenever it was
+    // free and the lower classes' answers stopped until the higher class was done. true: the prompt goes next;
+    // false: the lower classes' decode steps do (they join the higher class's next steps).
+    bool pp_lower_prompt_turn(int prio) {
+        const int hi = pp_top_generating();
+        const double s = pp_share_same();
+        if (s <= 0.0 || !pp_decode_share() || hi == INT_MIN || prio >= hi) {
+            return true;
+        }
+        bool gen = false;
+        for (const auto & slot : slots) {
+            if (slot.task && slot.state == SLOT_STATE_GENERATING && (int) slot.task->params.client_priority < hi) {
+                gen = true;
+                break;
+            }
+        }
+        if (!gen) {
+            pp_lo_pp_us = pp_lo_dec_us = 0; // nobody to share with: nothing to account
+            return true;
+        }
+        return (double) pp_lo_pp_us <= s/(1.0 - s)*(double) pp_lo_dec_us;
+    }
+
     // may a prompt of class `prio` use the GPU now? Yes unless a higher class is generating and the prompt pieces
     // already had their share of the time while it did (a higher class's own prompt never waits for this). The
     // accounts only run while there is contention, so a share never piles up while nobody waits.
     // Patch 0064: the same holds, with its own share, while a client of the prompt's own class is generating.
     bool pp_budget_ok(int prio) {
         const int hi = pp_top_generating();
+        pp_regime(hi);
         if (!pp_contends(prio, hi)) {
             return true;
         }
@@ -3829,7 +3884,7 @@ private:
         server_slot & ps = *pp_slot;
         const int prio = ps.task ? (int) ps.task->params.client_priority : INT_MAX;
         const bool must = !ps.task || pp_top_generating() == INT_MIN || pp_higher_prompt_waiting(prio);
-        if (!must && !pp_budget_ok(prio)) {
+        if (!must && (!pp_budget_ok(prio) || !pp_lower_prompt_turn(prio))) {
             return false; // a decode step for the generating slots first
         }
         const int64_t t0 = ggml_time_us();
@@ -3837,8 +3892,16 @@ private:
         queue_tasks.yield_to_queue([&]() {
             ret = llama_decode_resume(ctx_tgt);
         });
-        if (pp_contends(prio, pp_top_generating())) {
-            pp_t_pp_us += ggml_time_us() - t0;
+        {
+            const int hi = pp_top_generating();
+            pp_regime(hi);
+            if (pp_contends(prio, hi)) {
+                const int64_t dt = ggml_time_us() - t0;
+                pp_t_pp_us += dt;
+                if (prio < hi) {
+                    pp_lo_pp_us += dt; // patch 0069
+                }
+            }
         }
         pp_n_pieces++;
         if (ret == 3) {
@@ -3982,6 +4045,9 @@ private:
                 const int64_t t_dec0 = ggml_time_us();
                 const int hi_gen = pp_slicing_enabled() ? pp_top_generating() : INT_MIN;
                 bool ok = decode(n_batch, off);
+                if (pp_slicing_enabled()) {
+                    pp_regime(hi_gen); // patch 0069
+                }
                 if (pp_slicing_enabled() && hi_gen != INT_MIN && !pp_lower_prompt(hi_gen) && !pp_pended) {
                     pp_t_pp_us = pp_t_dec_us = 0; // no contention: nothing to account
                 } else if (pp_slicing_enabled() && hi_gen != INT_MIN) {
@@ -3991,12 +4057,23 @@ private:
                         pp_contends((int) pp_cur_prompt->task->params.client_priority, hi_gen);
                     if (is_prompt) {
                         pp_t_pp_us += dt;
+                        if ((int) pp_cur_prompt->task->params.client_priority < hi_gen) {
+                            pp_lo_pp_us += dt; // patch 0069
+                        }
                     } else if (pp_cur_prompt == nullptr) {
                         if (pp_step_lower && pp_solo_us > 0) {
                             // a joint step: what it took beyond the higher class's own step is the others' time
-                            const int64_t others = std::max<int64_t>(0, dt - (int64_t) pp_solo_us);
+                            // (patch 0069: at least half their sequences' part of it, so an overestimated solo step
+                            // cannot let them join for free)
+                            const int64_t others = std::max<int64_t>(pp_step_n_all > 0 ? dt*pp_step_n_lower/(2*pp_step_n_all) : 0,
+                                                                     dt - (int64_t) pp_solo_us);
                             pp_t_pp_us  += others;
                             pp_t_dec_us += dt - others;
+                            if (pp_lower_class_prompt(hi_gen)) {
+                                pp_lo_dec_us += others; // patch 0069: the lower classes' answers' part of their share
+                            } else {
+                                pp_lo_pp_us = pp_lo_dec_us = 0;
+                            }
                         } else {
                             pp_t_dec_us += dt;
                             if (!pp_step_lower) {
@@ -4300,8 +4377,9 @@ private:
         if (pp_slicing_enabled() && slot_prefill != nullptr) {
             if (pp_slot != nullptr) {
                 slot_prefill = nullptr;
-            } else if (slot_prefill->task && !pp_budget_ok((int) slot_prefill->task->params.client_priority)) {
-                slot_prefill = nullptr;
+            } else if (slot_prefill->task && (!pp_budget_ok((int) slot_prefill->task->params.client_priority) ||
+                                              !pp_lower_prompt_turn((int) slot_prefill->task->params.client_priority))) {
+                slot_prefill = nullptr; // patch 0069: or it is the lower classes' answers' turn within their share
             }
         }
 
@@ -4330,8 +4408,11 @@ private:
         }
         pp_cur_prompt = slot_prefill; // patch 0061
         pp_step_lower = false;
+        pp_step_n_lower = pp_step_n_all = 0;
         const int  pp_hi_now      = pp_slicing_enabled() ? pp_top_generating() : INT_MIN;
-        const bool pp_lower_ok_now = pp_slicing_enabled() && pp_decode_share() && pp_budget_ok(INT_MIN + 1);
+        // patch 0069: the lower classes join only once a step of the higher class alone has been timed (pp_solo_us):
+        // without it a joint step cannot be split, the share is never used up and they would join every step
+        const bool pp_lower_ok_now = pp_slicing_enabled() && pp_decode_share() && pp_budget_ok(INT_MIN + 1) && pp_solo_us > 0;
 
         auto & generating = generating_scratch;
         auto & drafting = drafting_scratch;
@@ -4373,11 +4454,12 @@ private:
             if (slot_batch_max > 0 && std::find(batch_allowed.begin(), batch_allowed.end(), &slot) == batch_allowed.end()) {
                 return; // patch 0055: not this step
             }
+            bool pp_is_lower = false;
             if (pp_slicing_enabled() && pp_decode_share() && slot.task && (int) slot.task->params.client_priority < pp_hi_now) {
                 if (!pp_lower_ok_now) {
                     return; // patch 0061: a higher class is generating and the lower classes had their share
                 }
-                pp_step_lower = true;
+                pp_is_lower = true;
             }
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
@@ -4391,6 +4473,11 @@ private:
                 return;
             }
 
+            if (pp_is_lower) {
+                pp_step_lower = true;
+                pp_step_n_lower++;
+            }
+            pp_step_n_all++;
             generating.push_back(&slot);
             slot.n_steps_served++;
 

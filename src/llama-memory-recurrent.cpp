@@ -333,6 +333,10 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         if (tail_src.tail >= 0) {
             auto & cell_src = cells[tail_src.tail];
 
+            // kimi-k3-spark patch 0069: the copy would read the state of a prompt between two of its pieces (some
+            // layers already written, the others not). The server never copies from a slot whose prompt is pending.
+            GGML_ASSERT(tail_src.tail != frozen && "sequence copy from a prompt that is being computed in pieces");
+
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
         }
@@ -477,9 +481,98 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_brea
     return ctxs_bufs.memory_breakdown();
 }
 
+//
+// patch 0069: a frozen cell
+//
+
+bool llama_memory_recurrent::state_in_place() const {
+    return n == 1 && n_rs_seq == 0 && head < size && cells[head].src0 == (int32_t) head;
+}
+
+uint64_t llama_memory_recurrent::seq_state_hash(llama_seq_id seq_id) const {
+    if (seq_id < 0 || (size_t) seq_id >= cells.size() || cells[seq_id].tail < 0) {
+        return 0;
+    }
+    const size_t cell = (size_t) cells[seq_id].tail;
+    uint64_t h = 1469598103934665603ull;
+    std::vector<uint8_t> buf;
+    for (const auto * tensors : { &r_l, &s_l, &p_l }) {
+        for (ggml_tensor * t : *tensors) {
+            if (t == nullptr) {
+                continue;
+            }
+            const size_t row = ggml_row_size(t->type, t->ne[0]);
+            buf.resize(row);
+            ggml_backend_tensor_get(t, buf.data(), cell*row, row);
+            for (size_t i = 0; i < row; ++i) {
+                h = (h ^ buf[i]) * 1099511628211ull;
+            }
+        }
+    }
+    return h;
+}
+
+llama_rs_frozen_split::llama_rs_frozen_split(const llama_memory_recurrent * recr, llama_batch_allocr & balloc) : balloc(balloc) {
+    if (recr == nullptr || recr->frozen < 0) {
+        return;
+    }
+    const int32_t frozen = recr->frozen;
+    const llama_batch & batch = balloc.get_batch();
+    const size_t size = recr->cells.size();
+
+    std::vector<bool> below(size, false);
+    std::vector<bool> above(size, false);
+    std::vector<bool> seen (size, false);
+    bool any_below = false;
+    bool any_above = false;
+    std::vector<llama_seq_id> alone;
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const llama_seq_id sid = batch.seq_id[i][0];
+        if (sid < 0 || (size_t) sid >= size || seen[sid]) {
+            continue; // an id out of range is in no group: the batch is not consumed and init_batch fails
+        }
+        seen[sid] = true;
+        const int32_t tail = recr->cells[sid].tail;
+        const bool owns = tail >= 0 && recr->cells[tail].seq_id.size() == 1;
+        if (owns && tail < frozen) {
+            below[sid] = true; any_below = true;
+        } else if (owns && tail > frozen) {
+            above[sid] = true; any_above = true;
+        } else {
+            alone.push_back(sid); // no cell of its own (or the frozen cell itself: find_slot refuses it)
+        }
+    }
+    if (any_below) { groups.push_back(std::move(below)); }
+    if (any_above) { groups.push_back(std::move(above)); }
+    for (llama_seq_id sid : alone) {
+        std::vector<bool> g(size, false);
+        g[sid] = true;
+        groups.push_back(std::move(g));
+    }
+    if (groups.empty()) {
+        groups.emplace_back(size, false);
+    }
+    balloc.split_allow(&groups[0]);
+}
+
+llama_rs_frozen_split::~llama_rs_frozen_split() {
+    balloc.split_allow(nullptr);
+}
+
+bool llama_rs_frozen_split::next_group() {
+    if (cur + 1 >= groups.size()) {
+        return false;
+    }
+    balloc.split_allow(&groups[++cur]);
+    return true;
+}
+
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
         balloc.split_reset();
+
+        llama_rs_frozen_split frozen_split(this, balloc); // patch 0069
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -498,6 +591,9 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
             }
 
             if (ubatch.n_tokens == 0) {
+                if (frozen_split.next_group()) {
+                    continue;
+                }
                 break;
             }
 
@@ -677,6 +773,16 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         if (max < seq_meta.tail) { max = seq_meta.tail; }
     }
 
+    // kimi-k3-spark patch 0069: a prompt ubatch that is being computed in pieces has the row of its cell built into its
+    // graph, and every ubatch reads and rewrites all the rows of its range [min, max]. A range that contains the frozen
+    // cell would move it (the swap below) or mix the layers of the two computations, so it is refused here, before any
+    // cell is swapped; the batch split (llama_rs_frozen_split) never produces one.
+    if (frozen >= 0 && min <= frozen && frozen <= max) {
+        LLAMA_LOG_ERROR("%s: the cell range [%d, %d] contains cell %d of a prompt that is being computed in pieces\n",
+            __func__, min, max, frozen);
+        return false;
+    }
+
     // gather and re-order
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const uint32_t i = s*n_seq_tokens;
@@ -773,6 +879,21 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     n    = max - min + 1;
     used = std::count_if(cells.begin(), cells.end(),
         [](const mem_cell & cell){ return !cell.is_empty(); });
+
+    {   // patch 0069, debug only (LLAMA_RS_LOG): the cell layout after every ubatch, cells as [sequences:source row:pos]
+        static const bool rs_log = getenv("LLAMA_RS_LOG") != nullptr;
+        if (rs_log) {
+            std::string m;
+            for (uint32_t s = 0; s < n_seqs; ++s) { m += std::to_string(ubatch.seq_id[s*n_seq_tokens][0]) + ","; }
+            m += " cells:";
+            for (uint32_t i = 0; i < size; ++i) {
+                m += " [";
+                for (llama_seq_id q : cells[i].seq_id) { m += std::to_string(q); }
+                m += ":" + std::to_string(cells[i].src0) + ":" + std::to_string(cells[i].pos) + "]";
+            }
+            LLAMA_LOG_INFO("RSLOG nt=%u head=%u n=%u z=%d fz=%d seqs=%s\n", n_seq_tokens, head, n, rs_z, frozen, m.c_str());
+        }
+    }
 
     // sanity check
     return n >= n_seqs;
