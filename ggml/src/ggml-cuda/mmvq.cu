@@ -728,6 +728,16 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
+// These IQ dots use only the low half of q8_1.ds. Nonfinite scales need the original dot/reduction.
+static __device__ __forceinline__ bool mmvq_zero_scales_finite(const block_q8_1 * y, uint32_t ncols) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    float bad = 0.0f;
+    for (uint32_t k = threadIdx.x; k < ncols / QK8_1; k += warp_size) {
+        bad = fmaxf(bad, isfinite(__low2float(y[k].ds)) ? 0.0f : 1.0f);
+    }
+    return warp_reduce_max<warp_size>(bad) == 0.0f;
+}
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -789,6 +799,20 @@ static __global__ void mul_mat_vec_q(
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
+
+    if constexpr (ncols_dst == 1) {
+        if (ids && !shared_expert && int32_t(channel_x) == fusion.zero_slot) {
+            const block_q8_1 * y_zero = (const block_q8_1 *) vy + channel_y*stride_channel_y + sample_y*stride_sample_y;
+            // All warps check the same scales, so the return is uniform across the block.
+            if (mmvq_zero_scales_finite(y_zero, ncols_x)) {
+                if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
+                    (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+                    dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = 0.0f;
+                }
+                return;
+            }
+        }
+    }
 
     bool use_gate = false;
     bool use_bias = false;
@@ -1301,6 +1325,15 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
+    if (!shared_expert && int32_t(channel_x) == fusion.zero_slot && mmvq_zero_scales_finite(y, ncols_x)) {
+        // Each warp owns one token; this path has no block barriers.
+        ggml_cuda_pdl_lc();
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+
     // channel offset of x applied to the pointer in 64 bits (see mul_mat_vec_q)
     {
         const int64_t x_off = (int64_t) channel_x*stride_channel_x;
@@ -2007,6 +2040,16 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+    }
+
+    // A marked split view includes the cleared record at its last slot. Bias/scales and other GLUs need full math.
+    const int32_t zero_slot = ggml_get_op_params_i32(src0, 8) - 1;
+    const bool zero_type = src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ4_XS;
+    if (ids && zero_type && zero_slot >= 0 && zero_slot == src0->ne[2] - 1 &&
+        (!fusion || (!fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
+                     (!fusion->gate || (fusion->glu_op == GGML_GLU_OP_SWIGLU &&
+                                       ggml_get_op_params_i32(fusion->gate, 8) == zero_slot + 1))))) {
+        fusion_local.zero_slot = zero_slot;
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.

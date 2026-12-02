@@ -1599,6 +1599,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    int32_t zero_slot = -1; // Split bank src0 op_params[8] - 1; -1 disables the skip.
 };
 
 struct ggml_cuda_kernel_launch_params {
