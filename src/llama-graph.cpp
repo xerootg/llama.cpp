@@ -1676,7 +1676,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id(ctx0, w, cur, ids) :
-        ggml_mul_mat_id(ctx0, moe_split_bank ? moe_cache->get_experts_split(w) : moe_cache->get_experts(w), cur, slots);
+        ggml_mul_mat_id(ctx0, moe_split_bank ? moe_cache->get_experts_split(w) : moe_cache->get_experts(w, ids->ne[1]), cur, slots);
 
     if (prec_policy) {
         prec_policy->apply(res);

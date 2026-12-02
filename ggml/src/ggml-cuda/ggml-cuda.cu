@@ -1922,6 +1922,12 @@ static std::vector<ggml_cuda_op_profile_entry> g_op_prof_pending;
 static std::vector<cudaEvent_t>                g_op_prof_free;
 static std::map<std::string, std::pair<double, int64_t>> g_op_prof_total; // key -> (ms, count)
 static int     g_op_prof_graphs = 0;
+static double  g_prefill_mmid_ms = 0;
+static double ggml_cuda_prefill_mmid_ms() {
+    const double ms = g_prefill_mmid_ms;
+    g_prefill_mmid_ms = 0;
+    return ggml_cuda_op_profile_every() > 0 ? ms : -1.0;
+}
 static cudaEvent_t g_op_prof_cur_beg = nullptr;
 
 static cudaEvent_t ggml_cuda_op_profile_event() {
@@ -1956,6 +1962,7 @@ static void ggml_cuda_op_profile_end(ggml_backend_cuda_context & ctx, const ggml
         const bool host = w != nullptr && w->buffer != nullptr && ggml_backend_buft_is_cuda_host_bank(w->buffer->buft);
         key += std::string(host ? " [host] " : " [dev] ") + (w ? ggml_type_name(w->type) : "?");
         if (node->op == GGML_OP_MUL_MAT_ID) {
+            key += std::string(" node=") + node->name;
             key += " n_tok=" + std::to_string(node->src[1] ? node->src[1]->ne[2] : 0);
         }
     }
@@ -1973,15 +1980,22 @@ static void ggml_cuda_op_profile_flush(ggml_backend_cuda_context & ctx) {
         return;
     }
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    double mmid_ms = 0;
     for (auto & p : g_op_prof_pending) {
         float ms = 0.0f;
         CUDA_CHECK(cudaEventElapsedTime(&ms, p.beg, p.end));
+        if (p.key.find("MUL_MAT_ID") != std::string::npos) {
+            mmid_ms += ms;
+            GGML_LOG_INFO("prefill CUDA %s: %.3f ms\n", p.key.c_str(), ms);
+        }
         auto & t = g_op_prof_total[p.key];
         t.first += ms;
         t.second++;
         g_op_prof_free.push_back(p.beg);
         g_op_prof_free.push_back(p.end);
     }
+    g_prefill_mmid_ms += mmid_ms;
+    GGML_LOG_INFO("prefill CUDA pass: MUL_MAT_ID %.3f ms (includes fused work where marked)\n", mmid_ms);
     g_op_prof_pending.clear();
     if (++g_op_prof_graphs % ggml_cuda_op_profile_every() != 0) {
         return;
@@ -2002,20 +2016,31 @@ static void ggml_cuda_op_profile_flush(ggml_backend_cuda_context & ctx) {
     g_op_prof_graphs = 0;
 }
 
-ggml_backend_buffer_t ggml_backend_cuda_host_bank_buffer_from_ptr(void * ptr, size_t size) {
+static ggml_backend_buffer_t ggml_backend_cuda_host_bank_buffer_impl(void * ptr, size_t size, bool prefill_alias) {
     if (!ggml_cuda_info().devices[0].host_bank) {
+        if (prefill_alias) { GGML_ABORT("prefill bank: memfd alias registration unavailable: host bank unsupported"); }
         return nullptr;
     }
     cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable);
     if (err != cudaSuccess) {
+        if (prefill_alias) { GGML_ABORT("prefill bank: memfd alias registration failed: %s; refusing fallback", cudaGetErrorString(err)); }
         (void)cudaGetLastError();
         GGML_LOG_WARN("%s: failed to register %.2f MiB of host memory: %s\n", __func__, size/1024.0/1024.0, cudaGetErrorString(err));
         return nullptr;
     }
+    if (prefill_alias) { GGML_LOG_INFO("prefill bank: memfd alias registered ok\n"); }
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft = ggml_backend_cuda_host_bank_buffer_type();
     buffer->iface.free_buffer = ggml_backend_cuda_host_bank_buffer_free_buffer;
     return buffer;
+}
+
+ggml_backend_buffer_t ggml_backend_cuda_host_bank_buffer_from_ptr(void * ptr, size_t size) {
+    return ggml_backend_cuda_host_bank_buffer_impl(ptr, size, false);
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_prefill_bank_buffer_from_ptr(void * ptr, size_t size) {
+    return ggml_backend_cuda_host_bank_buffer_impl(ptr, size, true);
 }
 
 /// kernels
@@ -6853,8 +6878,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }
+    if (strcmp(name, "ggml_backend_cuda_prefill_mmid_ms") == 0) {
+        return (void *) ggml_cuda_prefill_mmid_ms;
+    }
     if (strcmp(name, "ggml_backend_cuda_set_host_bank_hook") == 0) {
         return (void *)ggml_backend_cuda_set_host_bank_hook;
+    }
+    if (strcmp(name, "ggml_backend_cuda_prefill_bank_buffer_from_ptr") == 0) {
+        return (void *)ggml_backend_cuda_prefill_bank_buffer_from_ptr;
     }
     if (strcmp(name, "ggml_backend_cuda_host_bank_buffer_from_ptr") == 0) {
         return (void *)ggml_backend_cuda_host_bank_buffer_from_ptr;

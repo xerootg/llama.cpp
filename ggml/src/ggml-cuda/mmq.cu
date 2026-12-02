@@ -365,7 +365,17 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_pool_alloc<int32_t> expert_list(ctx.pool());
     const int32_t * expert_list_d = nullptr;
     static const bool no_compact = getenv("GGML_CUDA_MMQ_NO_COMPACT") != nullptr && getenv("GGML_CUDA_MMQ_NO_COMPACT")[0] == '1';
-    if (ne02 > 1024 && !no_compact) {
+    // Keep the staged path's logical expert order and grid size for bank prefill.
+    const ggml_tensor * lookup = ids;
+    while (lookup && lookup->op == GGML_OP_RESHAPE) {
+        lookup = lookup->src[0];
+    }
+    const ggml_tensor * bank_map = lookup && lookup->op == GGML_OP_GET_ROWS ? lookup->src[0] : nullptr;
+    const bool bank_prefill = bank_map && strncmp(bank_map->name, "moe_cache.prefill_map-", 22) == 0;
+    if (bank_prefill) {
+        n_channels = bank_map->ne[1];
+        expert_list_d = (const int32_t *) bank_map->data;
+    } else if (ne02 > 1024 && !no_compact) {
         expert_list.alloc(ne02 + 1);
         CUDA_CHECK(cudaMemsetAsync(expert_list.get(), 0, sizeof(int32_t), stream));
         k_mmq_compact_experts<<<(ne02 + 255)/256, 256, 0, stream>>>(expert_bounds.get(), (int) ne02, expert_list.get());

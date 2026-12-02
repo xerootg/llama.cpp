@@ -552,6 +552,12 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size);
         }
 
+        const char * env_bank = getenv("LLAMA_EXPERT_STORE_PREFILL_BANK");
+        if (moe_cache && env_bank && env_bank[0] == '1') {
+            copy_experts.fixed_capacity = true;
+            copy_experts.ids_data.reserve((size_t) cparams.n_ubatch*model.hparams.n_expert_used_max());
+            copy_experts.used.reserve(model.hparams.n_expert);
+        }
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -2790,6 +2796,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const size_t  expert_size = src->nb[2];
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+        GGML_ASSERT(!st.fixed_capacity || ggml_nbytes(ids)/sizeof(int32_t) <= st.ids_data.capacity());
+        GGML_ASSERT(!st.fixed_capacity || (size_t) n_expert <= st.used.capacity());
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
