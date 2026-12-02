@@ -3576,8 +3576,19 @@ private:
             if (!slot.task || !(slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_GENERATING)) {
                 return;
             }
-            const int32_t n_need = slot.state == SLOT_STATE_GENERATING ? slot.prompt.n_tokens() + 1 :
+            int32_t n_need = slot.state == SLOT_STATE_GENERATING ? slot.prompt.n_tokens() + 1 :
                 std::max<int32_t>((int32_t) slot.task->n_tokens(), slot.prompt.n_tokens()) + 1;
+            // patch 0060: guaranteed floor + burst (LLAMA_ELASTIC_KV_FLOOR_CELLS). A prompt reserves its answer too before
+            // it runs (n_predict, or LLAMA_ELASTIC_KV_GEN_RESERVE cells when it has none): a prompt past the floor the whole
+            // answer, so a burst that cannot be met is a clean 503 at the start and not an error mid-answer; a prompt
+            // under the floor up to the floor at most, which is never refused.
+            static const int32_t floor_cells = env_int("LLAMA_ELASTIC_KV_FLOOR_CELLS", 0);
+            static const int32_t gen_reserve = env_int("LLAMA_ELASTIC_KV_GEN_RESERVE", 8192);
+            if (floor_cells > 0 && slot.state != SLOT_STATE_GENERATING) {
+                const int32_t n_gen = slot.n_predict_max > 0 ? slot.n_predict_max : gen_reserve;
+                n_need = n_need > floor_cells ? std::min<int32_t>(slot.n_ctx, n_need + n_gen)
+                                              : std::min<int32_t>(n_need + n_gen, floor_cells);
+            }
             if (!llama_elastic_kv_reserve(ctx_tgt, slot.id, n_need)) {
                 SLT_WRN(slot, "elastic KV refused %d cells, failing this request\n", n_need);
                 send_error(slot, "out of KV cache memory: the server cannot hold this conversation now (elastic KV refused " + std::to_string(n_need) + " cells)", ERROR_TYPE_UNAVAILABLE);

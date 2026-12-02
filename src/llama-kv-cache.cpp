@@ -459,10 +459,17 @@ llama_kv_cache::llama_kv_cache(
         elastic_ms = true;
         elastic_tag = name_tag;
         elastic_cells_s.assign(n_stream, 0);
+        elastic_reserved_s.assign(n_stream, 0);
         elastic_registry_add(this, &model);
         LLAMA_LOG_INFO("%s: elastic KV per stream%s%s: %zu buffer(s), %u streams of %u cells, %.1f KiB per cell, mapped on use (margin %u cells, shrink at %u spare cells)%s%s\n", __func__,
             name_tag[0] ? " " : "", name_tag, elastic_bufs.size(), n_stream, get_size(), elastic_cell_bytes/1024.0, elastic_margin, elastic_shrink,
-            elastic_policy().refuse ? ", refuse when memory runs out" : "", elastic_policy().stream_max ? ", fixed share per stream" : "");
+            elastic_policy().refuse ? (elastic_policy().floor_cells ? ", guaranteed floor per stream, burst past it from free memory" : ", refuse when memory runs out") : "",
+            elastic_policy().stream_max ? ", fixed share per stream" : "");
+        if (elastic_policy().floor_cells) {
+            LLAMA_LOG_INFO("%s: elastic KV%s%s: floor %u cells per stream (%.2f GiB), %u streams of %u cells\n", __func__,
+                name_tag[0] ? " " : "", name_tag, elastic_policy().floor_cells,
+                (double) elastic_target(elastic_policy().floor_cells)*elastic_cell_bytes/(1024.0*1024.0*1024.0), n_stream, get_size());
+        }
         elastic_fit_used(false, "init");
     } else if (!elastic_bufs.empty()) {
         LLAMA_LOG_INFO("%s: elastic KV: %zu buffer(s), %.1f KiB per cell, mapped on use (margin %u cells, shrink at %u spare cells)\n", __func__,
@@ -1501,6 +1508,9 @@ const llama_kv_cache::elastic_policy_t & llama_kv_cache::elastic_policy() {
         if (const char * v = getenv("LLAMA_ELASTIC_KV_STREAM_MAX")) {
             r.stream_max = (uint32_t) std::max(0, atoi(v));
         }
+        if (const char * v = getenv("LLAMA_ELASTIC_KV_FLOOR_CELLS")) {
+            r.floor_cells = (uint32_t) std::max(0, atoi(v)); // patch 0060
+        }
         return r;
     }();
     return p;
@@ -1543,7 +1553,9 @@ void llama_kv_cache::elastic_fit_used_ms(bool shrink, const char * why) {
     const uint32_t pad = std::max(n_pad, 256u);
     for (uint32_t s = 0; s < n_stream; ++s) {
         const uint32_t used = v_cells[s].used_max_p1();
-        const uint32_t need = GGML_PAD(used, pad) + pad;
+        // patch 0060: never below the stream's active reservation (a long prompt's seq_rm per ubatch used to shrink
+        // the stream and the next ubatch's reserve mapped it again, ~1.7 s each time; window spark4)
+        const uint32_t need = std::max<uint32_t>(GGML_PAD(used, pad) + pad, elastic_reserved_s.empty() ? 0 : elastic_reserved_s[s]);
         if (need > elastic_cells_s[s]) {
             elastic_fit_stream(s, need + elastic_margin, false, false, why);
         } else if (shrink && elastic_cells_s[s] > need + elastic_margin + elastic_shrink) {
@@ -1552,7 +1564,7 @@ void llama_kv_cache::elastic_fit_used_ms(bool shrink, const char * why) {
     }
 }
 
-bool llama_kv_cache::elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrink, bool may_refuse, const char * why) {
+bool llama_kv_cache::elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrink, bool may_refuse, const char * why, bool check_avail) {
     n_cells = std::min(n_cells, get_size());
     if (n_cells == elastic_cells_s[s]) {
         return true;
@@ -1568,7 +1580,7 @@ bool llama_kv_cache::elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrin
     const size_t delta = (size_t) (grow ? n_cells - elastic_cells_s[s] : elastic_cells_s[s] - n_cells)*elastic_cell_bytes;
     if (grow) {
         llama_moe_cache_make_room(delta); // the expert cache gives the memory back before the GPU takes it
-        if (may_refuse && pol.refuse) {
+        if (may_refuse && pol.refuse && check_avail) {
             const size_t avail = elastic_mem_available();
             if (avail != SIZE_MAX && avail < delta + pol.floor) {
                 LLAMA_LOG_WARN("%s: elastic KV %s%s(%s) stream %u: REFUSED %u -> %u cells (%.2f GB): MemAvailable %.2f GB, floor %.2f GB\n", __func__,
@@ -1628,15 +1640,105 @@ bool llama_kv_cache::elastic_reserve(llama_seq_id seq_id, uint32_t n_cells) {
     }
     const uint32_t pad  = std::max(n_pad, 256u);
     const uint32_t need = GGML_PAD(n_cells, pad) + pad;
+    elastic_reserved_s[s] = std::min(need, get_size());
     if (need <= elastic_cells_s[s]) {
         return true;
     }
     return elastic_fit_stream(s, need + elastic_margin, false, true, "reserve");
 }
 
+uint32_t llama_kv_cache::elastic_target(uint32_t n_cells) const {
+    const uint32_t pad = std::max(n_pad, 256u);
+    return std::min<uint32_t>(GGML_PAD(n_cells, pad) + pad + elastic_margin, get_size());
+}
+
+size_t llama_kv_cache::elastic_floor_deficit(uint32_t s_excl) const {
+    const uint32_t fl = elastic_target(elastic_policy().floor_cells);
+    size_t r = 0;
+    for (uint32_t t = 0; t < n_stream; ++t) {
+        if (t != s_excl && elastic_cells_s[t] < fl) {
+            r += (size_t) (fl - elastic_cells_s[t])*elastic_cell_bytes;
+        }
+    }
+    return r;
+}
+
+bool llama_kv_cache::elastic_reserve_floor(llama_seq_id seq_id, uint32_t n_cells, bool burst) {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    const uint32_t s    = seq_to_stream[seq_id];
+    const uint32_t pad  = std::max(n_pad, 256u);
+    const uint32_t need = GGML_PAD(n_cells, pad) + pad;
+    elastic_reserved_s[s] = std::min(need, get_size());
+    if (need <= elastic_cells_s[s]) {
+        return true;
+    }
+    // the accounting over all caches was done by the caller (llama_elastic_kv_reserve): a growth to the floor is
+    // never refused for lack of MemAvailable, only if the device cannot map it; a burst was checked there
+    const bool ok = elastic_fit_stream(s, need + elastic_margin, false, true, burst ? "reserve, burst" : "reserve", false);
+    if (!ok && !burst) {
+        LLAMA_LOG_ERROR("%s: elastic KV %s%sstream %u: could not map %u cells UNDER the floor of %u (the device refused the mapping)\n",
+            __func__, elastic_tag, elastic_tag[0] ? " " : "", s, n_cells, elastic_policy().floor_cells);
+    }
+    return ok;
+}
+
 bool llama_elastic_kv_reserve(llama_context * ctx, llama_seq_id seq_id, int32_t n_cells) {
     const llama_model * mdl = ctx != nullptr ? &ctx->get_model() : nullptr;
     std::lock_guard<std::mutex> lock(elastic_registry_mutex);
+    // patch 0060: guaranteed floor + burst
+    bool floor_mode = false;
+    for (auto & [kv, m] : elastic_registry) {
+        if ((mdl == nullptr || m == mdl) && kv->elastic_floor_mode()) {
+            floor_mode = true;
+        }
+    }
+    if (floor_mode) {
+        const uint32_t n = (uint32_t) std::max(0, n_cells);
+        const uint32_t fl_cells = llama_kv_cache::elastic_floor_cells();
+        size_t grow = 0, burst = 0, deficit = 0;
+        for (auto & [kv, m] : elastic_registry) {
+            if (!(mdl == nullptr || m == mdl) || !kv->elastic_floor_mode()) {
+                continue;
+            }
+            const uint32_t s   = kv->elastic_stream_of(seq_id);
+            const uint32_t cur = kv->elastic_mapped(s);
+            const uint32_t tgt = kv->elastic_target(n);
+            const uint32_t fl  = kv->elastic_target(fl_cells);
+            const size_t   cb  = kv->elastic_bytes_per_cell();
+            if (tgt > cur) {
+                grow += (size_t) (tgt - cur)*cb;
+            }
+            if (tgt > std::max(cur, fl)) {
+                burst += (size_t) (tgt - std::max(cur, fl))*cb;
+            }
+            deficit += kv->elastic_floor_deficit(s);
+        }
+        if (burst > 0) {
+            const size_t avail = elastic_mem_available();
+            const size_t rel   = llama_moe_cache_releasable();
+            const size_t keep  = llama_moe_cache_valve_reserve() + llama_kv_cache::elastic_policy_floor_bytes();
+            const size_t have  = (avail == SIZE_MAX || rel == SIZE_MAX) ? SIZE_MAX : avail + rel;
+            if (have != SIZE_MAX && have < grow + deficit + keep) {
+                LLAMA_LOG_WARN("%s: elastic KV seq %d: REFUSED a burst to %u cells (%.2f GB past the floor of %u cells): "
+                    "MemAvailable %.2f GB + expert cache releasable %.2f GB < growth %.2f + other slots' floors %.2f + reserve %.2f GB\n",
+                    __func__, seq_id, n, burst/1e9, fl_cells, avail/1e9, rel/1e9, grow/1e9, deficit/1e9, keep/1e9);
+                return false;
+            }
+            LLAMA_LOG_INFO("%s: elastic KV seq %d: burst to %u cells (%.2f GB past the floor): MemAvailable %.2f GB + releasable %.2f GB, "
+                "growth %.2f + other slots' floors %.2f + reserve %.2f GB\n",
+                __func__, seq_id, n, burst/1e9, avail/1e9, rel == SIZE_MAX ? 0.0 : rel/1e9, grow/1e9, deficit/1e9, keep/1e9);
+        }
+        bool ok = true;
+        for (auto & [kv, m] : elastic_registry) {
+            if ((mdl == nullptr || m == mdl) && kv->elastic_floor_mode()) {
+                ok = kv->elastic_reserve_floor(seq_id, n, burst > 0) && ok;
+                if (!ok) {
+                    break;
+                }
+            }
+        }
+        return ok;
+    }
     bool ok = true;
     for (auto & [kv, m] : elastic_registry) {
         if (mdl == nullptr || m == mdl) {

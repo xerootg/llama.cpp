@@ -2743,6 +2743,38 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // patch 0060: host bytes valve_release() could still free, down to the valve floor (protected and busy slots are
+    // counted too, so this is an upper bound; the burst check keeps a margin)
+    size_t releasable_host() {
+        if (!valve_thread.joinable() || valve_broken) {
+            return 0;
+        }
+        std::lock_guard<std::recursive_mutex> lock(lru_mutex);
+        size_t r = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.region == nullptr || g.n_slots == 0) {
+                continue;
+            }
+            const int32_t lo = g.lru.n_hbm;
+            const int32_t hi = g.n_slots;
+            if (hi <= lo) {
+                continue;
+            }
+            const size_t n        = (size_t) (hi - lo);
+            const size_t keep_min = n*valve_floor_pct/100;
+            const size_t gone     = valve_released_host[ig].size();
+            if (n > keep_min + gone) {
+                r += (n - keep_min - gone)*g.slot_stride;
+            }
+        }
+        return r;
+    }
+
+    size_t valve_reserve_bytes() const {
+        return valve_reserve + valve_reserve/4; // what make_room() keeps free besides the request
+    }
+
     void valve_stop_thread() {
         {
             std::lock_guard<std::mutex> lock(moe_cache_elastic_mutex);
@@ -6433,6 +6465,21 @@ void llama_moe_cache_make_room(size_t bytes) {
     if (owner != nullptr) {
         owner->make_room(bytes);
     }
+}
+
+size_t llama_moe_cache_releasable() {
+    std::lock_guard<std::mutex> lock(moe_cache_elastic_mutex);
+    llama_moe_cache::impl * owner = moe_cache_elastic_owner.load();
+    if (owner == nullptr) {
+        return SIZE_MAX;
+    }
+    return owner->releasable_host();
+}
+
+size_t llama_moe_cache_valve_reserve() {
+    std::lock_guard<std::mutex> lock(moe_cache_elastic_mutex);
+    llama_moe_cache::impl * owner = moe_cache_elastic_owner.load();
+    return owner != nullptr ? owner->valve_reserve_bytes() : 0;
 }
 
 ggml_backend_t llama_moe_cache::backend(int32_t il) const {
