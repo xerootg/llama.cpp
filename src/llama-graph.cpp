@@ -2806,15 +2806,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         ggml_tensor * e_late = run_experts(cur, split_late); // [n_embd, n_late, 1]
         moe_split_bank = false;
-        ggml_tensor * e17 = ggml_reshape_2d(ctx0, e_early, n_embd, n_expert_used + 1);
-        ggml_tensor * e16 = ggml_reshape_2d(ctx0, e_late,  n_embd, split_late->ne[0]);
+        ggml_tensor * e17 = ggml_reshape_2d(ctx0, e_early, n_embd, (n_expert_used + 1)*n_tokens);
+        ggml_tensor * e16 = ggml_reshape_2d(ctx0, e_late,  n_embd, ggml_nelements(split_late));
         ggml_tensor * merged = ggml_set_rows(ctx0, e17, e16, split_merge); // in place in e17
         if (split_rrows != nullptr) {
             // remote experts: their rows came back from the remote server (or, on a deadline miss, the late matmul
             // computed them and every remote merge position is the scratch row)
             merged = ggml_set_rows(ctx0, merged, split_rrows, split_rmerge);
         }
-        experts = ggml_view_3d(ctx0, merged, n_embd, n_expert_used, 1, merged->nb[1], merged->nb[1]*n_expert_used, 0);
+        experts = ggml_view_3d(ctx0, merged, n_embd, n_expert_used, n_tokens, merged->nb[1], merged->nb[1]*(n_expert_used + (n_tokens > 1 ? 1 : 0)), 0);
         cb(experts, "ffn_moe_down_merged", il);
     } else {
         experts = run_experts(cur, slots);
@@ -2921,7 +2921,34 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // not need the routed experts and the early matmuls run while the misses are read; the real lookup (late map),
     // left in moe_split_late for build_moe_ffn, waits for them and yields the misses' slots.
     ggml_tensor * early_map = moe_split_allowed ? moe_cache->get_split_map(il, selected_experts->ne[1], 1) : nullptr;
-    if (early_map != nullptr) {
+    if (early_map != nullptr && selected_experts->ne[1] > 1) {
+        const int64_t nc = selected_experts->ne[1];
+        const int64_t nk = selected_experts->ne[0];
+        ggml_tensor * early = ggml_get_rows(ctx0, early_map, ids);
+        ggml_tensor * late = ggml_get_rows(ctx0, moe_cache->get_split_map(il, nc, 2), ids);
+        ggml_tensor * pos = ggml_view_1d(ctx0, moe_cache->get_split_map(il, nc, 5), nk*nc, 0);
+        ggml_tensor * merge = ggml_get_rows(ctx0, moe_cache->get_split_map(il, nc, 3), pos);
+        if (ggml_backend_supports_op(moe_cache->backend(il), early) && ggml_backend_supports_op(moe_cache->backend(il), late)) {
+            ggml_format_name(early, "moe_early-%d", il);
+            ggml_backend_sched_set_tensor_backend(sched, early, moe_cache->backend(il));
+            ggml_build_forward_expand(gf, early);
+            for (ggml_tensor * t : moe_overlap) { ggml_build_forward_expand(gf, t); }
+            moe_overlap.clear();
+            early = ggml_reshape_2d(ctx0, early, nk, nc);
+            ggml_tensor * dummy = ggml_repeat_4d(ctx0, moe_cache->get_split_map(il, nc, 4), 1, nc, 1, 1);
+            ggml_tensor * early_ids = ggml_concat(ctx0, early, dummy, 0);
+            ggml_backend_sched_set_tensor_backend(sched, early_ids, moe_cache->backend(il));
+            cb(late, "ffn_moe_slots", il);
+            ggml_backend_sched_set_tensor_backend(sched, late, moe_cache->backend(il));
+            ggml_format_name(merge, "moe_nowait_merge-%d", il);
+            ggml_backend_sched_set_tensor_backend(sched, merge, moe_cache->backend(il));
+            moe_split_late = ggml_reshape_2d(ctx0, late, nk, nc);
+            moe_split_merge = ggml_reshape_1d(ctx0, merge, nk*nc);
+            moe_split_pf = pf_next;
+            return early_ids;
+        }
+    }
+    if (early_map != nullptr && selected_experts->ne[1] == 1) {
         const int64_t n_late = moe_cache->split_late_rows();
         ggml_tensor * early = ggml_get_rows(ctx0, early_map, ids); // [1, n_expert_used]
         ggml_tensor * pos   = ggml_view_1d(ctx0, moe_cache->get_split_map(il, 1, 5), n_late, 0); // 0, 1, ..., n_late - 1
@@ -3034,8 +3061,8 @@ llama_expert_gating_func_type gating_op,
         router_in = router_in_alt;
     }
     const int64_t n_tok = router_in->ne[1];
-    if (n_tok != 1) {
-        return; // predictions are only valid for single-token decode
+    if (n_tok != 1 && moe_cache->get_split_map(il_next, n_tok, 1) == nullptr) {
+        return;
     }
     ggml_tensor * slot_map = moe_cache->get_slot_map(il_next, n_tok, n_expert_used);
     if (slot_map == nullptr) {

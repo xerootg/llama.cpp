@@ -2094,6 +2094,20 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    static const bool split_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_SPLIT_COLS"); return e && strcmp(e, "1") == 0; }();
+    if (split_cols && ids && zero_slot >= 0 && zero_slot == ne02 - 1 && ncols_dst > 1 && ncols_dst <= 8) {
+        GGML_ASSERT(!fusion_local.shared_up && ne03 == 1 && ne3 == 1);
+        for (int64_t col = 0; col < ncols_dst; ++col) {
+            mul_mat_vec_q_switch_type(
+                src0->data, src0->type, src1_q8_1.get() + col*stride_col_y*sizeof(block_q8_1),
+                ids_d + col*ids_stride, fusion_local, dst_d + col*stride_col_dst, ne00,
+                ne01, 1, s01, stride_col_y, stride_col_dst,
+                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                ne03, ne3, s03, s13, s3, ids_stride, stream);
+        }
+        return;
+    }
+
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,

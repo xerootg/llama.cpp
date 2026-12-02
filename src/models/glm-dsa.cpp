@@ -428,7 +428,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 
             moe_overlap.clear();
             moe_split_partial_cb = nullptr;
-            if (moe_cache != nullptr && moe_cache->prefetch_enabled() && cur->ne[1] == 1 && il + 1 < n_layer &&
+            if (moe_cache != nullptr && moe_cache->prefetch_enabled() && (cur->ne[1] == 1 || moe_cache->get_split_map(il, cur->ne[1], 1) != nullptr) && il + 1 < n_layer &&
                     model.layers[il + 1].ffn_gate_inp != nullptr) {
                 moe_overlap.push_back(ffn_shexp);
                 const int mode = moe_cache->prefetch_input();
@@ -450,7 +450,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 };
                 // Keep the fallback if the cache cannot use the split path for this layer.
                 moe_prefetch_node = predict(nullptr);
-                if (mode == 3 && moe_cache->split_enabled() && cur->ne[1] == 1) {
+                if (mode == 3 && moe_cache->split_enabled() && (cur->ne[1] == 1 || moe_cache->get_split_map(il, cur->ne[1], 1) != nullptr)) {
                     moe_split_partial_cb = predict;
                 }
             }
