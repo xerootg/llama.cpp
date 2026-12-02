@@ -391,6 +391,8 @@ if (GGML_CUDA)
     # Q8 reuse slots under the exact-columns path; finds the CUDA backend through the registry, so it also works
     # with GGML_BACKEND_DL
     llama_build_and_test(test-cuda-q8-reuse.cpp LINK ggml)
+    # a CUDA build on a machine without a visible CUDA device skips (exit 77) instead of failing
+    set_tests_properties(test-cuda-q8-reuse PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
