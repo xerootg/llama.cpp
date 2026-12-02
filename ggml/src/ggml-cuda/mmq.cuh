@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
+#include <cstdlib>
 
 #include <climits>
 #include <cstdint>
@@ -1604,6 +1605,15 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         // the block count decides the stream-k split points and with them the summation order: keep the one of the
         // fork's gold fixtures (before upstream #30553 capped it at the available work)
         nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : nsm;
+    }
+    // Patch 0043: GGML_CUDA_MMQ_ID_TILING=1 forces one block per tile for MUL_MAT_ID (ids_dst set), so an expert's
+    // K summation order does not depend on its (slot-mapping-dependent) position in the launch. Read once.
+    static const bool id_tiling = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_ID_TILING");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    if (id_tiling && args.ids_dst != nullptr) {
+        nblocks_stream_k = ntiles_dst;
     }
     if (multi_block_cu && ntiles_dst < nsm) {
         // Use a 512-thread budget per CU when the tiles do not fill the device.
