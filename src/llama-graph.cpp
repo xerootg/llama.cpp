@@ -2782,6 +2782,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * e_early = run_experts(cur, slots); // [n_embd, n_expert_used + 1, 1]
         ggml_build_forward_expand(gf, e_early);
         if (moe_split_partial_cb) {
+            // The merge writes this buffer later; the predictor must not reuse it.
+            ggml_set_output(e_early);
             // the resident experts' share of the routed output, for the next layer's prefetch predictor
             ggml_tensor * w = ggml_view_3d(ctx0, e_early, n_embd, n_expert_used, n_tokens, e_early->nb[1], e_early->nb[2], 0);
             w = ggml_mul(ctx0, w, weights);
@@ -3032,8 +3034,8 @@ llama_expert_gating_func_type gating_op,
         router_in = router_in_alt;
     }
     const int64_t n_tok = router_in->ne[1];
-    if (n_tok > 4) {
-        return; // decode only: a prefill ubatch touches most experts anyway
+    if (n_tok != 1) {
+        return; // predictions are only valid for single-token decode
     }
     ggml_tensor * slot_map = moe_cache->get_slot_map(il_next, n_tok, n_expert_used);
     if (slot_map == nullptr) {

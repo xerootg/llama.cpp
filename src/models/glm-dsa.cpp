@@ -1,6 +1,7 @@
 #include "models.h"
 
 #include "llama-kv-cache-dsa.h"
+#include "llama-moe-cache.h"
 
 // https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L26
 const std::array<uint32_t, LLAMA_MAX_LAYERS> GLM_5_2_DEFAULT_INDEXER_TYPES = {
@@ -418,7 +419,42 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
-            // MoE branch
+            ggml_tensor * ffn_shexp = build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL,
+                model.layers[il].ffn_gate_shexp, NULL,
+                model.layers[il].ffn_down_shexp, NULL,
+                NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+
+            moe_overlap.clear();
+            moe_split_partial_cb = nullptr;
+            if (moe_cache != nullptr && moe_cache->prefetch_enabled() && cur->ne[1] == 1 && il + 1 < n_layer &&
+                    model.layers[il + 1].ffn_gate_inp != nullptr) {
+                moe_overlap.push_back(ffn_shexp);
+                const int mode = moe_cache->prefetch_input();
+                auto predict = [&, cur, ffn_inp, ffn_shexp, il, mode](ggml_tensor * partial) -> ggml_tensor * {
+                    ggml_tensor * alt = nullptr;
+                    if (mode >= 1) {
+                        alt = ggml_add(ctx0, ffn_inp, ffn_shexp);
+                        if (partial != nullptr) {
+                            alt = ggml_add(ctx0, alt, partial);
+                        }
+                        alt = build_norm(alt, model.layers[il + 1].ffn_norm, nullptr, LLM_NORM_RMS, il + 1);
+                    }
+                    build_moe_cache_prefetch(cur, alt, model.layers[il + 1].ffn_gate_inp,
+                        model.layers[il + 1].ffn_exp_probs_b, n_expert_used,
+                        (llama_expert_gating_func_type) hparams.expert_gating_func, il + 1);
+                    ggml_tensor * pf = moe_prefetch_node;
+                    moe_prefetch_node = nullptr;
+                    return pf;
+                };
+                // Keep the fallback if the cache cannot use the split path for this layer.
+                moe_prefetch_node = predict(nullptr);
+                if (mode == 3 && moe_cache->split_enabled() && cur->ne[1] == 1) {
+                    moe_split_partial_cb = predict;
+                }
+            }
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
                 model.layers[il].ffn_up_exps,
@@ -434,19 +470,10 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 model.layers[il].ffn_gate_up_exps);
             cb(moe_out, "ffn_moe_out", il);
 
-            // FFN shared expert
-            {
-                ggml_tensor * ffn_shexp =
-                    build_ffn(cur,
-                        model.layers[il].ffn_up_shexp, NULL,
-                        model.layers[il].ffn_gate_shexp, NULL,
-                        model.layers[il].ffn_down_shexp, NULL,
-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-                cb(ffn_shexp, "ffn_shexp", il);
-
-                cur = ggml_add(ctx0, moe_out, ffn_shexp);
-                cb(cur, "ffn_out", il);
-            }
+            moe_overlap.clear();
+            moe_split_partial_cb = nullptr;
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            cb(cur, "ffn_out", il);
         }
         cur = ggml_add(ctx0, cur, ffn_inp);
 

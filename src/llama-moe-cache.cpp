@@ -301,13 +301,12 @@ struct moe_cache_lru {
             }
             int32_t s = head;
             if (scan || busy != nullptr || skip_layer >= 0 || chance_max > 0) {
-                // the hits of this layer were not moved to the tail (scan): the victim search must step over them, or a
-                // miss would evict a hit of the same batch and the lookup would read -1 for it; likewise over the
-                // slots the speculative reader is filling, and over the layer the GPU computes during a lookahead.
+                // Busy slots and second chances can move the search past the promoted hits. Never evict an expert
+                // selected by this plan, including a miss assigned a slot earlier in this loop.
                 // A resident expert with a second chance left spends it (count--, slot to the tail) and the search
                 // goes on from the slot after it; the counts only fall, so the search ends at a slot with none.
                 while (s >= 0) {
-                    if ((scan && key_of[s] >= 0 && key_of[s] / n_expert == il && seen[key_of[s] % n_expert] == seen_gen) ||
+                    if ((key_of[s] >= 0 && key_of[s] / n_expert == il && seen[key_of[s] % n_expert] == seen_gen) ||
                         (busy != nullptr && busy[s].load(std::memory_order_acquire) != 0) ||
                         (skip_layer >= 0 && key_of[s] >= 0 && key_of[s] / n_expert == skip_layer)) {
                         s = next[s];
@@ -1929,6 +1928,8 @@ struct llama_moe_cache::impl {
     uint64_t n_pf_fills = 0, n_pf_records = 0, t_pf_io_us = 0, n_pf_hits = 0, n_pf_lookups = 0;
     std::chrono::steady_clock::time_point t_pf_first, t_pf_last;
     std::vector<int32_t> last_fill_ids;
+    std::vector<std::vector<int32_t>> prediction_ids; // pending single-token top-k, including resident experts
+    uint64_t n_prediction_ids = 0, n_prediction_hits = 0, n_prediction_pairs = 0;
     uint64_t n_prefetch_calls = 0, n_prefetch_reads = 0, n_prefetch_used = 0;
     bool     self_prefetch = false;  // LLAMA_EXPERT_STORE_SELF_PREFETCH=1 (needs slots_on_gpu): the layer's real experts posted early
     uint64_t n_self_calls = 0, n_self_reads = 0, t_self_io_us = 0;
@@ -3419,6 +3420,7 @@ struct llama_moe_cache::impl {
             if (prefetch) {
                 prefetched.assign(model.layers.size()*(size_t) store.n_expert, 0);
                 spec_ids.assign(model.layers.size(), {});
+                prediction_ids.assign(model.layers.size(), {});
                 if (getenv("LLAMA_EXPERT_STORE_PREFETCH_DEPTH") != nullptr) {
                     spec_depth = (unsigned) std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_PREFETCH_DEPTH")));
                 }
@@ -3695,6 +3697,11 @@ struct llama_moe_cache::impl {
     void fill_decode(int32_t il, const int32_t * ids_data, size_t n_ids) {
         lock_memory_once();
         la_finish();
+        if (n_ids != (size_t) n_expert_used) {
+            prediction_discard();
+        } else {
+            prediction_measure(il, ids_data, n_ids);
+        }
         layer & l = layers[il];
         group & g = groups[l.ig];
         const expert_store_entry * e = store.find(il);
@@ -3932,6 +3939,7 @@ struct llama_moe_cache::impl {
         layer & l = layers[il];
         group & g = groups[l.ig];
         GGML_ASSERT(split && n_ids == (size_t) n_expert_used);
+        prediction_measure(il, ids_data, n_ids);
         const auto t0 = std::chrono::steady_clock::now();
         if (split_il >= 0) {
             // an early lookup without its real one (should not happen): finish its reads first
@@ -4402,6 +4410,9 @@ struct llama_moe_cache::impl {
     // lookup that follows plans the same ids and finds them resident
     void fill_self(int32_t il, const int32_t * ids_data, size_t n_ids) {
         la_finish();
+        if (n_ids != (size_t) n_expert_used) {
+            prediction_discard();
+        }
         if (!self_prefetch || n_ids > (size_t) 4*n_expert_used) {
             return;
         }
@@ -4414,6 +4425,57 @@ struct llama_moe_cache::impl {
         n_self_calls++;
         n_self_reads += fills.size();
         t_self_io_us += t_fill_io_us;
+    }
+
+    void prediction_measure(int32_t il, const int32_t * ids_data, size_t n_ids) {
+        if (!prefetch || prediction_ids[il].empty()) {
+            return;
+        }
+        GGML_ASSERT(n_ids == (size_t) n_expert_used);
+        const auto & predicted = prediction_ids[il];
+        n_prediction_pairs++;
+        n_prediction_ids += predicted.size();
+        for (int32_t x : predicted) {
+            n_prediction_hits += std::find(ids_data, ids_data + n_ids, x) != ids_data + n_ids;
+        }
+        prediction_ids[il].clear();
+    }
+
+    // Batch fills must not inherit speculative reservations or pending decode predictions.
+    void prediction_discard() {
+        if (!prefetch) {
+            return;
+        }
+        spec_reclaim();
+        for (group & g : groups) {
+            if (!g.spec_state) {
+                continue;
+            }
+            moe_cache_lru & lru = g.lru;
+            for (int32_t s = 0; s < g.n_slots; ++s) {
+                const int32_t key = lru.key_of[s];
+                if (key < 0) {
+                    continue; // includes parked slots (state 3)
+                }
+                if (!prefetched[key] && g.spec_state[s].load(std::memory_order_acquire) == 0) {
+                    continue;
+                }
+                while (g.spec_state[s].load(std::memory_order_acquire) != 0) {
+                    io_pool::cpu_relax();
+                }
+                lru.slot_map[key / lru.n_expert][key % lru.n_expert] = -1;
+                lru.key_of[s] = -1;
+                lru.n_filled--;
+                lru.demote(s);
+            }
+        }
+        std::fill(prefetched.begin(), prefetched.end(), 0);
+        for (auto & ids : prediction_ids) {
+            ids.clear();
+        }
+        for (auto & ids : spec_ids) {
+            ids.clear();
+        }
     }
 
     // stop the speculative reader from starting records and take back the ones it has not started: their slots
@@ -4472,7 +4534,11 @@ struct llama_moe_cache::impl {
     // real fill and are far from the eviction end, so the reads cannot land in a slot the GPU is reading.
     void prefetch_decode(int32_t il, const int32_t * ids_data, size_t n_ids) {
         la_finish();
-        if (!prefetch || !spec_ok() || n_ids > (size_t) 4*n_expert_used) {
+        if (n_ids != (size_t) n_expert_used) {
+            prediction_discard();
+            return;
+        }
+        if (!prefetch || !spec_ok()) {
             return;
         }
         layer & l = layers[il];
@@ -4481,6 +4547,7 @@ struct llama_moe_cache::impl {
         if (e == nullptr || g.region == nullptr) {
             return;
         }
+        prediction_ids[il].assign(ids_data, ids_data + n_ids);
         spec_reclaim(); // a prediction not started by now is stale
         if (remote_on() && !remote_shadow && l.rpost_map != nullptr) {
             // the remote experts are not read ahead: saving the drive those reads is the point
@@ -4775,6 +4842,10 @@ struct llama_moe_cache::impl {
                 (unsigned long long) n_self_calls, (double) n_self_reads/n_self_calls, t_self_io_us/1e3/n_self_calls);
         }
         if (prefetch) {
+            LLAMA_LOG_INFO("%s: expert store: predictor top-k: %llu/%llu ids matched (%.1f%%), %llu single-token pairs\n", func,
+                (unsigned long long) n_prediction_hits, (unsigned long long) n_prediction_ids,
+                n_prediction_ids ? 100.0*n_prediction_hits/n_prediction_ids : 0.0,
+                (unsigned long long) n_prediction_pairs);
             LLAMA_LOG_INFO("%s: expert store: prefetch: %llu predicted misses read, %llu of them used by the real fill (%.1f%%)\n", func,
                 (unsigned long long) n_prefetch_reads, (unsigned long long) n_prefetch_used,
                 n_prefetch_reads ? 100.0*n_prefetch_used/n_prefetch_reads : 0.0);
@@ -4822,6 +4893,7 @@ struct llama_moe_cache::impl {
         if (it == bindings.end()) {
             return false;
         }
+        prediction_discard();
         const binding & b = it->second;
         group & g = groups[layers[b.il].ig];
         const expert_store_entry * e = store.find(b.il);
