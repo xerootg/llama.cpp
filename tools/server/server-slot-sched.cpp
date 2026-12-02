@@ -326,6 +326,9 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
         return a->t_last_used < b->t_last_used;
     });
 
+    // patch 0055: the slots kept for the top client class go last
+    std::stable_partition(free_slots.begin(), free_slots.end(), [](const server_slot_info * s) { return !s->keep_for_top; });
+
     free_slots.resize(std::min(free_slots.size(), n_slots_needed));
 
     return free_slots;

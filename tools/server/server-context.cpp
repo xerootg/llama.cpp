@@ -37,6 +37,9 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <climits>
+#include <sstream>
+#include <unordered_map>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -270,6 +273,100 @@ struct server_batch {
     }
 };
 
+// kimi-k3-spark patch 0055: per-client priority (see server-context.h)
+namespace {
+struct server_client_class {
+    int         priority = 0;
+    std::string name;
+};
+struct server_client_classes {
+    std::unordered_map<std::string, server_client_class> by_key;
+    int  top     = 0;     // highest configured priority
+    bool enabled = false;
+};
+server_client_classes & client_classes() {
+    static server_client_classes c;
+    return c;
+}
+int env_int(const char * name, int def) {
+    const char * v = std::getenv(name);
+    return v && *v ? std::atoi(v) : def;
+}
+} // namespace
+
+void server_client_classes_load(common_params & params) {
+    const char * path = std::getenv("LLAMA_CLIENT_CLASSES");
+    if (path == nullptr || *path == 0) {
+        return;
+    }
+    std::ifstream f(path);
+    if (!f) {
+        throw std::runtime_error(std::string("LLAMA_CLIENT_CLASSES: cannot open ") + path);
+    }
+    auto & c = client_classes();
+    std::string line;
+    int n = 0;
+    while (std::getline(f, line)) {
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos) {
+            line.resize(hash);
+        }
+        std::istringstream ls(line);
+        std::string key, name;
+        int prio = 0;
+        if (!(ls >> key)) {
+            continue;
+        }
+        if (!(ls >> prio)) {
+            throw std::runtime_error("LLAMA_CLIENT_CLASSES: a line has a key but no priority");
+        }
+        if (!(ls >> name)) {
+            name = "class" + std::to_string(prio);
+        }
+        if (c.by_key.empty() || prio > c.top) {
+            c.top = prio;
+        }
+        c.by_key[key] = { prio, name };
+        if (std::find(params.api_keys.begin(), params.api_keys.end(), key) == params.api_keys.end()) {
+            params.api_keys.push_back(key);
+        }
+        n++;
+    }
+    c.enabled = n > 0;
+    SRV_INF("client classes: %d keys loaded, top priority %d (keys not logged)\n", n, c.top);
+}
+
+int server_client_priority(const std::map<std::string, std::string> & headers, std::string * name) {
+    const auto & c = client_classes();
+    if (!c.enabled) {
+        return 0;
+    }
+    std::string key;
+    for (const auto & [k, v] : headers) {
+        std::string lk = k;
+        std::transform(lk.begin(), lk.end(), lk.begin(), [](unsigned char ch) { return (char) std::tolower(ch); });
+        if (lk == "authorization") {
+            key = v;
+            const std::string prefix = "Bearer ";
+            if (key.compare(0, prefix.size(), prefix) == 0) {
+                key = key.substr(prefix.size());
+            }
+            break;
+        }
+        if (lk == "x-api-key") {
+            key = v;
+        }
+    }
+    const auto it = c.by_key.find(key);
+    if (it == c.by_key.end()) {
+        return 0;
+    }
+    if (name) {
+        *name = it->second.name;
+    }
+    return it->second.priority;
+}
+
 struct server_slot {
     int id;
 
@@ -323,6 +420,10 @@ struct server_slot {
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
+
+    // patch 0055: priority of the last task this slot served (its KV belongs to that client), decode steps it got
+    int32_t last_priority = 0;
+    int64_t n_steps_served = 0;
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -1142,6 +1243,7 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
     std::vector<server_slot *> generating_scratch, drafting_scratch;
+    std::vector<const server_slot *> batch_allowed_scratch; // patch 0055
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -2099,6 +2201,8 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.last_priority  = slot.task->params.client_priority;
+        slot.n_steps_served = 0;
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -3040,7 +3144,38 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    // patch 0055: LLAMA_SLOT_RESERVE=<n> keeps the last n free slots for the top client class, so its
+                    // request joins the running batch at the next step instead of waiting for a slot
+                    {
+                        static const int reserve = env_int("LLAMA_SLOT_RESERVE", 0);
+                        const auto & cls = client_classes();
+                        if (reserve > 0 && cls.enabled && task.params.client_priority < cls.top && task.id_slot == -1) {
+                            int n_free = 0;
+                            for (const auto & s : slots) {
+                                n_free += s.is_processing() ? 0 : 1;
+                            }
+                            if (n_free <= reserve) {
+                                SRV_DBG("slot reserved for the top client class, defer task, id_task = %d\n", id_task);
+                                queue_tasks.defer(std::move(task));
+                                break;
+                            }
+                        }
+                    }
+
+
+                    // patch 0055: a lower class takes a slot that holds a top-class conversation only when no other is free
+                    auto slot_infos = get_slot_infos();
+                    {
+                        const auto & cls = client_classes();
+                        if (cls.enabled && task.params.client_priority < cls.top) {
+                            for (auto & info : slot_infos) {
+                                const server_slot * s = get_slot_by_id(info.id);
+                                info.keep_for_top = s->last_priority >= cls.top && s->prompt.n_tokens() > 0;
+                            }
+                        }
+                    }
+
+                    const auto plan = slot_sched.select(slot_infos, task, get_task_lora(task), prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3874,7 +4009,36 @@ private:
             return value && std::strcmp(value, "1") == 0;
         }();
         server_slot * slot_prefill = nullptr;
-        if (prefill_isolate) {
+        if (prefill_isolate && client_classes().enabled) {
+            // patch 0055: the highest client class's prompt first, even between the ubatches of another prompt (each
+            // ubatch is computed the same way whenever it runs); ties: an in-flight prompt, then the oldest task.
+            // LLAMA_PRIORITY_HOLD_PROMPTS=1: a prompt also waits while a higher class is generating, so that class's
+            // decode is never paused by a lower class's prefill (the lower class's new requests wait for it instead).
+            static const bool hold_prompts = env_int("LLAMA_PRIORITY_HOLD_PROMPTS", 0) == 1;
+            int top_generating = INT_MIN;
+            for (const auto & slot : slots) {
+                if (hold_prompts && slot.task && slot.state == SLOT_STATE_GENERATING) {
+                    top_generating = std::max(top_generating, (int) slot.task->params.client_priority);
+                }
+            }
+            for (auto & slot : slots) {
+                if (!slot.task || (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED)) {
+                    continue;
+                }
+                if (slot.task->params.client_priority < top_generating) {
+                    continue; // held until the higher class has finished generating
+                }
+                if (slot_prefill == nullptr) {
+                    slot_prefill = &slot;
+                    continue;
+                }
+                const int pa = slot.task->params.client_priority, pb = slot_prefill->task->params.client_priority;
+                const bool fa = slot.state == SLOT_STATE_PROCESSING_PROMPT, fb = slot_prefill->state == SLOT_STATE_PROCESSING_PROMPT;
+                if (pa > pb || (pa == pb && (fa > fb || (fa == fb && slot.task->id < slot_prefill->task->id)))) {
+                    slot_prefill = &slot;
+                }
+            }
+        } else if (prefill_isolate) {
             for (auto state : { SLOT_STATE_PROCESSING_PROMPT, SLOT_STATE_STARTED }) {
                 for (auto & slot : slots) {
                     if (slot.state == state) {
@@ -3913,6 +4077,30 @@ private:
         generating.clear();
         drafting.clear();
 
+        // patch 0055: LLAMA_SLOT_BATCH_MAX=<k> decodes at most k sequences per step: the highest client class first,
+        // then the slots that got the fewest steps (fair share of the remaining capacity). With batch-invariant
+        // kernels (patch 0054) who shares a step does not change any client's bytes.
+        static const int slot_batch_max = env_int("LLAMA_SLOT_BATCH_MAX", 0);
+        std::vector<const server_slot *> & batch_allowed = batch_allowed_scratch;
+        batch_allowed.clear();
+        if (slot_batch_max > 0 && !slot_prefill) {
+            for (auto & slot : slots) {
+                if (slot.state == SLOT_STATE_GENERATING && (!slot_only || slot_only == &slot)) {
+                    batch_allowed.push_back(&slot);
+                }
+            }
+            std::stable_sort(batch_allowed.begin(), batch_allowed.end(), [](const server_slot * a, const server_slot * b) {
+                const int pa = a->task->params.client_priority, pb = b->task->params.client_priority;
+                if (pa != pb) {
+                    return pa > pb;
+                }
+                return a->n_steps_served < b->n_steps_served;
+            });
+            if ((int) batch_allowed.size() > slot_batch_max) {
+                batch_allowed.resize(slot_batch_max);
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot_prefill || slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -3920,6 +4108,9 @@ private:
             }
             if (slot_only && slot_only != &slot) {
                 return; // patch 0052: LLAMA_SLOT_SERIAL
+            }
+            if (slot_batch_max > 0 && std::find(batch_allowed.begin(), batch_allowed.end(), &slot) == batch_allowed.end()) {
+                return; // patch 0055: not this step
             }
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
@@ -3934,6 +4125,7 @@ private:
             }
 
             generating.push_back(&slot);
+            slot.n_steps_served++;
 
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
@@ -4064,6 +4256,9 @@ private:
                 // With no pending prompt the usual decode batching is unchanged.
                 if (slot_prefill && slot_prefill != &slot) {
                     return;
+                }
+                if (prefill_isolate && !slot_prefill && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                    return; // patch 0055: a held prompt never joins a decode batch
                 }
                 if (slot_only && slot_only != &slot) {
                     return; // patch 0052: LLAMA_SLOT_SERIAL
@@ -5466,6 +5661,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
+
+            // patch 0055: client class of the request's API key
+            task.params.client_priority = server_client_priority(req.headers, &task.params.client_name);
 
             // OAI-compat
             task.params.res_type          = res_type;

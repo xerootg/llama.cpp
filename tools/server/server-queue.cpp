@@ -101,11 +101,18 @@ void server_queue::pop_deferred_task(int id_slot) {
                 break;
             }
         }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
+        // if not tasks found using the slot, pop the first deferred task of the highest client class (patch 0055;
+        // without client classes every priority is 0 and this is the first deferred task, the default behavior)
         if (!found) {
-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
-            queue_tasks_deferred.pop_front();
+            auto best = queue_tasks_deferred.begin();
+            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                if (it->params.client_priority > best->params.client_priority) {
+                    best = it;
+                }
+            }
+            QUE_DBG("pop deferred task, id_task = %d\n", best->id);
+            queue_tasks.emplace_front(std::move(*best));
+            queue_tasks_deferred.erase(best);
         }
     }
     time_last_task = ggml_time_ms();

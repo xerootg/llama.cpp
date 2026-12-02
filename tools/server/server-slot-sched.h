@@ -119,6 +119,10 @@ struct server_slot_info {
     int64_t t_last_used = -1;
 
     const server_prompt * prompt = nullptr;
+
+    // kimi-k3-spark patch 0055: the slot holds a top-class conversation and the task is of a lower class: it is
+    // taken only when no other slot is free
+    bool keep_for_top = false;
 };
 
 struct server_slot_plan {
