@@ -4747,7 +4747,8 @@ struct llama_moe_cache::impl {
     static FILE * trace_file() {
         static FILE * trace = [] {
             const char * p = getenv("LLAMA_EXPERT_STORE_TRACE");
-            return p != nullptr ? fopen(p, "wb") : nullptr;
+            // append: a multi-day study must survive server restarts (every restart truncated the file before 2026-12-02)
+            return p != nullptr ? fopen(p, "ab") : nullptr;
         }();
         return trace;
     }
