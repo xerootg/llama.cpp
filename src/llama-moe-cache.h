@@ -116,9 +116,16 @@ public:
     bool fill_prefill(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const ggml_tensor * ids, const std::vector<bool> & used);
     void prefill_reset();
 
+    struct impl; // named outside the class by llama_moe_cache_make_room (patch 0045)
+
 private:
-    struct impl;
     std::unique_ptr<impl> pimpl;
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// kimi-k3-spark patch 0045: elastic KV. Called before the KV cache maps `bytes` more GPU memory (on the GB10 that is
+// host memory): the expert cache's memory valve releases least recently used slots until the host would keep its
+// reserve with those bytes taken. The valve re-arms them by itself once the memory is free again. No-op without a
+// running valve.
+void llama_moe_cache_make_room(size_t bytes);

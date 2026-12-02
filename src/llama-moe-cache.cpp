@@ -2057,6 +2057,10 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
 
 }
 
+// kimi-k3-spark patch 0045: the cache whose valve llama_moe_cache_make_room() asks
+static std::atomic<llama_moe_cache::impl *> moe_cache_elastic_owner{nullptr};
+static std::mutex moe_cache_elastic_mutex; // keeps the owner alive across a make_room call
+
 struct llama_moe_cache::impl {
     bool thp_bank = [] { const char * e = getenv("LLAMA_EXPERT_STORE_THP_BANK"); return e && strcmp(e, "1") == 0; }();
     struct record_checker {
@@ -2664,12 +2668,36 @@ struct llama_moe_cache::impl {
         }
         valve_stop.store(false);
         valve_thread = std::thread([this] { valve_loop(); });
+        {
+            std::lock_guard<std::mutex> lock(moe_cache_elastic_mutex);
+            moe_cache_elastic_owner.store(this);
+        }
         LLAMA_LOG_INFO("%s: expert store: memory valve on: host reserve %zu MiB%s, floor %d%% of the slots, sampled every %d ms%s, released slots re-armed after %d s of calm\n", __func__,
             valve_reserve >> 20, hbm_node() >= 0 ? (", HBM node reserve " + std::to_string(valve_hbm_reserve >> 20) + " MiB").c_str() : "",
             valve_floor_pct, valve_interval_ms, valve_psi_fd >= 0 ? " and on a PSI memory trigger" : " (no PSI trigger: /proc/pressure/memory not writable)", valve_regrow_s);
     }
 
+    // kimi-k3-spark patch 0045: release slots now so that `bytes` can be taken without going under the reserve
+    void make_room(size_t bytes) {
+        if (!valve_thread.joinable()) {
+            return;
+        }
+        const size_t host = host_available();
+        if (host == SIZE_MAX) {
+            return;
+        }
+        const size_t want = valve_reserve + valve_reserve/4 + bytes;
+        if (host < want) {
+            valve_release(false, want - host, host, "elastic KV");
+        }
+    }
+
     void valve_stop_thread() {
+        {
+            std::lock_guard<std::mutex> lock(moe_cache_elastic_mutex);
+            impl * self = this;
+            moe_cache_elastic_owner.compare_exchange_strong(self, nullptr);
+        }
         if (valve_thread.joinable()) {
             valve_stop.store(true);
             valve_thread.join();
@@ -5927,6 +5955,14 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
+
+void llama_moe_cache_make_room(size_t bytes) {
+    std::lock_guard<std::mutex> lock(moe_cache_elastic_mutex);
+    llama_moe_cache::impl * owner = moe_cache_elastic_owner.load();
+    if (owner != nullptr) {
+        owner->make_room(bytes);
+    }
+}
 
 ggml_backend_t llama_moe_cache::backend(int32_t il) const {
     return pimpl->backend(il);
