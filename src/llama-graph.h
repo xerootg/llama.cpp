@@ -505,7 +505,22 @@ public:
     llm_attn_mask self_attn_mask_mla;
     llm_attn_mask self_attn_mask_lid;
 
+    template <typename T> struct exact_columns {
+        T values[8]{};
+        size_t count = 0;
+        bool empty() const { return count == 0; }
+        size_t size() const { return count; }
+        void clear() { count = 0; }
+        void push_back(T value) { GGML_ASSERT(count < 8); values[count++] = value; }
+        T & operator[](size_t i) { GGML_ASSERT(i < count); return values[i]; }
+        const T & operator[](size_t i) const { GGML_ASSERT(i < count); return values[i]; }
+    };
+    exact_columns<uint32_t> exact_extents;
+    exact_columns<ggml_tensor *> exact_top_k;
+
     std::vector<ggml_tensor *> self_k_rot_lid;
+
+
 
     const llama_hparams hparams;
     const llama_cparams cparams;

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -849,6 +850,11 @@ bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
 
 bool llm_graph_input_attn_k_dsa::can_reuse_impl(const llm_graph_params & params) {
     bool res = true;
+    for (size_t s = 0; s < exact_extents.size(); ++s) {
+        res &= exact_extents[s] == mctx->get_mla()->get_n_kv_stream(s);
+        res &= exact_extents[s] == mctx->get_lid()->get_n_kv_stream(s);
+    }
+
 
     res &= self_k_idxs_mla->ne[0] == params.ubatch.n_tokens;
     res &= self_k_idxs_lid->ne[0] == params.ubatch.n_tokens;
@@ -4026,17 +4032,42 @@ ggml_tensor * llm_graph_context::build_attn(
     if (inp->self_attn_mask_lid.raw->type == kq_mask->type) {
         kq_mask = inp->self_attn_mask_lid.raw;
     }
-
-    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, il);
-
-    ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
 
     // MLA: V is a view of the first n_embd_v elements of K
     const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
-    ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    ggml_tensor * cur = nullptr;
+    if (!inp->exact_extents.empty()) {
+        // kimi-k3-spark patch 0034 (LLAMA_EXACT_ATTN_COLS): one attention per stream over its own extent, so each
+        // sequence's attention has the geometry of a single-sequence step
+        GGML_ASSERT(inp->exact_top_k.size() == inp->exact_extents.size());
+        for (size_t s = 0; s < inp->exact_extents.size(); ++s) {
+            const int64_t extent = inp->exact_extents[s];
+            ggml_tensor * ki = mctx_cur->get_k_stream(ctx0, il, s);
+            ggml_tensor * vi = ggml_view_4d(ctx0, ki, n_embd_v, ki->ne[1], extent, 1,
+                ki->nb[1], ki->nb[2], ki->nb[3], 0);
+            ggml_tensor * mi = ggml_view_4d(ctx0, kq_mask, extent, 1, 1, 1,
+                kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], s*kq_mask->nb[3]);
+            ggml_tensor * qi = ggml_view_3d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], 1,
+                q_cur->nb[1], q_cur->nb[2], s*q_cur->nb[2]);
+            qi = ggml_cont(ctx0, qi);
+            mi = ggml_cont(ctx0, mi);
+            GGML_ASSERT(ki->ne[2] == extent && mi->ne[0] == extent);
+            auto * tk = inp->exact_top_k[s];
+            GGML_ASSERT(tk->ne[0] <= extent);
+            ggml_tensor * attn = build_attn_mha(qi, ki, vi, build_top_k_mask(mi, tk, il), nullptr, kq_b, nullptr, sinks,
+                v_mla, tk->ne[0], kq_scale, il);
+            cur = cur ? ggml_concat(ctx0, cur, attn, 1) : attn;
+        }
+    } else {
+        ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, il);
+
+        ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+
+        cur = build_attn_mha(q_cur, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    }
+
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -4307,6 +4338,21 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
     const llama_kv_cache_dsa_context * mctx_cur) {
 
     auto inp = std::make_unique<llm_graph_input_attn_k_dsa>(hparams, cparams, mctx_cur);
+    static const bool exact = [] {
+        const char * value = std::getenv("LLAMA_EXACT_ATTN_COLS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (exact && ubatch.n_tokens <= 8 &&
+            ubatch.n_tokens == ubatch.n_seqs_unq && ubatch.n_seq_tokens == 1) {
+        const auto ns = mctx_cur->get_mla()->get_n_stream();
+        GGML_ASSERT(ns == ubatch.n_tokens && "exact DSA requires separate KV streams");
+        for (int64_t s = 0; s < ns; ++s) {
+            const auto extent = mctx_cur->get_mla()->get_n_kv_stream(s);
+            GGML_ASSERT(extent == mctx_cur->get_lid()->get_n_kv_stream(s));
+            inp->exact_extents.push_back(extent);
+        }
+    }
+
 
     {
         inp->self_k_idxs_mla = mctx_cur->get_mla()->build_input_k_idxs(ctx0, ubatch);

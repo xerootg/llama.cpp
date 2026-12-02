@@ -300,7 +300,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 indexer_k = mctx_lid->get_k(ctx0, il);
 
                 // split the batch into streams if needed
-                const auto n_stream = indexer_k->ne[3];
+                const auto n_stream = inp_attn_dsa->exact_extents.empty() ? indexer_k->ne[3] : int64_t(inp_attn_dsa->exact_extents.size());
                 indexer_q = ggml_view_4d(ctx0, indexer_q, indexer_q->ne[0], indexer_q->ne[1], indexer_q->ne[2]/n_stream, n_stream, indexer_q->nb[1], indexer_q->nb[2], indexer_q->nb[3]/n_stream, 0);
                 indexer_weights = ggml_view_4d(ctx0, indexer_weights, indexer_weights->ne[0], indexer_weights->ne[1]/n_stream, indexer_weights->ne[2], n_stream, indexer_weights->nb[1], indexer_weights->nb[2]/n_stream, indexer_weights->nb[3]/n_stream, 0);
 
@@ -308,12 +308,34 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 indexer_weights = ggml_scale(ctx0, indexer_weights, 1.0f / sqrtf(float(n_embd_indexer_head * n_indexer_head)));
                 cb(indexer_weights, "indexer_weights", il);
 
-                ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, inp_attn_dsa->self_attn_mask_lid.raw);
-                cb(indexer_score, "indexer_score", il);
+                auto score_select = [&](ggml_tensor * indexer_q, ggml_tensor * indexer_k,
+                                    ggml_tensor * indexer_weights, ggml_tensor * score_mask) {
+                    ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, score_mask);
+                    cb(indexer_score, "indexer_score", il);
 
-                // get indices of top k indexer scores
-                uint32_t n_top_k = indexer_score->ne[0] < n_indexer_top_k ? indexer_score->ne[0] : n_indexer_top_k;
-                top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
+                    // get indices of top k indexer scores
+                    uint32_t n_top_k = indexer_score->ne[0] < n_indexer_top_k ? indexer_score->ne[0] : n_indexer_top_k;
+                    return ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
+                };
+                if (!inp_attn_dsa->exact_extents.empty()) {
+                    // kimi-k3-spark patch 0034 (LLAMA_EXACT_ATTN_COLS): the indexer per stream, over its own extent
+                    inp_attn_dsa->exact_top_k.clear();
+                    for (size_t s = 0; s < inp_attn_dsa->exact_extents.size(); ++s) {
+                        const int64_t extent = inp_attn_dsa->exact_extents[s];
+                        auto slice = [&](ggml_tensor * t, int64_t d0, int64_t d2) {
+                            return ggml_cont(ctx0, ggml_view_4d(ctx0, t, d0, t->ne[1], d2, 1,
+                                t->nb[1], t->nb[2], t->nb[3], s*t->nb[3]));
+                        };
+                        auto * tk = score_select(slice(indexer_q, indexer_q->ne[0], indexer_q->ne[2]),
+                            mctx_lid->get_k_stream(ctx0, il, s),
+                            slice(indexer_weights, indexer_weights->ne[0], indexer_weights->ne[2]),
+                            slice(inp_attn_dsa->self_attn_mask_lid.raw, extent, 1));
+                        inp_attn_dsa->exact_top_k.push_back(tk);
+                    }
+                    top_k = inp_attn_dsa->exact_top_k[0];
+                } else {
+                    top_k = score_select(indexer_q, indexer_k, indexer_weights, inp_attn_dsa->self_attn_mask_lid.raw);
+                }
                 prev_top_k = top_k;
                 cb(top_k, "top_k", il);
             } else {

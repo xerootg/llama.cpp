@@ -193,6 +193,7 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    uint32_t get_n_kv_stream(const slot_info & sinfo, uint32_t stream) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -431,6 +432,9 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_kv_stream(uint32_t stream) const;
+    uint32_t get_n_stream() const;
+    ggml_tensor * get_k_stream(ggml_context * ctx, int32_t il, uint32_t stream) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
