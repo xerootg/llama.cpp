@@ -931,7 +931,7 @@ void llama_context::sched_reserve() {
     // buffer grows on demand and is trimmed back once no conversation is past the floor (decode()).
     uint32_t pp_cap = 0;
     std::vector<size_t> pp_full(backend_ptrs.size(), 0);
-    if (mctx_pp_own && !model.hparams.no_alloc) {
+    if (mctx_pp_own && !model.no_alloc()) {
         const char * v_cap = getenv("LLAMA_ELASTIC_KV_PP_CELLS");
         const char * v_fl  = getenv("LLAMA_ELASTIC_KV_FLOOR_CELLS");
         const char * v_ref = getenv("LLAMA_ELASTIC_KV_REFUSE");
@@ -5359,6 +5359,8 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
 
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
+}
+
 void llama_set_exact_verify(llama_context * ctx, bool value) {
     ctx->set_exact_verify(value);
 }
