@@ -1612,6 +1612,16 @@ static std::thread              g_bank_poller;
 static std::atomic<bool>        g_bank_poller_stop{false};
 static std::atomic<uint64_t>    g_bank_async_requests{0};
 
+static bool ggml_cuda_host_bank_hook_lean() {
+    static const bool enabled = [] { const char * e = getenv("LLAMA_EXPERT_STORE_HOOK_LEAN"); return e != nullptr && strcmp(e, "1") == 0; }();
+    return enabled;
+}
+
+static bool ggml_cuda_host_bank_hook_stats() {
+    static const bool enabled = ggml_cuda_env_flag("LLAMA_EXPERT_STORE_HOOK_STATS");
+    return enabled;
+}
+
 static bool ggml_cuda_host_bank_async_enabled() {
 #ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
     static const bool enabled = [] { const char * e = getenv("GGML_CUDA_HOST_BANK_ASYNC"); return !(e != nullptr && e[0] == '0'); }();
@@ -1662,6 +1672,23 @@ static void ggml_cuda_bank_poller_pin() {
 static void ggml_cuda_bank_poller_main() {
     ggml_cuda_bank_poller_pin();
     int idle = 0;
+    const bool lean = ggml_cuda_host_bank_hook_lean();
+    const bool stats = ggml_cuda_host_bank_hook_stats();
+    uint64_t calls[3] = {}, service_ns[3] = {}, sleeps = 0;
+    auto call_hook = [&](ggml_cuda_bank_mailbox * mb, int bucket) {
+        const auto t0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (g_host_bank_hook != nullptr) {
+            g_host_bank_hook(g_host_bank_hook_ud, (const ggml_tensor *) (uintptr_t) mb->slot_map, (int) mb->kind, (const int32_t *) mb->ids, (int64_t) mb->n_ids);
+        }
+        if (stats) {
+            const auto * map = (const ggml_tensor *) (uintptr_t) mb->slot_map;
+            if (bucket == 0 && strncmp(map->name, "moe_cache.early_map-", 20) == 0) {
+                bucket = 2;
+            }
+            calls[bucket]++;
+            service_ns[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        }
+    };
     while (!g_bank_poller_stop.load(std::memory_order_relaxed)) {
         bool served = false;
         // real lookups first: the GPU is waiting on them
@@ -1672,9 +1699,7 @@ static void ggml_cuda_bank_poller_main() {
             }
             mb->req = 0;
             std::atomic_thread_fence(std::memory_order_acquire);
-            if (g_host_bank_hook != nullptr) {
-                g_host_bank_hook(g_host_bank_hook_ud, (const ggml_tensor *) (uintptr_t) mb->slot_map, (int) mb->kind, (const int32_t *) mb->ids, (int64_t) mb->n_ids);
-            }
+            call_hook(mb, 0);
             std::atomic_thread_fence(std::memory_order_seq_cst); // the fills and the slot map before the flag
             mb->done = 1;
             served = true;
@@ -1692,18 +1717,25 @@ static void ggml_cuda_bank_poller_main() {
             }
             mb->req = 0;
             std::atomic_thread_fence(std::memory_order_acquire);
-            if (g_host_bank_hook != nullptr) {
-                g_host_bank_hook(g_host_bank_hook_ud, (const ggml_tensor *) (uintptr_t) mb->slot_map, (int) mb->kind, (const int32_t *) mb->ids, (int64_t) mb->n_ids);
-            }
+            call_hook(mb, 1);
             served = true;
             break; // back to the real mailboxes
         }
         if (served) {
             idle = 0;
         } else if (++idle > 200000) {
-            // nothing for a while (no decode running): stop burning a core, wake up every 200 us
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            // nothing for a while (no decode running): stop burning a core, wake up every 200 us (20 us in lean mode)
+            std::this_thread::sleep_for(std::chrono::microseconds(lean ? 20 : 200));
+            if (stats) {
+                sleeps++;
+            }
         }
+    }
+    if (stats) {
+        GGML_LOG_INFO("host bank hooks: early=%llu/%.3fms real=%llu/%.3fms post=%llu/%.3fms idle_sleeps=%llu lean=%d\n",
+            (unsigned long long) calls[2], service_ns[2]/1e6, (unsigned long long) calls[0], service_ns[0]/1e6,
+            (unsigned long long) calls[1], service_ns[1]/1e6,
+            (unsigned long long) sleeps, (int) lean);
     }
 }
 
@@ -1772,18 +1804,21 @@ static void ggml_cuda_host_bank_request_async(ggml_backend_cuda_context & ctx, c
     cudaStream_t stream = ctx.stream();
     const uint64_t slot_map = (uint64_t) (uintptr_t) node->src[0]; // read now: the node may be gone when the GPU gets here
     const int kind = ggml_cuda_host_bank_kind(node);
+    const int threads = ggml_cuda_host_bank_hook_lean() && n <= 32 ? 32 : 256;
     if (kind != GGML_CUDA_HOST_BANK_LOOKUP) {
         // a prediction or an early post: post it and go on, nothing waits for it
-        k_bank_request<<<1, 256, 0, stream>>>((const int32_t *) ids->data, n, &g_bank_mb_d[GGML_CUDA_MAX_STREAMS + s], slot_map, (uint32_t) kind);
+        k_bank_request<<<1, threads, 0, stream>>>((const int32_t *) ids->data, n, &g_bank_mb_d[GGML_CUDA_MAX_STREAMS + s], slot_map, (uint32_t) kind);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    k_bank_request<<<1, 256, 0, stream>>>((const int32_t *) ids->data, n, &g_bank_mb_d[s], slot_map, (uint32_t) kind);
+    k_bank_request<<<1, threads, 0, stream>>>((const int32_t *) ids->data, n, &g_bank_mb_d[s], slot_map, (uint32_t) kind);
     CUDA_CHECK(cudaGetLastError());
     const CUdeviceptr done = (CUdeviceptr) (uintptr_t) &g_bank_mb_d[s].done;
     CU_CHECK(cuStreamWaitValue32((CUstream) stream, done, 1, CU_STREAM_WAIT_VALUE_EQ));
     CU_CHECK(cuStreamWriteValue32((CUstream) stream, done, 0, CU_STREAM_WRITE_VALUE_DEFAULT));
-    g_bank_async_requests++;
+    if (!ggml_cuda_host_bank_hook_lean()) {
+        g_bank_async_requests++;
+    }
 }
 #endif
 
@@ -1924,6 +1959,11 @@ static void ggml_cuda_op_profile_end(ggml_backend_cuda_context & ctx, const ggml
             key += " n_tok=" + std::to_string(node->src[1] ? node->src[1]->ne[2] : 0);
         }
     }
+    if (ggml_cuda_host_bank_hook_stats() && node->op == GGML_OP_GET_ROWS) {
+        key += strncmp(node->name, "moe_early-", 10) == 0 ? " early" :
+               strncmp(node->name, "moe_nowait", 10) == 0 ? " merge" :
+               ggml_cuda_host_bank_kind(node) != GGML_CUDA_HOST_BANK_LOOKUP ? " post" : " real";
+    }
     g_op_prof_pending.push_back({ key, g_op_prof_cur_beg, end });
     g_op_prof_cur_beg = nullptr;
 }
@@ -1953,7 +1993,7 @@ static void ggml_cuda_op_profile_flush(ggml_backend_cuda_context & ctx) {
         total += r.second.first;
     }
     GGML_LOG_INFO("op profile over %d graphs: %.1f ms of node time per graph\n", g_op_prof_graphs, total/g_op_prof_graphs);
-    for (size_t k = 0; k < rows.size() && k < 24; ++k) {
+    for (size_t k = 0; k < rows.size() && (ggml_cuda_host_bank_hook_stats() || k < 24); ++k) {
         GGML_LOG_INFO("  %6.2f ms/graph %5.1f%%  %7.1f us/call  %6lld calls/graph  %s\n",
             rows[k].second.first/g_op_prof_graphs, 100.0*rows[k].second.first/total,
             1000.0*rows[k].second.first/rows[k].second.second, (long long) (rows[k].second.second/g_op_prof_graphs), rows[k].first.c_str());
