@@ -756,6 +756,12 @@ extern "C" {
             llama_memory_t mem,
                       bool data);
 
+    // kimi-k3-spark patch 0052: elastic KV per stream (LLAMA_ELASTIC_KV=1 with several sequences, non-unified KV).
+    // Map the cells [0, n_cells) of seq_id's stream now. Returns false when the configured policy refuses
+    // (LLAMA_ELASTIC_KV_REFUSE=1: the memory has run out; LLAMA_ELASTIC_KV_STREAM_MAX: over the fixed share); the
+    // caller should then fail that sequence's request. Returns true when no policy is set or the KV is not elastic.
+    LLAMA_API bool llama_elastic_kv_reserve(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_cells);
+
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
     // seq_id < 0 : match any sequence [TAG_LLAMA_SEQ_ID_NEG]

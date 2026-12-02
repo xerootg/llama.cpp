@@ -116,7 +116,7 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "");
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache(); // patch 0052: leaves the elastic registry
 
     //
     // llama_memory_i
@@ -307,6 +307,7 @@ private:
         std::vector<size_t> offs; // per K/V stream tensor: byte offset of cell 0 in the buffer
         std::vector<size_t> rows; // per K/V stream tensor: bytes per cell
         std::vector<size_t> lens; // scratch for the ranges
+        std::vector<size_t> strs; // patch 0052: per K/V tensor: bytes per stream (nb[2])
     };
     std::vector<elastic_buf> elastic_bufs;
     uint32_t elastic_cells  = 0;      // cells mapped in every tensor
@@ -315,6 +316,29 @@ private:
     size_t   elastic_cell_bytes = 0;  // bytes per cell over all tensors
     void elastic_fit(uint32_t n_cells, bool shrink, const char * why);
     void elastic_fit_used(bool shrink, const char * why);
+
+    // kimi-k3-spark patch 0052: elastic KV per stream (n_stream > 1, one stream per sequence). Every stream's cells
+    // [0, elastic_cells_s[s]) are mapped, independently of the others; the buffers are backed (one shared zero chunk
+    // behind every unmapped address), because a batch views all its streams at its longest stream's extent.
+    std::vector<uint32_t> elastic_cells_s;     // [n_stream] cells mapped per stream
+    bool     elastic_ms = false;               // per-stream mode on
+    const char * elastic_tag = "";             // the cache's name tag ("idx_" for the DSA indexer cache)
+    struct elastic_policy_t {
+        bool     refuse     = false;             // LLAMA_ELASTIC_KV_REFUSE=1
+        size_t   floor      = (size_t) 2048 << 20; // LLAMA_ELASTIC_KV_FLOOR_MIB
+        uint32_t stream_max = 0;                 // LLAMA_ELASTIC_KV_STREAM_MAX (cells, 0 = the stream's size)
+    };
+    static const elastic_policy_t & elastic_policy();
+    static void elastic_registry_add(llama_kv_cache * kv, const llama_model * mdl);
+public:
+    // patch 0052: make sure the stream of seq_id has cells [0, n_cells) mapped (plus the usual pad and margin).
+    // Returns false (and maps nothing more) when the policy refuses: LLAMA_ELASTIC_KV_REFUSE=1 refuses when the host
+    // would keep less than LLAMA_ELASTIC_KV_FLOOR_MIB after the expert cache gave back what it could, and
+    // LLAMA_ELASTIC_KV_STREAM_MAX (cells) caps each stream (a fixed share). Always true when neither is set.
+    bool elastic_reserve(llama_seq_id seq_id, uint32_t n_cells);
+private:
+    bool elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrink, bool may_refuse, const char * why);
+    void elastic_fit_used_ms(bool shrink, const char * why);
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
