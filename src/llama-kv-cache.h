@@ -457,7 +457,10 @@ bool llama_kv_cache_get_reserve_one_stream();
 void llama_kv_cache_set_reserve_n_kv_cap(uint32_t n);
 // patch 0062: the prompt graph's compute buffer for the floor + burst accounting: reserved for `cap` cells, `per_cell`
 // bytes more per cell of the deepest conversation past it; trim_wanted() once none is past it after a growth
-void llama_elastic_kv_set_pp_compute(uint32_t cap, double per_cell);
+// patch 0066: `base_bytes` is the buffer's size at its reserve, pp_buffer_now() its size now, so a later burst is not
+// admitted against memory that an earlier burst's prompt graph was granted and has not grown into yet
+void llama_elastic_kv_set_pp_compute(uint32_t cap, double per_cell, size_t base_bytes);
+void llama_elastic_kv_pp_buffer_now(size_t bytes);
 bool llama_elastic_kv_pp_trim_wanted();
 uint32_t llama_kv_cache_get_reserve_n_kv_cap();
 

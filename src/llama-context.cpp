@@ -1085,7 +1085,8 @@ void llama_context::sched_reserve() {
         }
         const uint32_t n_ctx_seq = cparams.n_ctx / std::max<uint32_t>(1, cparams.n_seq_max);
         const double per_cell = full > now ? (double) (full - now)/(double) (n_ctx_seq - pp_cap) : 0.0;
-        llama_elastic_kv_set_pp_compute(pp_cap, per_cell);
+        llama_elastic_kv_set_pp_compute(pp_cap, per_cell, now);
+        pp_floor_reserve = true; // patch 0066
         LLAMA_LOG_INFO("%s: elastic KV floor: the prompt graph is reserved for %u cells (%.2f GiB of compute buffer), a full-depth one "
             "would need %.2f GiB: %.1f KiB per cell past it, grown on demand\n", __func__, pp_cap, now/1073741824.0, full/1073741824.0, per_cell/1024.0);
     }
@@ -2859,6 +2860,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+
+    // patch 0066: the prompt graph's buffer as it is now, for the burst accounting
+    if (pp_floor_reserve) {
+        ggml_backend_sched_t s_pp = (pp_slice_layers > 0 && !pp_swapped) ? pp_alt.sched.get() : sched.get();
+        size_t have = 0;
+        for (size_t i = 0; s_pp != nullptr && i < backend_ptrs.size(); ++i) {
+            have += ggml_backend_sched_get_buffer_size(s_pp, backend_ptrs[i]);
+        }
+        llama_elastic_kv_pp_buffer_now(have);
+    }
 
     // patch 0062: a prompt graph grown past the floor goes back to its reserved size once no conversation is past it
     if (!pp_pend.active && llama_elastic_kv_pp_trim_wanted()) {

@@ -1737,12 +1737,21 @@ bool llama_kv_cache::elastic_reserve_floor(llama_seq_id seq_id, uint32_t n_cells
 static uint32_t g_pp_cap        = 0;   // cells the prompt graph is reserved for
 static double   g_pp_per_cell   = 0;   // bytes per cell past it
 static uint32_t g_pp_cells_now  = 0;   // cells the buffer has been granted up to
+static size_t   g_pp_base_bytes = 0;   // patch 0066: the buffer's size at its reserve
+static size_t   g_pp_have_bytes = 0;   // patch 0066: the buffer's size now (the context reports it before every decode)
 
-void llama_elastic_kv_set_pp_compute(uint32_t cap, double per_cell) {
+void llama_elastic_kv_set_pp_compute(uint32_t cap, double per_cell, size_t base_bytes) {
     std::lock_guard<std::mutex> lock(elastic_registry_mutex);
     g_pp_cap = cap;
     g_pp_per_cell = per_cell;
     g_pp_cells_now = cap;
+    g_pp_base_bytes = base_bytes;
+    g_pp_have_bytes = base_bytes;
+}
+
+void llama_elastic_kv_pp_buffer_now(size_t bytes) {
+    std::lock_guard<std::mutex> lock(elastic_registry_mutex);
+    g_pp_have_bytes = bytes;
 }
 
 bool llama_elastic_kv_pp_trim_wanted() {
@@ -1797,20 +1806,29 @@ bool llama_elastic_kv_reserve(llama_context * ctx, llama_seq_id seq_id, int32_t 
             grow  += pp_grow;
             burst += pp_grow;
         }
+        // patch 0066: compute buffer granted to earlier bursts that the prompt graph has not grown into yet (it grows
+        // ubatch by ubatch as the deepest conversation is read); MemAvailable does not show it, so it is owed
+        size_t pp_owed = 0;
+        if (g_pp_cap > 0 && g_pp_cells_now > g_pp_cap) {
+            const size_t granted = (size_t) ((double) (g_pp_cells_now - g_pp_cap)*g_pp_per_cell);
+            const size_t grown   = g_pp_have_bytes > g_pp_base_bytes ? g_pp_have_bytes - g_pp_base_bytes : 0;
+            pp_owed = granted > grown ? granted - grown : 0;
+        }
         if (burst > 0) {
             const size_t avail = elastic_mem_available();
             const size_t rel   = llama_moe_cache_releasable();
             const size_t keep  = llama_moe_cache_valve_reserve() + llama_kv_cache::elastic_policy_floor_bytes();
             const size_t have  = (avail == SIZE_MAX || rel == SIZE_MAX) ? SIZE_MAX : avail + rel;
-            if (have != SIZE_MAX && have < grow + deficit + keep) {
+            if (have != SIZE_MAX && have < grow + deficit + keep + pp_owed) {
                 LLAMA_LOG_WARN("%s: elastic KV seq %d: REFUSED a burst to %u cells (%.2f GB past the floor of %u cells): "
-                    "MemAvailable %.2f GB + expert cache releasable %.2f GB < growth %.2f + other slots' floors %.2f + reserve %.2f GB\n",
-                    __func__, seq_id, n, burst/1e9, fl_cells, avail/1e9, rel/1e9, grow/1e9, deficit/1e9, keep/1e9);
+                    "MemAvailable %.2f GB + expert cache releasable %.2f GB < growth %.2f + other slots' floors %.2f + reserve %.2f "
+                    "+ compute buffer owed to earlier bursts %.2f GB\n",
+                    __func__, seq_id, n, burst/1e9, fl_cells, avail/1e9, rel/1e9, grow/1e9, deficit/1e9, keep/1e9, pp_owed/1e9);
                 return false;
             }
             LLAMA_LOG_INFO("%s: elastic KV seq %d: burst to %u cells (%.2f GB past the floor): MemAvailable %.2f GB + releasable %.2f GB, "
-                "growth %.2f + other slots' floors %.2f + reserve %.2f GB\n",
-                __func__, seq_id, n, burst/1e9, avail/1e9, rel == SIZE_MAX ? 0.0 : rel/1e9, grow/1e9, deficit/1e9, keep/1e9);
+                "growth %.2f + other slots' floors %.2f + reserve %.2f + compute buffer owed to earlier bursts %.2f GB\n",
+                __func__, seq_id, n, burst/1e9, avail/1e9, rel == SIZE_MAX ? 0.0 : rel/1e9, grow/1e9, deficit/1e9, keep/1e9, pp_owed/1e9);
         }
         if (pp_grow > 0) {
             llama_moe_cache_make_room(pp_grow); // the compute buffer grows when the deep prompt graph first runs
