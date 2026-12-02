@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -597,8 +598,14 @@ struct io_pool {
     // kimi-k3-spark patch 0078: device bank. Jobs whose destination lies in a device region are read into the pinned
     // staging and copied to the device with `upload` before the run completes; the callers' job lists do not change.
     typedef bool (*upload_fn)(void *, const void *, size_t);
+    typedef uint32_t (*upload_async_fn)(void *, const void *, size_t);
+    typedef bool (*wait_fn)(uint32_t);
+    typedef std::function<void(char *, size_t)> piece_fn; // a read piece landed: (host destination, length)
     void add_device_region(const void * begin, size_t size) { dev_ranges.push_back({ (uintptr_t) begin, (uintptr_t) begin + size }); }
     void set_device_staging(void * p, size_t size, upload_fn fn) { dev_staging = (char *) p; dev_staging_size = size; upload = fn; }
+    // pipelined uploads (window w2, 2026-12-02): every landed piece is copied to the device as soon as its read
+    // completes, and the run waits once for the last copy, instead of copying whole records after every read landed
+    void set_device_upload_async(upload_async_fn fn, wait_fn wait) { upload_async = fn; wait_seq = wait; }
     bool in_device(const void * p) const {
         const uintptr_t a = (uintptr_t) p;
         for (const auto & r : dev_ranges) { if (a >= r.first && a < r.second) { return true; } }
@@ -633,13 +640,42 @@ struct io_pool {
                 staged.push_back({ dev_staging + off, in[j].len, in[j].off });
                 off += need;
             }
-            if (!run_direct(fd, staged, bank)) {
-                return false;
-            }
-            for (size_t k = i; k < j; ++k) {
-                if (!upload(in[k].dst, staged[k - i].dst, in[k].len)) {
-                    LLAMA_LOG_ERROR("%s: expert store: device bank: copying a record of %zu bytes to the device failed\n", __func__, in[k].len);
+            bool pipelined = false;
+            if (upload_async != nullptr && wait_seq != nullptr) {
+                uint32_t last = 0;
+                bool bad = false;
+                piece_fn on_piece = [&](char * hdst, size_t len) {
+                    for (size_t k = i; k < j; ++k) {
+                        const char * base = (const char *) staged[k - i].dst;
+                        if (hdst >= base && hdst < base + staged[k - i].len) {
+                            const uint32_t seq = upload_async((char *) in[k].dst + (hdst - base), hdst, len);
+                            if (seq == 0) { bad = true; } else { last = seq; } // in order on one stream: the last covers all
+                            return;
+                        }
+                    }
+                    bad = true;
+                };
+                pieced = false;
+                if (!run_direct(fd, staged, bank, &on_piece)) {
                     return false;
+                }
+                if (pieced) {
+                    if (bad || (last != 0 && !wait_seq(last))) {
+                        LLAMA_LOG_ERROR("%s: expert store: device bank: a pipelined piece copy failed\n", __func__);
+                        return false;
+                    }
+                    pipelined = true;
+                }
+            }
+            if (!pipelined) {
+                if (upload_async == nullptr && !run_direct(fd, staged, bank)) {
+                    return false;
+                }
+                for (size_t k = i; k < j; ++k) {
+                    if (!upload(in[k].dst, staged[k - i].dst, in[k].len)) {
+                        LLAMA_LOG_ERROR("%s: expert store: device bank: copying a record of %zu bytes to the device failed\n", __func__, in[k].len);
+                        return false;
+                    }
                 }
             }
             i = j;
@@ -647,23 +683,28 @@ struct io_pool {
         return true;
     }
 
-    bool run_direct(int fd, const std::vector<job> & in, bool bank = false) {
+    bool run_direct(int fd, const std::vector<job> & in, bool bank = false, const piece_fn * on_piece = nullptr) {
         if (in.empty()) {
             return true;
         }
+        pieced = false;
 #if defined(LLAMA_HAVE_LIBURING)
         if (use_uring && in.front().swap_with == nullptr) {
+            // pieces of at most 1 MiB so that the pipelined uploads have something to overlap with
+            const size_t piece = on_piece != nullptr ? (chunk == 0 || chunk > ((size_t) 1 << 20) ? ((size_t) 1 << 20) : chunk) : chunk;
             if (bank) {
                 GGML_ASSERT(bank_reader);
                 if (bank_reader->ok) {
-                    const bool ok = bank_reader->read_all(fd, in, chunk, true);
+                    pieced = on_piece != nullptr;
+                    const bool ok = bank_reader->read_all(fd, in, piece, true, on_piece);
                     if (ok) { check_landed(in); }
                     return ok;
                 }
             } else {
                 thread_local uring_reader reader;
                 if (reader.ok) {
-                    const bool ok = reader.read_all(fd, in, chunk);
+                    pieced = on_piece != nullptr;
+                    const bool ok = reader.read_all(fd, in, piece, false, on_piece);
                     if (ok) { check_landed(in); }
                     return ok;
                 }
@@ -833,6 +874,9 @@ public:
     std::vector<std::pair<uintptr_t, uintptr_t>> dev_ranges;
     char *    dev_staging = nullptr;
     size_t    dev_staging_size = 0;
+    upload_async_fn upload_async = nullptr;
+    wait_fn   wait_seq = nullptr;
+    bool      pieced = false; // the last run_direct delivered pieces through on_piece (uring path)
     upload_fn upload = nullptr;
     std::mutex staged_mutex;
     std::vector<job> staged;
@@ -861,14 +905,14 @@ public:
             }
         }
 
-        struct pending { char * dst; size_t len; off_t off; };
+        struct pending { char * dst; size_t len; off_t off; char * dst0; size_t len0; }; // dst0/len0: the piece as submitted
         std::vector<pending> bank_todo;
         std::vector<size_t> bank_retry;
 
         // piece: records are submitted as SQEs of this many bytes (0 = whole). On the Spark's NVMe the size does not
         // matter; on the GH200's virtio disk one 6.6 MB request is served serially (1.0 vs 0.58 ms per layer fill),
         // so the records go out as 1 MiB pieces there as with the threads.
-        bool read_all(int fd, const std::vector<job> & in, size_t piece, bool fixed = false) {
+        bool read_all(int fd, const std::vector<job> & in, size_t piece, bool fixed = false, const piece_fn * on_piece = nullptr) {
             std::vector<pending> local_todo;
             std::vector<size_t> local_retry;
             auto & todo = fixed ? bank_todo : local_todo;
@@ -880,7 +924,7 @@ public:
                 const size_t step = piece == 0 ? j.len : piece;
                 for (size_t o = 0; o < j.len; o += step) {
                     GGML_ASSERT(!fixed || todo.size() < todo.capacity());
-                    todo.push_back({ (char *) j.dst + o, std::min(step, j.len - o), j.off + (off_t) o });
+                    todo.push_back({ (char *) j.dst + o, std::min(step, j.len - o), j.off + (off_t) o, (char *) j.dst + o, std::min(step, j.len - o) });
                 }
             }
             size_t next = 0, in_flight = 0;
@@ -924,6 +968,8 @@ public:
                         if (todo[i].len > 0) {
                             GGML_ASSERT(!fixed || retry.size() < retry.capacity());
                             retry.push_back(i);
+                        } else if (on_piece != nullptr) {
+                            (*on_piece)(todo[i].dst0, todo[i].len0);
                         }
                     }
                 }
@@ -3339,6 +3385,16 @@ struct llama_moe_cache::impl {
                         throw std::runtime_error("expert store: device bank: pinned staging allocation failed (or fell back to pageable memory)");
                     }
                     pool->set_device_staging(ggml_backend_buffer_get_base(dev_pool_staging.get()), pool_staging_size, dev_bank_upload);
+                    {
+                        auto * up_async = (io_pool::upload_async_fn) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_upload_async");
+                        auto * up_wait  = (io_pool::wait_fn) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_wait");
+                        const char * pipe_env = getenv("LLAMA_EXPERT_STORE_DEVICE_BANK_PIPE");
+                        const bool pipe_on = !(pipe_env != nullptr && strcmp(pipe_env, "0") == 0);
+                        if (pipe_on && up_async != nullptr && up_wait != nullptr) {
+                            pool->set_device_upload_async(up_async, up_wait);
+                            LLAMA_LOG_INFO("%s: expert store: device bank: pipelined uploads (each landed piece is copied at once, one wait per run)\n", __func__);
+                        }
+                    }
                     if (record_check.fd >= 0) {
                         pool->landed = nullptr; // it reads the landed bytes, which are on the device now
                         LLAMA_LOG_WARN("%s: expert store: device bank: the buffered record check is off\n", __func__);

@@ -45,6 +45,8 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_host_bank_buffer_from_ptr(void * ptr, size_t size);
 // kimi-k3-spark patch 0078: the bank in device memory; the store fills it through pinned staging and these copies
 GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_device_bank_buffer_alloc(size_t size);
+GGML_BACKEND_API uint32_t ggml_backend_cuda_bank_upload_async(void * dst, const void * src, size_t n);
+GGML_BACKEND_API bool     ggml_backend_cuda_bank_wait(uint32_t seq);
 GGML_BACKEND_API bool ggml_backend_cuda_bank_upload(void * dst, const void * src, size_t n);
 GGML_BACKEND_API bool ggml_backend_cuda_bank_memset(void * dst, int value, size_t n);
 

@@ -3142,6 +3142,26 @@ bool ggml_backend_cuda_bank_upload(void * dst, const void * src, size_t n) {
 #endif
 }
 
+// pipelined uploads: enqueue a copy and return its sequence (0 = not queued); wait for a sequence later. The copy
+// stream is in order, so waiting for the last sequence of a batch covers the whole batch.
+uint32_t ggml_backend_cuda_bank_upload_async(void * dst, const void * src, size_t n) {
+#ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+    return ggml_cuda_bank_copy_enqueue([&](cudaStream_t s) { return cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, s); });
+#else
+    GGML_UNUSED(dst); GGML_UNUSED(src); GGML_UNUSED(n);
+    return 0;
+#endif
+}
+
+bool ggml_backend_cuda_bank_wait(uint32_t seq) {
+#ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+    return ggml_cuda_bank_copy_wait(seq);
+#else
+    GGML_UNUSED(seq);
+    return false;
+#endif
+}
+
 bool ggml_backend_cuda_bank_memset(void * dst, int value, size_t n) {
 #ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
     return ggml_cuda_bank_copy_wait(ggml_cuda_bank_copy_enqueue([&](cudaStream_t s) { return cudaMemsetAsync(dst, value, n, s); }));
@@ -6632,6 +6652,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_bank_upload") == 0) {
         return (void *)ggml_backend_cuda_bank_upload;
+    }
+    if (strcmp(name, "ggml_backend_cuda_bank_upload_async") == 0) {
+        return (void *)ggml_backend_cuda_bank_upload_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_bank_wait") == 0) {
+        return (void *)ggml_backend_cuda_bank_wait;
     }
     if (strcmp(name, "ggml_backend_cuda_bank_memset") == 0) {
         return (void *)ggml_backend_cuda_bank_memset;
