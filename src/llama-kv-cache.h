@@ -398,6 +398,11 @@ private:
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
 
+// kimi-k3-spark patch 0059: while set, init_full() builds its dummy context over one KV stream (the shape of an isolated
+// prompt ubatch, LLAMA_PREFILL_ISOLATE=1) instead of every stream; used only to reserve the prompt graph.
+void llama_kv_cache_set_reserve_one_stream(bool on);
+bool llama_kv_cache_get_reserve_one_stream();
+
 class llama_kv_cache_context : public llama_memory_context_i {
 public:
     // some shorthands
