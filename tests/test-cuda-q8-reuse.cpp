@@ -23,6 +23,9 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -193,8 +196,18 @@ int main(int argc, char ** argv) {
         read_ok = fread(ref.data(), 1, n, pipe) == n;
     }
     const int status = pclose(pipe);
-    if (!read_ok || status != 0) {
-        fprintf(stderr, "the reference process failed (status %d)\n", status);
+#ifdef _WIN32
+    const int code = status;
+#else
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    if (code == 77) {
+        // the child found no CUDA device: skip, as the child did (SKIP_RETURN_CODE 77)
+        fprintf(stderr, "skipped: no CUDA device (reference process)\n");
+        return 77;
+    }
+    if (!read_ok || code != 0) {
+        fprintf(stderr, "the reference process failed (exit code %d)\n", code);
         return 1;
     }
 
