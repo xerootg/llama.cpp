@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #include "llama-impl.h"
@@ -96,7 +98,17 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                // kimi-k3-spark patch 0058: LLAMA_KV_STREAM_HOLES=1 (exact value, inert when unset) lets one ubatch hold
+                // sequences whose streams are not contiguous (e.g. slots 0, 1, 2 and 4 decoding while slot 3 is idle).
+                // The sequential split would run one ubatch per contiguous run of streams, so each decode step became
+                // several forward passes and the alternating graph shapes kept CUDA graphs from being reused. The
+                // model graph pads the hole streams (glm5-next: build_dsa_layer).
+                static const bool stream_holes = [] {
+                    const char * e = getenv("LLAMA_KV_STREAM_HOLES");
+                    return e != nullptr && strcmp(e, "1") == 0;
+                }();
+
+                ubatch = balloc.split_equal(n_ubatch, !unified && !stream_holes, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {

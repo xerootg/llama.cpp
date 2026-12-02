@@ -445,6 +445,11 @@ public:
     uint32_t get_n_stream() const;
     ggml_tensor * get_k_stream(ggml_context * ctx, int32_t il, uint32_t stream) const;
 
+    // kimi-k3-spark patch 0058: the streams get_k/get_v view for the current ubatch span [s0, s1]; offs gets each of the
+    // ubatch's sequences' stream minus s0, in ubatch order. Returns s1 - s0 + 1, which is larger than offs.size() when
+    // the ubatch's streams are not contiguous (a split with stream holes, LLAMA_KV_STREAM_HOLES=1).
+    uint32_t get_stream_offsets(std::vector<int32_t> & offs) const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 

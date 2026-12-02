@@ -3332,6 +3332,15 @@ uint32_t llama_kv_cache_context::get_n_stream() const {
     return sinfos[i_cur].n_stream();
 }
 
+uint32_t llama_kv_cache_context::get_stream_offsets(std::vector<int32_t> & offs) const {
+    const auto & cur = sinfos[i_cur];
+    offs.clear();
+    for (uint32_t s = 0; s < cur.n_stream(); ++s) {
+        offs.push_back((int32_t) cur.strm[s] - (int32_t) cur.s0);
+    }
+    return cur.s1 - cur.s0 + 1;
+}
+
 ggml_tensor * llama_kv_cache_context::get_k_stream(ggml_context * ctx, int32_t il, uint32_t stream) const {
     const auto & current = sinfos[i_cur];
     GGML_ASSERT(stream < current.n_stream());
