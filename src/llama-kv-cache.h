@@ -451,6 +451,10 @@ private:
 // prompt ubatch, LLAMA_PREFILL_ISOLATE=1) instead of every stream; used only to reserve the prompt graph.
 void llama_kv_cache_set_reserve_one_stream(bool on);
 bool llama_kv_cache_get_reserve_one_stream();
+// patch 0061: while non-zero, init_full()'s dummy context views at most this many cells per stream (a smaller worst case
+// for the decode graph's own buffer when prompts run in pieces)
+void llama_kv_cache_set_reserve_n_kv_cap(uint32_t n);
+uint32_t llama_kv_cache_get_reserve_n_kv_cap();
 
 class llama_kv_cache_context : public llama_memory_context_i {
 public:

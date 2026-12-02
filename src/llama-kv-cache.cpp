@@ -1589,7 +1589,7 @@ llama_kv_cache::~llama_kv_cache() {
 }
 
 void llama_kv_cache::elastic_fit_used_ms(bool shrink, const char * why) {
-    const uint32_t pad = std::max(n_pad, 256u);
+    const uint32_t pad = 256u;
     for (uint32_t s = 0; s < n_stream; ++s) {
         const uint32_t used = v_cells[s].used_max_p1();
         // patch 0060: never below the stream's active reservation (a long prompt's seq_rm per ubatch used to shrink
@@ -1677,7 +1677,7 @@ bool llama_kv_cache::elastic_reserve(llama_seq_id seq_id, uint32_t n_cells) {
             elastic_tag, elastic_tag[0] ? " " : "", s, n_cells, pol.stream_max);
         return false;
     }
-    const uint32_t pad  = std::max(n_pad, 256u);
+    const uint32_t pad  = 256u;
     const uint32_t need = GGML_PAD(n_cells, pad) + pad;
     elastic_reserved_s[s] = std::min(need, get_size());
     if (need <= elastic_cells_s[s]) {
@@ -1687,7 +1687,7 @@ bool llama_kv_cache::elastic_reserve(llama_seq_id seq_id, uint32_t n_cells) {
 }
 
 uint32_t llama_kv_cache::elastic_target(uint32_t n_cells) const {
-    const uint32_t pad = std::max(n_pad, 256u);
+    const uint32_t pad = 256u;
     return std::min<uint32_t>(GGML_PAD(n_cells, pad) + pad + elastic_margin, get_size());
 }
 
@@ -1705,7 +1705,7 @@ size_t llama_kv_cache::elastic_floor_deficit(uint32_t s_excl) const {
 bool llama_kv_cache::elastic_reserve_floor(llama_seq_id seq_id, uint32_t n_cells, bool burst) {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     const uint32_t s    = seq_to_stream[seq_id];
-    const uint32_t pad  = std::max(n_pad, 256u);
+    const uint32_t pad  = 256u;
     const uint32_t need = GGML_PAD(n_cells, pad) + pad;
     elastic_reserved_s[s] = std::min(need, get_size());
     if (need <= elastic_cells_s[s]) {
@@ -3689,9 +3689,22 @@ bool llama_kv_cache_get_reserve_one_stream() {
     return g_kv_reserve_one_stream;
 }
 
+static thread_local uint32_t g_kv_reserve_n_kv_cap = 0; // patch 0061
+
+void llama_kv_cache_set_reserve_n_kv_cap(uint32_t n) {
+    g_kv_reserve_n_kv_cap = n;
+}
+
+uint32_t llama_kv_cache_get_reserve_n_kv_cap() {
+    return g_kv_reserve_n_kv_cap;
+}
+
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
+    if (g_kv_reserve_n_kv_cap > 0) {
+        n_kv = std::min<int64_t>(n_kv, GGML_PAD(g_kv_reserve_n_kv_cap, 256u)); // patch 0061
+    }
 
     const uint32_t n_stream = g_kv_reserve_one_stream ? 1 : kv->get_n_stream();
 

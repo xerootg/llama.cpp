@@ -383,6 +383,22 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
+    // kimi-k3-spark patch 0061: compute an allocated graph in pieces, so other graphs (of another scheduler on the same
+    // backends) can run between them. `part` starts zeroed. Each call computes from where the previous one stopped, at
+    // least min_nodes nodes, and stops before the first node j for which can_stop(nodes[j-1], nodes[j], ud) is true (or
+    // at the end of the graph). Every piece runs the same kernels as a whole graph would, provided can_stop never cuts
+    // a fused group. *done is set once the whole graph has been computed. The caller synchronizes.
+    struct ggml_backend_sched_part {
+        int split;        // next split to compute
+        int node;         // next node of that split
+        int prev_backend; // backend of the last finished split (-1 at the start)
+        int n_calls;      // pieces computed so far
+    };
+    typedef bool (*ggml_backend_sched_can_stop_t)(const struct ggml_tensor * prev, const struct ggml_tensor * next, void * ud);
+    GGML_API enum ggml_status     ggml_backend_sched_graph_compute_part(ggml_backend_sched_t sched, struct ggml_cgraph * graph,
+                                      struct ggml_backend_sched_part * part, int min_nodes,
+                                      ggml_backend_sched_can_stop_t can_stop, void * ud, bool * done);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

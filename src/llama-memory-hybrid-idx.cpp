@@ -512,7 +512,8 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) *
+        const uint32_t cap = llama_kv_cache_get_reserve_n_kv_cap(); // patch 0061
+        const uint64_t n_pool_max = uint64_t((cap > 0 ? std::min(idx->get_size(), cap) : idx->get_size()) / mem->get_kpool()) *
             (llama_kv_cache_get_reserve_one_stream() ? 1u : idx->get_n_seq_max()); // patch 0059
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
