@@ -1,11 +1,21 @@
 #include "reduce_rows.cuh"
 #include "sumrows.cuh"
+#include <cstdlib>
+
+static bool sum_rows_exact_cols() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_CUDA_EXACT_COLS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
 
 void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, cudaStream_t stream) {
     const int  id  = ggml_cuda_get_device();
     const int  nsm = ggml_cuda_info().devices[id].nsm;
     const dim3 block_nums(nrows, 1, 1);
-    if ((nrows / nsm) < 2) {
+    // Keep the singleton reduction tree, including for strided rows.
+    if ((nrows > 1 && sum_rows_exact_cols()) || (nrows / nsm) < 2) {
         const dim3 block_dims(512, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
         ggml_cuda_kernel_launch(reduce_rows_f32</*norm=*/false>, launch_params, x, dst, ncols);
@@ -39,7 +49,8 @@ void ggml_cuda_op_sum_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int id  = ggml_cuda_get_device();
     const int nsm = ggml_cuda_info().devices[id].nsm;
     dim3 block_dims;
-    if ((nrows / nsm) < 2) {
+    // Keep the singleton reduction tree, including for strided rows.
+    if ((nrows > 1 && sum_rows_exact_cols()) || (nrows / nsm) < 2) {
         // Increase num threads to 512 for small nrows to better hide the latency
         block_dims = dim3(512, 1, 1);
     } else {
