@@ -1279,17 +1279,18 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+uint32_t llama_kv_cache::get_n_kv_stream(const slot_info & sinfo, uint32_t stream) const {
+    GGML_ASSERT(stream < sinfo.n_stream());
+    const auto & cells = v_cells[sinfo.strm[stream]];
+    const uint32_t pad = std::max(n_pad, 256u);
+    return std::min(cells.size(), std::max(pad, GGML_PAD(cells.used_max_p1(), pad)));
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
-    // pad the n_kv value so that the graph remains constant across batches and can be reused
-    // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad_cur = std::max(n_pad, 256u);
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const auto & cells = v_cells[sinfo.strm[s]];
-
-        result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
+        result = std::max(result, get_n_kv_stream(sinfo, s));
     }
 
     return result;
@@ -2883,6 +2884,29 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_cur];
+}
+
+uint32_t llama_kv_cache_context::get_n_stream() const {
+    return sinfos[i_cur].n_stream();
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_stream(ggml_context * ctx, int32_t il, uint32_t stream) const {
+    const auto & current = sinfos[i_cur];
+    GGML_ASSERT(stream < current.n_stream());
+    llama_kv_cache::slot_info sinfo{}; // get_k uses only s0/s1, no vector copy
+    sinfo.s0 = sinfo.s1 = current.strm[stream];
+    auto * k = kv->get_k(ctx, il, get_n_kv_stream(stream), sinfo);
+    // The singleton stream stride must not depend on total cache capacity.
+    return ggml_view_4d(ctx, k, k->ne[0], k->ne[1], k->ne[2], 1,
+        k->nb[1], k->nb[2], k->nb[2]*k->ne[2], 0);
+}
+
+uint32_t llama_kv_cache_context::get_n_kv_stream(uint32_t stream) const {
+    // Reservation contexts use the full capacity, as get_n_kv() does.
+    if (ubatches.empty()) {
+        return n_kv;
+    }
+    return kv->get_n_kv_stream(sinfos[i_cur], stream);
 }
 
 uint32_t llama_kv_cache_context::get_n_kv() const {

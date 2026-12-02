@@ -445,6 +445,19 @@ public:
     ggml_tensor * self_kq_mask_lid     = nullptr; // F32     [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_lid_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
 
+    template <typename T> struct exact_columns {
+        T values[8]{};
+        size_t count = 0;
+        bool empty() const { return count == 0; }
+        size_t size() const { return count; }
+        void clear() { count = 0; }
+        void push_back(T value) { GGML_ASSERT(count < 8); values[count++] = value; }
+        T & operator[](size_t i) { GGML_ASSERT(i < count); return values[i]; }
+        const T & operator[](size_t i) const { GGML_ASSERT(i < count); return values[i]; }
+    };
+    exact_columns<uint32_t> exact_extents;
+    exact_columns<ggml_tensor *> exact_top_k;
+
     ggml_tensor * self_k_rot_lid = nullptr;
 
     const llama_hparams hparams;

@@ -191,6 +191,7 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    uint32_t get_n_kv_stream(const slot_info & sinfo, uint32_t stream) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -399,6 +400,9 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_n_kv_stream(uint32_t stream) const;
+    uint32_t get_n_stream() const;
+    ggml_tensor * get_k_stream(ggml_context * ctx, int32_t il, uint32_t stream) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
