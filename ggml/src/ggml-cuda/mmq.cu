@@ -5,6 +5,50 @@
 
 #include <cstdint>
 
+// kimi-k3-spark patch 0003: the experts of a MoE cache bank number in the tens of thousands (its slots), a batch uses
+// a few hundred of them at most, and the kernel's z dimension walks every expert. Compact the ones with columns into
+// a list: out[0] = count, out[1..] = the expert indices (any order).
+static __global__ void k_mmq_compact_experts(const int32_t * __restrict__ expert_bounds, const int n_experts, int32_t * __restrict__ out) {
+    const int e = blockIdx.x*blockDim.x + threadIdx.x;
+    if (e >= n_experts) {
+        return;
+    }
+    if (expert_bounds[e + 1] > expert_bounds[e]) {
+        const int i = atomicAdd(out, 1);
+        out[1 + i] = e;
+    }
+}
+
+// kimi-k3-spark: the MoE MMQ launch of the fork's gold fixtures. Upstream #31047 (linearized MoE layout), #30553
+// (stream-k blocks capped at the work), #32921 (JIWZ tile order on GB10) and the per-expert tile width changed the
+// stream-k split points, and with them the summation order of the outputs: same math, different bytes. By default
+// the fork keeps the earlier launch: J from ne12, one z tile per expert (in the list order below) with ceil(ne12/J)
+// column tiles each, the empty ones included, the IWZJ order and nsm blocks. GGML_CUDA_MMQ_UPSTREAM_ORDER=1 (exact
+// value, read once) takes upstream's launch instead.
+static bool ggml_cuda_mmq_legacy_order() {
+    static const bool legacy = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_UPSTREAM_ORDER");
+        return !(e != nullptr && e[0] == '1' && e[1] == '\0');
+    }();
+    return legacy;
+}
+
+// the tiles of the earlier launch: tile z*ntx + jt is column tile jt of expert expert_list[z] (or z without a list)
+static __global__ void k_mmq_legacy_tile_spec(const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ expert_list,
+        const int n_z, const int ntx, const int J, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec) {
+    const int t = blockIdx.x*blockDim.x + threadIdx.x;
+    if (t >= n_z*ntx) {
+        return;
+    }
+    const int z  = t / ntx;
+    const int jt = t - z*ntx;
+    const int e  = expert_list ? expert_list[z] : z;
+    const int lo = expert_bounds[e + 0];
+    const int hi = expert_bounds[e + 1];
+    const int cl = min(lo + jt*J, hi);
+    tile_spec[t] = {e, cl, min(cl + J, hi), /*padding =*/ 0};
+}
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -235,9 +279,12 @@ void ggml_cuda_mul_mat_q(
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s1  =  dst->nb[1] / ts_dst;
-    const int64_t s02 = src0->nb[2] / ts_src0;
+    // the per-channel and per-sample strides of x are passed in bytes and applied to the
+    // pointer inside the kernel (64-bit): a MoE bank of tens of thousands of expert slots
+    // overflows a 32-bit block index
+    const int64_t s02 = src0->nb[2];
     const int64_t s2  =  dst->nb[2] / ts_dst;
-    const int64_t s03 = src0->nb[3] / ts_src0;
+    const int64_t s03 = src0->nb[3];
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
@@ -258,7 +305,10 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = ne12;
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
-            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            // (the fork's legacy launch sizes the tiles against ne12, see ggml_cuda_mmq_legacy_order)
+            if (!ggml_cuda_mmq_legacy_order()) {
+                ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            }
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
@@ -305,13 +355,14 @@ void ggml_cuda_mul_mat_q(
                                 ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
         const int64_t s13 = ne12*s12;
 
-        const mmq_args args = {
+        mmq_args args = {
             src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
+        args.legacy_order = ggml_cuda_mmq_legacy_order();
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -330,6 +381,12 @@ void ggml_cuda_mul_mat_q(
     const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 
+    const bool legacy_order = ggml_cuda_mmq_legacy_order();
+    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool());
+    if (legacy_order) {
+        expert_bounds.alloc(ne02 + 1);
+    }
+
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
@@ -340,7 +397,8 @@ void ggml_cuda_mul_mat_q(
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream,
+            legacy_order ? expert_bounds.get() : nullptr);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -386,13 +444,52 @@ void ggml_cuda_mul_mat_q(
     const int64_t s13 = ne12*s12;
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
-    const mmq_args args = {
+    mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
+
+    // The fork's legacy launch (ggml_cuda_mmq_legacy_order): z tiles over the experts in list order.
+    // A MoE cache bank (kimi-k3-spark patch 0003) has tens of thousands of expert slots and a batch uses a few hundred:
+    // walk a compacted list of the experts with columns instead of every slot. The count comes back to the host
+    // (one small sync), unless a CUDA graph is being captured, in which case the bound of the batch is used.
+    ggml_cuda_pool_alloc<int32_t> expert_list(ctx.pool());
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec_legacy(ctx.pool());
+    if (legacy_order) {
+        int64_t n_channels = ne02;
+        const int32_t * expert_list_d = nullptr;
+        static const bool no_compact = getenv("GGML_CUDA_MMQ_NO_COMPACT") != nullptr && getenv("GGML_CUDA_MMQ_NO_COMPACT")[0] == '1';
+        if (ne02 > 1024 && !no_compact) {
+            expert_list.alloc(ne02 + 1);
+            CUDA_CHECK(cudaMemsetAsync(expert_list.get(), 0, sizeof(int32_t), stream));
+            k_mmq_compact_experts<<<(ne02 + 255)/256, 256, 0, stream>>>(expert_bounds.get(), (int) ne02, expert_list.get());
+            CUDA_CHECK(cudaGetLastError());
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+            if (capture == cudaStreamCaptureStatusNone) {
+                int32_t n_list = 0;
+                CUDA_CHECK(cudaMemcpyAsync(&n_list, expert_list.get(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (n_list == 0) {
+                    return;
+                }
+                n_channels   = n_list;
+                expert_list_d = expert_list.get() + 1;
+            }
+            // while capturing a CUDA graph the count cannot be read back: walk every slot as before (exact, just slow)
+        }
+        const int64_t ntx = (ne12 + J_best - 1) / J_best;
+        tile_spec_legacy.alloc(n_channels*ntx);
+        k_mmq_legacy_tile_spec<<<(n_channels*ntx + 255)/256, 256, 0, stream>>>
+            (expert_bounds.get(), expert_list_d, (int) n_channels, (int) ntx, J_best, tile_spec_legacy.get());
+        CUDA_CHECK(cudaGetLastError());
+        args.tile_spec    = tile_spec_legacy.get();
+        args.ntj          = n_channels*ntx;
+        args.legacy_order = true;
+    }
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

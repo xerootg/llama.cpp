@@ -1989,7 +1989,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
+        ggml_mul_mat_id_ext(ctx0, cached ? (moe_split_bank ? moe_cache->get_experts_split(w) : moe_cache->get_experts(w)) : w, cur_mm, slots,
             cached ? nullptr : w_s, cached ? nullptr : x_s); // build_moe_cache_slots does not cache scaled experts
 
     if (w->type == GGML_TYPE_NVFP4) {
@@ -2594,7 +2594,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache
+    // the split GEMV needs the expert lists to be plain slots: no per-expert bias and no weighting before the matmul
+    moe_split_allowed = !weight_before_ffn && up_exps_b == nullptr && gate_exps_b == nullptr && gate_up_exps_b == nullptr && down_exps_b == nullptr;
+    moe_split_input = cur;
     ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
+    ggml_tensor * split_late  = moe_split_late;
+    ggml_tensor * split_merge = moe_split_merge;
+    ggml_tensor * split_pf    = moe_split_pf;
+    ggml_tensor * split_rrows  = moe_split_rrows;
+    ggml_tensor * split_rmerge = moe_split_rmerge;
+    moe_split_late = moe_split_merge = moe_split_pf = nullptr;
+    moe_split_rrows = moe_split_rmerge = moe_split_input = nullptr;
+    moe_split_allowed = false;
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2756,7 +2767,56 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = build_experts(cur, selected_experts, slots, slots != nullptr);
+    // the expert matmuls for one list of experts (the split GEMV runs them twice)
+    auto run_experts = [&](ggml_tensor * inp, ggml_tensor * sl) -> ggml_tensor * {
+        return build_experts(inp, selected_experts, sl, sl != nullptr);
+    };
+
+    ggml_tensor * experts = nullptr;
+    if (split_late != nullptr) {
+        // split expert GEMV: the resident experts' rows now (the misses' rows are the zero record's, exactly 0), the
+        // real lookup, the prefetch post, the misses' rows (the hits' are the zero record's), then the merge takes
+        // each miss's row from the late output into the early one (row n_expert_used of it is scratch). Every
+        // expert's row is computed once, from its slot, by the same kernel as in the single lookup: bit-identical.
+        moe_split_bank = true;
+        ggml_tensor * e_early = run_experts(cur, slots); // [n_embd, n_expert_used + 1, 1]
+        ggml_build_forward_expand(gf, e_early);
+        if (moe_split_partial_cb) {
+            // the resident experts' share of the routed output, for the next layer's prefetch predictor
+            ggml_tensor * w = ggml_view_3d(ctx0, e_early, n_embd, n_expert_used, n_tokens, e_early->nb[1], e_early->nb[2], 0);
+            w = ggml_mul(ctx0, w, weights);
+            ggml_tensor * partial = ggml_view_2d(ctx0, w, n_embd, n_tokens, w->nb[2], 0);
+            for (int64_t i = 1; i < n_expert_used; ++i) {
+                partial = ggml_add(ctx0, partial, ggml_view_2d(ctx0, w, n_embd, n_tokens, w->nb[2], i*w->nb[1]));
+            }
+            ggml_tensor * pf = moe_split_partial_cb(partial);
+            if (pf != nullptr) {
+                split_pf = pf;
+            }
+        }
+        if (split_pf != nullptr) {
+            // the prediction's compute runs under the fill wait; only the post waits for the real lookup
+            ggml_build_forward_expand(gf, split_pf->src[1]);
+        }
+        ggml_build_forward_expand(gf, split_late);
+        if (split_pf != nullptr) {
+            ggml_build_forward_expand(gf, split_pf);
+        }
+        ggml_tensor * e_late = run_experts(cur, split_late); // [n_embd, n_late, 1]
+        moe_split_bank = false;
+        ggml_tensor * e17 = ggml_reshape_2d(ctx0, e_early, n_embd, n_expert_used + 1);
+        ggml_tensor * e16 = ggml_reshape_2d(ctx0, e_late,  n_embd, split_late->ne[0]);
+        ggml_tensor * merged = ggml_set_rows(ctx0, e17, e16, split_merge); // in place in e17
+        if (split_rrows != nullptr) {
+            // remote experts: their rows came back from the remote server (or, on a deadline miss, the late matmul
+            // computed them and every remote merge position is the scratch row)
+            merged = ggml_set_rows(ctx0, merged, split_rrows, split_rmerge);
+        }
+        experts = ggml_view_3d(ctx0, merged, n_embd, n_expert_used, 1, merged->nb[1], merged->nb[1]*n_expert_used, 0);
+        cb(experts, "ffn_moe_down_merged", il);
+    } else {
+        experts = run_experts(cur, slots);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
@@ -2828,6 +2888,8 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
          ggml_tensor * down_exps,
          ggml_tensor * gate_up_exps,
                  int   il) const {
+    ggml_tensor * pf_next = moe_prefetch_node; // the prediction built for the next layer, posted below or dropped
+    moe_prefetch_node = nullptr;
     if (moe_cache == nullptr) {
         return nullptr;
     }
@@ -2852,6 +2914,87 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
+    // split expert GEMV (single-token decode): the early lookup posts the real ids and waits only for the plan; it
+    // yields the slots of the experts already in the bank (the misses point at the zero record). The work that does
+    // not need the routed experts and the early matmuls run while the misses are read; the real lookup (late map),
+    // left in moe_split_late for build_moe_ffn, waits for them and yields the misses' slots.
+    ggml_tensor * early_map = moe_split_allowed ? moe_cache->get_split_map(il, selected_experts->ne[1], 1) : nullptr;
+    if (early_map != nullptr) {
+        const int64_t n_late = moe_cache->split_late_rows();
+        ggml_tensor * early = ggml_get_rows(ctx0, early_map, ids); // [1, n_expert_used]
+        ggml_tensor * pos   = ggml_view_1d(ctx0, moe_cache->get_split_map(il, 1, 5), n_late, 0); // 0, 1, ..., n_late - 1
+        ggml_tensor * late  = ggml_get_rows(ctx0, moe_cache->get_split_map(il, 1, 2), pos); // [1, n_late]
+        ggml_tensor * merge = ggml_get_rows(ctx0, moe_cache->get_split_map(il, 1, 3), pos);
+        ggml_tensor * dummy = moe_cache->get_split_map(il, 1, 4); // [1, 1]
+        if (ggml_backend_supports_op(moe_cache->backend(il), early) && ggml_backend_supports_op(moe_cache->backend(il), late)) {
+            // remote experts (LLAMA_EXPERT_STORE_REMOTE): copy the experts' input into the layer's registered input
+            // vector. By default the copy goes before the early lookup and the early lookup sends the requests to the
+            // boxes itself (the stream orders the copy before the lookup's post, as it did before the separate post);
+            // with LLAMA_EXPERT_STORE_REMOTE_LATE_POST=1 the copy and a separate post ("moe_rpost-<il>", waiting, a
+            // few us) follow the early lookup. Their rows come back into the remote rows and are merged after the
+            // late one (build_moe_ffn).
+            ggml_tensor * rpost_map = moe_split_input != nullptr ? moe_cache->get_split_map(il, 1, 6) : nullptr;
+            const bool remote = rpost_map != nullptr && ggml_nelements(moe_split_input) == moe_cache->get_split_map(il, 1, 7)->ne[0];
+            const bool remote_early = remote && moe_cache->remote_post_early();
+            ggml_tensor * rx = remote ? moe_cache->get_split_map(il, 1, 7) : nullptr;
+            if (remote_early) {
+                ggml_tensor * cp = ggml_cpy(ctx0, ggml_reshape_1d(ctx0, moe_split_input, rx->ne[0]), rx);
+                ggml_backend_sched_set_tensor_backend(sched, cp, moe_cache->backend(il));
+                ggml_build_forward_expand(gf, cp);
+            }
+            ggml_format_name(early, "moe_early-%d", il);
+            ggml_backend_sched_set_tensor_backend(sched, early, moe_cache->backend(il));
+            ggml_build_forward_expand(gf, early);
+            if (remote) {
+                if (!remote_early) {
+                    ggml_tensor * cp = ggml_cpy(ctx0, ggml_reshape_1d(ctx0, moe_split_input, rx->ne[0]), rx);
+                    ggml_backend_sched_set_tensor_backend(sched, cp, moe_cache->backend(il));
+                    ggml_build_forward_expand(gf, cp);
+                    ggml_tensor * rpost = ggml_get_rows(ctx0, rpost_map, ids);
+                    ggml_format_name(rpost, "moe_rpost-%d", il);
+                    ggml_backend_sched_set_tensor_backend(sched, rpost, moe_cache->backend(il));
+                    ggml_build_forward_expand(gf, rpost);
+                }
+                ggml_tensor * rrows = moe_cache->get_split_map(il, 1, 8); // F32 [n_out, n_remote_rows]
+                ggml_tensor * rpos  = ggml_view_1d(ctx0, moe_cache->get_split_map(il, 1, 5), rrows->ne[1], 0);
+                ggml_tensor * rmerge = ggml_get_rows(ctx0, moe_cache->get_split_map(il, 1, 9), rpos);
+                ggml_format_name(rmerge, "moe_nowait_rmerge-%d", il); // written by the real lookup, read after it
+                ggml_backend_sched_set_tensor_backend(sched, rmerge, moe_cache->backend(il));
+                moe_split_rrows  = rrows;
+                moe_split_rmerge = ggml_reshape_1d(ctx0, rmerge, rrows->ne[1]);
+            }
+            for (ggml_tensor * t : moe_overlap) {
+                ggml_build_forward_expand(gf, t);
+            }
+            moe_overlap.clear();
+            ggml_tensor * early_ids = ggml_concat(ctx0, early, dummy, 1); // [1, n_expert_used + 1]
+            ggml_backend_sched_set_tensor_backend(sched, early_ids, moe_cache->backend(il));
+            cb(late, "ffn_moe_slots", il); // the real lookup: the host hook plans and waits on it like a slot-map lookup
+            ggml_backend_sched_set_tensor_backend(sched, late, moe_cache->backend(il));
+            ggml_format_name(merge, "moe_nowait_merge-%d", il); // read after the real lookup, no post of its own
+            ggml_backend_sched_set_tensor_backend(sched, merge, moe_cache->backend(il));
+            moe_split_late  = ggml_reshape_2d(ctx0, late, n_late, 1);
+            moe_split_merge = ggml_reshape_1d(ctx0, merge, n_late);
+            moe_split_pf    = pf_next;
+            return ggml_reshape_2d(ctx0, early_ids, selected_experts->ne[0] + 1, 1); // [n_expert_used + 1, 1]
+        }
+    }
+
+    // self-prefetch (decode only): post the real ids without a wait, then queue the work that does not need the routed
+    // experts, so the poller reads the misses while the GPU computes it. The real lookup below still plans and waits.
+    if (moe_cache->self_prefetch_enabled() && selected_experts->ne[1] <= 4) {
+        ggml_tensor * pf = ggml_get_rows(ctx0, slot_map, ids);
+        if (ggml_backend_supports_op(moe_cache->backend(il), pf)) {
+            ggml_format_name(pf, "moe_prefetch_self-%d", il);
+            ggml_backend_sched_set_tensor_backend(sched, pf, moe_cache->backend(il));
+            ggml_build_forward_expand(gf, pf);
+            for (ggml_tensor * t : moe_overlap) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+    }
+    moe_overlap.clear();
+
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
@@ -2864,7 +3007,68 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(gf, slots);
 
+    // the prediction of the next layer's experts right behind it: the GPU posts it once the lookup is served, which
+    // is when the drive goes idle; posted earlier it would be preempted by this layer's own reads
+    if (pf_next != nullptr) {
+        ggml_build_forward_expand(gf, pf_next);
+    }
+
     return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]); // [n_expert_used, n_tokens]
+}
+
+void llm_graph_context::build_moe_cache_prefetch(
+         ggml_tensor * router_in,
+         ggml_tensor * router_in_alt,
+         ggml_tensor * gate_inp,
+         ggml_tensor * exp_probs_b,
+             int64_t   n_expert_used,
+llama_expert_gating_func_type gating_op,
+                 int   il_next) const {
+    moe_prefetch_node = nullptr;
+    if (moe_cache == nullptr || !moe_cache->prefetch_enabled() || gate_inp == nullptr) {
+        return;
+    }
+    if (moe_cache->prefetch_input() >= 1 && router_in_alt != nullptr) {
+        router_in = router_in_alt;
+    }
+    const int64_t n_tok = router_in->ne[1];
+    if (n_tok > 4) {
+        return; // decode only: a prefill ubatch touches most experts anyway
+    }
+    ggml_tensor * slot_map = moe_cache->get_slot_map(il_next, n_tok, n_expert_used);
+    if (slot_map == nullptr) {
+        return;
+    }
+    // the next layer's router on this layer's input; the grouped selection some models add is skipped (a prediction)
+    ggml_tensor * logits = ggml_mul_mat(ctx0, gate_inp, router_in); // [n_expert, n_tokens]
+    ggml_tensor * probs  = logits;
+    switch (gating_op) {
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:       probs = ggml_soft_max(ctx0, logits); break;
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:       probs = ggml_sigmoid(ctx0, logits); break;
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS: probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, logits)); break;
+        default: break;
+    }
+    if (exp_probs_b != nullptr) {
+        probs = ggml_add(ctx0, probs, exp_probs_b);
+    }
+    ggml_format_name(probs, "moe_prefetch_probs-%d", il_next); // named for eval callbacks (tools/k3-pfdump)
+    ggml_tensor * ids = ggml_argsort_top_k(ctx0, probs, n_expert_used); // [n_expert_used, n_tokens]
+    ids = ggml_cont(ctx0, ids);
+    ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+    ggml_tensor * pf = ggml_get_rows(ctx0, slot_map, ids);
+    if (!ggml_backend_supports_op(moe_cache->backend(il_next), pf)) {
+        return;
+    }
+    if (!moe_cache->lookups_on_gpu()) {
+        // CPU split: the prediction itself is computed on the device before this layer's real router, so that the
+        // lookup of the prediction follows the real lookup in one CPU graph instead of opening a split of its own
+        // (each split costs a device sync); with the lookups on the GPU it stays behind the real lookup, where the
+        // host hook posts it once the real fill is served
+        ggml_build_forward_expand(gf, ids);
+    }
+    ggml_format_name(pf, "moe_prefetch-%d", il_next);
+    ggml_backend_sched_set_tensor_backend(sched, pf, moe_cache->backend(il_next));
+    moe_prefetch_node = pf;
 }
 
 // input embeddings with optional lora
