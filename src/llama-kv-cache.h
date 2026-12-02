@@ -386,6 +386,7 @@ public:
     uint32_t elastic_mapped(uint32_t s) const { return elastic_cells_s[s]; }
     size_t   elastic_bytes_per_cell() const { return elastic_cell_bytes; }
     size_t   elastic_floor_deficit(uint32_t s_excl) const; // bytes the other streams need to reach the floor
+    bool     elastic_any_stream_past(uint32_t n_cells) const; // a stream uses or holds a reservation past n_cells
     bool     elastic_reserve_floor(llama_seq_id seq_id, uint32_t n_cells, bool burst);
 private:
     std::vector<uint32_t> elastic_reserved_s; // patch 0060: cells of each stream's last reservation (no shrink below)
@@ -454,6 +455,10 @@ bool llama_kv_cache_get_reserve_one_stream();
 // patch 0061: while non-zero, init_full()'s dummy context views at most this many cells per stream (a smaller worst case
 // for the decode graph's own buffer when prompts run in pieces)
 void llama_kv_cache_set_reserve_n_kv_cap(uint32_t n);
+// patch 0062: the prompt graph's compute buffer for the floor + burst accounting: reserved for `cap` cells, `per_cell`
+// bytes more per cell of the deepest conversation past it; trim_wanted() once none is past it after a growth
+void llama_elastic_kv_set_pp_compute(uint32_t cap, double per_cell);
+bool llama_elastic_kv_pp_trim_wanted();
 uint32_t llama_kv_cache_get_reserve_n_kv_cap();
 
 class llama_kv_cache_context : public llama_memory_context_i {

@@ -921,6 +921,35 @@ void llama_context::sched_reserve() {
         mctx_pp_own = pp_reserve_mctx();
         LLAMA_LOG_INFO("%s: LLAMA_PREFILL_ISOLATE=1: the prompt graph is reserved for one sequence (%u slots)\n", __func__, n_seqs);
     }
+    // patch 0062 (guaranteed floor + burst): the prompt graph is reserved for views of the floor only, so 1M slots cost
+    // no compute buffer until a conversation passes the floor. What a full-depth prompt graph would need is measured
+    // first (sizes only, nothing allocated) and handed to the burst accounting as bytes per cell past the floor; the
+    // buffer grows on demand and is trimmed back once no conversation is past the floor (decode()).
+    uint32_t pp_cap = 0;
+    std::vector<size_t> pp_full(backend_ptrs.size(), 0);
+    if (mctx_pp_own && !model.hparams.no_alloc) {
+        const char * v_cap = getenv("LLAMA_ELASTIC_KV_PP_CELLS");
+        const char * v_fl  = getenv("LLAMA_ELASTIC_KV_FLOOR_CELLS");
+        const char * v_ref = getenv("LLAMA_ELASTIC_KV_REFUSE");
+        const uint32_t n_ctx_seq = cparams.n_ctx / std::max<uint32_t>(1, cparams.n_seq_max);
+        pp_cap = v_cap ? (uint32_t) std::max(0, atoi(v_cap)) :
+                 (v_fl && v_ref && strcmp(v_ref, "1") == 0) ? (uint32_t) std::max(0, atoi(v_fl)) : 0;
+        if (pp_cap >= n_ctx_seq) {
+            pp_cap = 0;
+        }
+        if (pp_cap > 0) {
+            if (pp_slice_layers > 0) {
+                pp_swap();
+            }
+            graph_reserve(n_tokens, 1, n_outputs_pp, mctx_pp_own.get(), true, pp_full.data());
+            if (pp_slice_layers > 0) {
+                pp_swap();
+            }
+            llama_kv_cache_set_reserve_n_kv_cap(pp_cap);
+            mctx_pp_own = pp_reserve_mctx();
+            llama_kv_cache_set_reserve_n_kv_cap(0);
+        }
+    }
     const llama_memory_context_i * mctx_pp = mctx_pp_own ? mctx_pp_own.get() : mctx.get();
 
     // patch 0061: with prompts in pieces the prompt graph is reserved on the prompt scheduler only
@@ -979,10 +1008,19 @@ void llama_context::sched_reserve() {
         // patch 0061: with prompts in pieces the decode graph has a buffer of its own, which a decode at full depth in
         // every slot would size at ~10 GB (five 1M streams on the GH200). It is reserved for streams viewed at
         // LLAMA_PREFILL_SLICE_TG_CELLS (default 65536) and grows when a deeper batch first needs it.
+        // With an elastic KV floor (and no pieces) the same holds for the shared buffer: reserved at full depth the
+        // decode graph of five 1M streams took 10.3 GB on the Spark where five 200k streams took 3.3 GB. It is
+        // reserved for streams viewed at the floor; past it the decode graph grows by ~2 KiB per cell and stream,
+        // which the burst accounting of the prompt graph (~19 KiB per cell) covers.
         llama_memory_context_ptr mctx_tg;
-        if (pp_slice_layers > 0 && memory) {
+        reserve_cap_pp = pp_cap;
+        reserve_cap_tg = pp_cap;
+        if (pp_slice_layers > 0) {
             static const int cap = [] { const char * v = getenv("LLAMA_PREFILL_SLICE_TG_CELLS"); return v ? atoi(v) : 65536; }();
-            llama_kv_cache_set_reserve_n_kv_cap((uint32_t) std::max(256, cap));
+            reserve_cap_tg = (uint32_t) std::max(256, cap);
+        }
+        if (reserve_cap_tg > 0 && memory) {
+            llama_kv_cache_set_reserve_n_kv_cap(reserve_cap_tg);
             mctx_tg = memory->init_full();
             llama_kv_cache_set_reserve_n_kv_cap(0);
         }
@@ -1030,6 +1068,26 @@ void llama_context::sched_reserve() {
                     ggml_backend_buft_name(buft),
                     backend_buf_exp_size[i] / 1024.0 / 1024.0);
         }
+    }
+
+    if (pp_cap > 0) {
+        // patch 0062: compute bytes per cell past the floor for the burst accounting
+        if (pp_slice_layers > 0) {
+            pp_swap();
+        }
+        size_t full = 0, now = 0;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            full += pp_full[i];
+            now  += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        }
+        if (pp_slice_layers > 0) {
+            pp_swap();
+        }
+        const uint32_t n_ctx_seq = cparams.n_ctx / std::max<uint32_t>(1, cparams.n_seq_max);
+        const double per_cell = full > now ? (double) (full - now)/(double) (n_ctx_seq - pp_cap) : 0.0;
+        llama_elastic_kv_set_pp_compute(pp_cap, per_cell);
+        LLAMA_LOG_INFO("%s: elastic KV floor: the prompt graph is reserved for %u cells (%.2f GiB of compute buffer), a full-depth one "
+            "would need %.2f GiB: %.1f KiB per cell past it, grown on demand\n", __func__, pp_cap, now/1073741824.0, full/1073741824.0, per_cell/1024.0);
     }
 
     {
@@ -1200,10 +1258,16 @@ bool llama_context::memory_update(bool optimize) {
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
         // patch 0059: the same one-sequence prompt graph as sched_reserve()
+        // patch 0062: with the same cell caps as sched_reserve(), so a memory update does not bring the full-depth
+        // buffers back
+        llama_kv_cache_set_reserve_n_kv_cap(reserve_cap_pp);
         llama_memory_context_ptr mctx_pp = pp_reserve_one_seq() ? pp_reserve_mctx() : nullptr;
+        llama_kv_cache_set_reserve_n_kv_cap(reserve_cap_tg);
+        llama_memory_context_ptr mctx_tg = reserve_cap_tg > 0 ? memory->init_full() : nullptr;
+        llama_kv_cache_set_reserve_n_kv_cap(0);
         // patch 0061: with prompts in pieces the main scheduler keeps the decode graph only (and never while a prompt
         // is pending: its graph lives in the prompt scheduler)
-        auto * gf = pp_slice_layers > 0 ? graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get())
+        auto * gf = pp_slice_layers > 0 ? graph_reserve(n_seqs, n_seqs, n_seqs, mctx_tg ? mctx_tg.get() : mctx.get())
                                         : graph_reserve(n_tokens, mctx_pp ? 1 : n_seqs, n_outputs_max, mctx_pp ? mctx_pp.get() : mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
@@ -2795,6 +2859,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+
+    // patch 0062: a prompt graph grown past the floor goes back to its reserved size once no conversation is past it
+    if (!pp_pend.active && llama_elastic_kv_pp_trim_wanted()) {
+        LLAMA_LOG_INFO("%s: elastic KV floor: no conversation past the floor any more, the compute buffer goes back to its reserve\n", __func__);
+        sched_need_reserve = true;
+    }
 
     sched_reserve();
 

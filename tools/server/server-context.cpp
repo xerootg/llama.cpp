@@ -799,7 +799,10 @@ struct server_slot {
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
-            if ((task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) && !pp_pending) { // patch 0060: not under a pending ubatch
+            // patch 0062: LLAMA_SLOT_KEEP_CHILD=1 (tests) keeps the children's context, so one n_cmpl request leaves
+            // several slots holding the same long conversation without reading it once per slot
+            static const bool keep_child = [] { const char * v = getenv("LLAMA_SLOT_KEEP_CHILD"); return v != nullptr && strcmp(v, "1") == 0; }();
+            if (((task->is_child() && !keep_child) || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) && !pp_pending) { // patch 0061: not under a pending ubatch
                 prompt_clear();
             }
 
