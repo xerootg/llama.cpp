@@ -2641,9 +2641,30 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         ggml_tensor * pos = ggml_view_1d(ctx0, moe_cache->get_split_map(il, nc, 5), nk*nc, 0);
         ggml_tensor * merge = ggml_get_rows(ctx0, moe_cache->get_split_map(il, nc, 3), pos);
         if (ggml_backend_supports_op(moe_cache->backend(il), early) && ggml_backend_supports_op(moe_cache->backend(il), late)) {
+            // window nd (LLAMA_EXPERT_STORE_REMOTE_COLS=1): the batched remote tier. The N inputs go into the layer's
+            // remote input before the early lookup, which posts one request per box for all N tokens; the rows that
+            // come back are merged after the late merge (build_moe_ffn), the rest are the late matmul's.
+            ggml_tensor * rx = moe_split_input != nullptr ? moe_cache->get_split_map(il, nc, 7) : nullptr;
+            const bool remote = rx != nullptr && moe_split_input->ne[0]*8 == rx->ne[0] && ggml_nelements(moe_split_input) == moe_split_input->ne[0]*nc;
+            if (remote) {
+                ggml_tensor * dst = ggml_view_1d(ctx0, rx, ggml_nelements(moe_split_input), 0);
+                ggml_tensor * xin = ggml_is_contiguous(moe_split_input) ? moe_split_input : ggml_cont(ctx0, moe_split_input);
+                ggml_tensor * cp = ggml_cpy(ctx0, ggml_reshape_1d(ctx0, xin, ggml_nelements(moe_split_input)), dst);
+                ggml_backend_sched_set_tensor_backend(sched, cp, moe_cache->backend(il));
+                ggml_build_forward_expand(gf, cp);
+            }
             ggml_format_name(early, "moe_early-%d", il);
             ggml_backend_sched_set_tensor_backend(sched, early, moe_cache->backend(il));
             ggml_build_forward_expand(gf, early);
+            if (remote) {
+                ggml_tensor * rrows = moe_cache->get_split_map(il, nc, 8); // F32 [n_out, rows]
+                ggml_tensor * rpos  = ggml_view_1d(ctx0, moe_cache->get_split_map(il, nc, 5), rrows->ne[1], 0);
+                ggml_tensor * rmerge = ggml_get_rows(ctx0, moe_cache->get_split_map(il, nc, 9), rpos);
+                ggml_format_name(rmerge, "moe_nowait_rmerge-%d", il); // written by the real lookup, read after it
+                ggml_backend_sched_set_tensor_backend(sched, rmerge, moe_cache->backend(il));
+                moe_split_rrows  = rrows;
+                moe_split_rmerge = ggml_reshape_1d(ctx0, rmerge, rrows->ne[1]);
+            }
             for (ggml_tensor * t : moe_overlap) { ggml_build_forward_expand(gf, t); }
             moe_overlap.clear();
             early = ggml_reshape_2d(ctx0, early, nk, nc);
