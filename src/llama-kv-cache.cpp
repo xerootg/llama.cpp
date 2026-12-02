@@ -4,6 +4,9 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-moe-cache.h"
+
+#include "ggml-alloc.h"
 
 #include <algorithm>
 #include <cassert>
@@ -273,10 +276,76 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // kimi-k3-spark patch 0045: elastic KV (see llama-kv-cache.h). Single stream, no transposed V, own cells only.
+    static const bool elastic_env = [] {
+        const char * v = getenv("LLAMA_ELASTIC_KV");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    const bool elastic_ok = elastic_env && !hparams.no_alloc && other == nullptr && n_stream == 1 && (!v_trans || is_mla);
+    if (elastic_env && !elastic_ok) {
+        LLAMA_LOG_WARN("%s: LLAMA_ELASTIC_KV=1 ignored: needs one KV stream, no transposed V (flash attention) and unshared cells\n", __func__);
+    }
+    if (elastic_ok) {
+        if (const char * v = getenv("LLAMA_ELASTIC_KV_MARGIN")) {
+            elastic_margin = (uint32_t) std::max(256, atoi(v));
+        }
+        if (const char * v = getenv("LLAMA_ELASTIC_KV_SHRINK")) {
+            elastic_shrink = (uint32_t) std::max(256, atoi(v));
+        }
+    }
+    std::vector<ggml_backend_buffer_t> elastic_raw;
+    // an elastic buffer of the buffer type's device with the context's tensors placed as the ordinary allocator would
+    auto elastic_alloc = [&](ggml_context * ctx, ggml_backend_buffer_type_t buft) -> ggml_backend_buffer_t {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev == nullptr || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            return nullptr; // the GB10 is an IGPU
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto alloc_fn = (ggml_backend_buffer_t (*)(int, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_buffer_alloc");
+        if (alloc_fn == nullptr || ggml_backend_dev_buffer_type(dev) != buft) {
+            return nullptr;
+        }
+        int idx = -1;
+        for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+            if (ggml_backend_reg_dev_get(reg, i) == dev) {
+                idx = (int) i;
+            }
+        }
+        const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
+        ggml_backend_buffer_t buf = idx >= 0 && size > 0 ? alloc_fn(idx, size) : nullptr;
+        if (buf == nullptr) {
+            LLAMA_LOG_WARN("%s: elastic KV: no elastic buffer on %s (no VMM?), allocating it whole\n", __func__, ggml_backend_dev_name(dev));
+            return nullptr;
+        }
+        ggml_tallocr talloc = ggml_tallocr_new(buf);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->data == nullptr && t->view_src == nullptr) {
+                if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
+                    ggml_backend_buffer_free(buf);
+                    return nullptr;
+                }
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr && t->buffer == nullptr) {
+                ggml_backend_view_init(t);
+            }
+        }
+        return buf;
+    };
+
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf;
-        if (hparams.no_alloc) {
+        ggml_backend_buffer_t buf = nullptr;
+        if (elastic_ok) {
+            buf = elastic_alloc(ctx.get(), buft);
+            if (buf != nullptr) {
+                elastic_raw.push_back(buf);
+            }
+        }
+        if (buf != nullptr) {
+            // elastic: placed above, nothing mapped yet
+        } else if (hparams.no_alloc) {
             buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
                 t->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
@@ -292,6 +361,29 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_clear(buf, 0);
         ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+
+    for (ggml_backend_buffer_t buf : elastic_raw) {
+        elastic_buf eb = { buf, {}, {}, {} };
+        const size_t base = (size_t) ggml_backend_buffer_get_base(buf);
+        for (const auto & layer : layers) {
+            for (ggml_tensor * t : { layer.k, layer.v }) {
+                if (t != nullptr && t->buffer == buf) {
+                    eb.offs.push_back((size_t) t->data - base);
+                    eb.rows.push_back(t->nb[1]);
+                    elastic_cell_bytes += t->nb[1];
+                }
+            }
+        }
+        eb.lens.resize(eb.offs.size());
+        if (!eb.offs.empty()) {
+            elastic_bufs.push_back(std::move(eb));
+        }
+    }
+    if (!elastic_bufs.empty()) {
+        LLAMA_LOG_INFO("%s: elastic KV: %zu buffer(s), %.1f KiB per cell, mapped on use (margin %u cells, shrink at %u spare cells)\n", __func__,
+            elastic_bufs.size(), elastic_cell_bytes/1024.0, elastic_margin, elastic_shrink);
+        elastic_fit_used(false, "init");
     }
 
     {
@@ -399,6 +491,8 @@ void llama_kv_cache::clear(bool data) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+
+    elastic_fit_used(true, "clear");
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -466,6 +560,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             }
         }
     }
+
+    elastic_fit_used(true, "seq_rm");
 
     return true;
 }
@@ -883,6 +979,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         // apply K-shift if needed
         if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
+            // the shift graph views every cell (kimi-k3-spark patch 0045: map them all)
+            elastic_fit(get_size(), false, "K-shift");
+
             ggml_backend_sched_reset(sched);
 
             auto * res = lctx->get_gf_res_reserve();
@@ -1205,6 +1304,71 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+
+    // the graph that follows reads and writes cells up to the padded use
+    elastic_fit_used(false, "ubatch");
+}
+
+// kimi-k3-spark patch 0045: elastic KV
+static size_t (*elastic_set_ranges_fn)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t, bool) = nullptr;
+
+void llama_kv_cache::elastic_fit_used(bool shrink, const char * why) {
+    if (elastic_bufs.empty()) {
+        return;
+    }
+    uint32_t used = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        used = std::max(used, v_cells[s].used_max_p1());
+    }
+    const uint32_t pad  = std::max(n_pad, 256u);
+    const uint32_t need = GGML_PAD(used, pad) + pad;
+    if (need > elastic_cells) {
+        elastic_fit(need + elastic_margin, false, why);
+    } else if (shrink && elastic_cells > need + elastic_margin + elastic_shrink) {
+        elastic_fit(need + elastic_margin, true, why);
+    }
+}
+
+void llama_kv_cache::elastic_fit(uint32_t n_cells, bool shrink, const char * why) {
+    if (elastic_bufs.empty()) {
+        return;
+    }
+    n_cells = std::min(n_cells, get_size());
+    if (n_cells == elastic_cells) {
+        return;
+    }
+    if (elastic_set_ranges_fn == nullptr) {
+        for (int i = 0; i < (int) ggml_backend_reg_count() && elastic_set_ranges_fn == nullptr; ++i) {
+            elastic_set_ranges_fn = (decltype(elastic_set_ranges_fn)) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_cuda_elastic_buffer_set_ranges");
+        }
+        GGML_ASSERT(elastic_set_ranges_fn != nullptr);
+    }
+    const bool grow = n_cells > elastic_cells;
+    const size_t delta = (size_t) (grow ? n_cells - elastic_cells : elastic_cells - n_cells)*elastic_cell_bytes;
+    if (grow) {
+        llama_moe_cache_make_room(delta); // the expert cache gives the memory back before the GPU takes it
+    }
+    const auto t0 = ggml_time_us();
+    size_t mapped = 0;
+    for (auto & eb : elastic_bufs) {
+        for (size_t i = 0; i < eb.offs.size(); ++i) {
+            eb.lens[i] = (size_t) n_cells*eb.rows[i];
+        }
+        size_t r = elastic_set_ranges_fn(eb.buf, eb.offs.data(), eb.lens.data(), eb.offs.size(), shrink && !grow);
+        for (int attempt = 0; r == SIZE_MAX && attempt < 3; ++attempt) {
+            // the device is out of memory: ask the expert cache for the whole delta again and retry
+            LLAMA_LOG_WARN("%s: elastic KV: mapping %u cells failed, asking the expert cache for %.2f GB more\n", __func__, n_cells, delta/1e9);
+            llama_moe_cache_make_room(2*delta + ((size_t) 1 << 30));
+            r = elastic_set_ranges_fn(eb.buf, eb.offs.data(), eb.lens.data(), eb.offs.size(), false);
+        }
+        if (r == SIZE_MAX) {
+            GGML_ABORT("elastic KV: could not map %u cells", n_cells);
+        }
+        mapped += r;
+    }
+    LLAMA_LOG_INFO("%s: elastic KV (%s): %u -> %u of %u cells, %.1f MiB mapped (%.1f ms)\n", __func__, why,
+        elastic_cells, n_cells, get_size(), mapped/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
+    elastic_cells = n_cells;
 }
 
 bool llama_kv_cache::get_can_shift() const {

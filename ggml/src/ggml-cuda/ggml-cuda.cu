@@ -988,10 +988,23 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+// kimi-k3-spark patch 0045: elastic buffers. The buffer's whole size is reserved as virtual address space, but
+// physical memory is mapped one VMM chunk (2 MiB on the GB10) at a time, and only for the byte ranges its owner says
+// are in use (ggml_backend_cuda_elastic_buffer_set_ranges). The addresses never move, so tensors, views and captured
+// CUDA graphs stay valid while the mapping grows and shrinks. Newly mapped chunks are zeroed. A kernel that touches an
+// unmapped chunk faults, so the owner must map every range a graph can read or write before the graph runs.
+struct ggml_cuda_elastic_map {
+    size_t chunk  = 0;              // bytes per chunk
+    size_t mapped = 0;              // bytes mapped now
+    std::vector<uint8_t> is_mapped; // [chunk]
+};
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    std::unique_ptr<ggml_cuda_elastic_map> elastic;
+    size_t va_size = 0;
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -999,6 +1012,19 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM)
+        if (elastic) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            for (size_t i = 0; i < elastic->is_mapped.size(); ++i) {
+                if (elastic->is_mapped[i]) {
+                    CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr + i*elastic->chunk, elastic->chunk));
+                }
+            }
+            CU_CHECK(cuMemAddressFree((CUdeviceptr) dev_ptr, va_size));
+            return;
+        }
+#endif
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1025,7 +1051,8 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         return GGML_STATUS_SUCCESS;
     }
 
-    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+    // elastic buffers: nothing is mapped yet, and the owner zeroes every chunk it maps
+    if (ctx->elastic == nullptr && ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         // initialize padding to 0 to avoid possible NaN values
         const size_t original_size = ggml_nbytes(tensor);
         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
@@ -1112,6 +1139,24 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ctx->elastic) {
+        // only the mapped chunks, run by run
+        const auto & m = *ctx->elastic;
+        for (size_t i = 0; i < m.is_mapped.size();) {
+            if (!m.is_mapped[i]) {
+                i++;
+                continue;
+            }
+            size_t j = i;
+            while (j < m.is_mapped.size() && m.is_mapped[j]) {
+                j++;
+            }
+            CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + i*m.chunk, value, (j - i)*m.chunk, cudaStreamPerThread));
+            i = j;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1225,6 +1270,134 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// kimi-k3-spark patch 0045: an elastic buffer of the device's ordinary buffer type (so the scheduler, the graph
+// checks and the copy paths treat it as any CUDA buffer) with nothing mapped. nullptr without VMM.
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc(int device, size_t size) {
+#if defined(GGML_USE_VMM)
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count() || !ggml_cuda_info().devices[device].vmm) {
+        return nullptr;
+    }
+    const size_t chunk = ggml_cuda_info().devices[device].vmm_granularity;
+    if (chunk == 0) {
+        return nullptr;
+    }
+    ggml_cuda_set_device(device);
+    const size_t va_size = std::max(chunk, (size + chunk - 1)/chunk*chunk);
+    CUdeviceptr base = 0;
+    if (cuMemAddressReserve(&base, va_size, 0, 0, 0) != CUDA_SUCCESS) {
+        GGML_LOG_ERROR("%s: reserving %.2f MiB of address space on device %d failed\n", __func__, va_size/1024.0/1024.0, device);
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) base);
+    ctx->va_size = va_size;
+    ctx->elastic.reset(new ggml_cuda_elastic_map);
+    ctx->elastic->chunk = chunk;
+    ctx->elastic->is_mapped.assign(va_size/chunk, 0);
+    return ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(device), ggml_backend_cuda_buffer_interface, ctx, size);
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(size);
+    return nullptr;
+#endif
+}
+
+// Map exactly the chunks that overlap the n byte ranges [offs[i], offs[i] + lens[i]) of an elastic buffer: chunks
+// newly needed are mapped and zeroed, and with shrink also the chunks no range touches any more are unmapped (after
+// the device is idle). Returns the bytes mapped afterwards, or SIZE_MAX if a chunk could not be mapped (the chunks
+// mapped before the failure stay mapped; nothing is unmapped then).
+static size_t ggml_backend_cuda_elastic_buffer_set_ranges(ggml_backend_buffer_t buffer, const size_t * offs, const size_t * lens, size_t n, bool shrink) {
+#if defined(GGML_USE_VMM)
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return SIZE_MAX;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (!ctx->elastic) {
+        return SIZE_MAX;
+    }
+    ggml_cuda_elastic_map & m = *ctx->elastic;
+    const size_t n_chunks = m.is_mapped.size();
+    std::vector<uint8_t> want(n_chunks, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (lens[i] == 0) {
+            continue;
+        }
+        GGML_ASSERT(offs[i] + lens[i] <= ctx->va_size);
+        const size_t c0 = offs[i]/m.chunk;
+        const size_t c1 = (offs[i] + lens[i] - 1)/m.chunk;
+        for (size_t c = c0; c <= c1; ++c) {
+            want[c] = 1;
+        }
+    }
+    ggml_cuda_set_device(ctx->device);
+    CUdevice cu_dev;
+    CU_CHECK(cuDeviceGet(&cu_dev, ggml_cuda_get_physical_device(ctx->device)));
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = (int) cu_dev;
+    CUmemAccessDesc access = {};
+    access.location = prop.location;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    const CUdeviceptr base = (CUdeviceptr) ctx->dev_ptr;
+    bool failed = false;
+    for (size_t c = 0; c < n_chunks && !failed;) {
+        if (!want[c] || m.is_mapped[c]) {
+            c++;
+            continue;
+        }
+        size_t e = c;
+        while (e < n_chunks && want[e] && !m.is_mapped[e]) {
+            CUmemGenericAllocationHandle h;
+            if (cuMemCreate(&h, m.chunk, &prop, 0) != CUDA_SUCCESS) {
+                failed = true;
+                break;
+            }
+            if (cuMemMap(base + e*m.chunk, m.chunk, 0, h, 0) != CUDA_SUCCESS) {
+                cuMemRelease(h);
+                failed = true;
+                break;
+            }
+            CU_CHECK(cuMemRelease(h)); // the mapping keeps the memory until it is unmapped
+            m.is_mapped[e] = 1;
+            m.mapped += m.chunk;
+            e++;
+        }
+        if (e > c) {
+            CU_CHECK(cuMemSetAccess(base + c*m.chunk, (e - c)*m.chunk, &access, 1));
+            CUDA_CHECK(cudaMemsetAsync((void *) (base + c*m.chunk), 0, (e - c)*m.chunk, cudaStreamPerThread));
+        }
+        c = e;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (failed) {
+        (void) cudaGetLastError();
+        return SIZE_MAX;
+    }
+    if (shrink) {
+        bool synced = false;
+        for (size_t c = 0; c < n_chunks; ++c) {
+            if (m.is_mapped[c] && !want[c]) {
+                if (!synced) {
+                    CUDA_CHECK(cudaDeviceSynchronize()); // no kernel may still read what is unmapped
+                    synced = true;
+                }
+                CU_CHECK(cuMemUnmap(base + c*m.chunk, m.chunk));
+                m.is_mapped[c] = 0;
+                m.mapped -= m.chunk;
+            }
+        }
+    }
+    return m.mapped;
+#else
+    GGML_UNUSED(buffer);
+    GGML_UNUSED(offs);
+    GGML_UNUSED(lens);
+    GGML_UNUSED(n);
+    GGML_UNUSED(shrink);
+    return SIZE_MAX;
+#endif
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -7341,6 +7514,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_buffer_alloc") == 0) {
+        return (void *)ggml_backend_cuda_elastic_buffer_alloc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_buffer_set_ranges") == 0) {
+        return (void *)ggml_backend_cuda_elastic_buffer_set_ranges;
     }
     return nullptr;
 }

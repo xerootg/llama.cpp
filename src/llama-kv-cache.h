@@ -299,6 +299,23 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
 
+    // kimi-k3-spark patch 0045: elastic KV (LLAMA_ELASTIC_KV=1). The buffers reserve the whole context as address
+    // space but map GPU memory only for the cells in use (plus a margin), so a short conversation leaves the rest
+    // to the expert cache. elastic_fit(n) maps cells [0, n) of every K/V tensor and, with shrink, unmaps the rest.
+    struct elastic_buf {
+        ggml_backend_buffer_t buf;
+        std::vector<size_t> offs; // per K/V stream tensor: byte offset of cell 0 in the buffer
+        std::vector<size_t> rows; // per K/V stream tensor: bytes per cell
+        std::vector<size_t> lens; // scratch for the ranges
+    };
+    std::vector<elastic_buf> elastic_bufs;
+    uint32_t elastic_cells  = 0;      // cells mapped in every tensor
+    uint32_t elastic_margin = 4096;   // LLAMA_ELASTIC_KV_MARGIN: cells mapped past the padded use
+    uint32_t elastic_shrink = 65536;  // LLAMA_ELASTIC_KV_SHRINK: unmap only when this many cells are spare
+    size_t   elastic_cell_bytes = 0;  // bytes per cell over all tensors
+    void elastic_fit(uint32_t n_cells, bool shrink, const char * why);
+    void elastic_fit_used(bool shrink, const char * why);
+
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
