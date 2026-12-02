@@ -10,6 +10,7 @@
 #endif // GGML_USE_HIP
 
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 
 template <typename T>
@@ -469,6 +470,24 @@ static void soft_max_f32_cuda(const float *                                x,
     const int id       = ggml_cuda_get_device();
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
 
+
+    // Wide unmasked rows can otherwise cross the cooperative-launch threshold as N changes.
+    static const bool exact_cols = [] {
+        const char * value = std::getenv("GGML_CUDA_EXACT_COLS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    const int64_t nrows = params.ne01 * params.ne02 * params.ne03;
+    if (exact_cols && nrows > 1 && nbytes_shared > smpbo && ncols_x > 8192 &&
+        ggml_cuda_info().devices[id].supports_cooperative_launch &&
+        mask == nullptr && sinks == nullptr && params.scale == 1.0f && params.max_bias == 0.0f) {
+        soft_max_params row_params = params;
+        row_params.ne01 = row_params.ne02 = row_params.ne03 = 1;
+        row_params.nrows_x = row_params.nrows_y = 1;
+        for (int64_t row = 0; row < nrows; ++row) {
+            soft_max_f32_cuda(x + row*ncols_x, mask, sinks, dst + row*ncols_x, row_params, stream, ctx);
+        }
+        return;
+    }
 
     if (nbytes_shared <= smpbo) {
         launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(x, mask, sinks, dst, params, stream, block_dims, block_nums, nbytes_shared);
