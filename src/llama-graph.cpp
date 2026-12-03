@@ -2603,6 +2603,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the split GEMV needs the expert lists to be plain slots: no per-expert bias and no weighting before the matmul
     moe_split_allowed = !weight_before_ffn && up_exps_b == nullptr && gate_exps_b == nullptr && gate_up_exps_b == nullptr && down_exps_b == nullptr;
     moe_split_input = cur;
+    const bool plain_experts = moe_split_allowed; // the expert rows are the matmuls' output as is (remote prefill merges rows)
     ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
     ggml_tensor * split_late  = moe_split_late;
     ggml_tensor * split_merge = moe_split_merge;
@@ -2824,6 +2825,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_down_merged", il);
     } else {
         experts = run_experts(cur, slots);
+        // remote prefill (LLAMA_EXPERT_STORE_REMOTE_PREFILL, staged prefill of a prompt batch): the boxes compute whole
+        // experts of the layer; the copy hook settles which before the matmuls run and leaves their rows in the device
+        // rows with merge positions, every other position pointing at the scratch row the pad adds. The replaced
+        // rows are the bits the local kernel computes (one-warp MoE order under GGML_CUDA_BATCH_INVARIANT=1).
+        ggml_tensor * prows = plain_experts && moe_cache != nullptr ? moe_cache->get_prefill_remote(il, n_tokens, 8) : nullptr;
+        if (prows != nullptr) {
+            ggml_tensor * pmerge = moe_cache->get_prefill_remote(il, n_tokens, 9);
+            const int64_t R = n_expert_used*n_tokens;
+            ggml_tensor * e2d  = ggml_reshape_2d(ctx0, experts, n_embd, R);
+            ggml_tensor * ep   = ggml_pad(ctx0, e2d, 0, 1, 0, 0); // [n_embd, R + 1]: row R is the scratch row
+            ggml_tensor * rows = ggml_view_2d(ctx0, prows, n_embd, R, prows->nb[1], 0);
+            ggml_tensor * pos  = ggml_view_1d(ctx0, pmerge, R, 0);
+            ggml_tensor * merged = ggml_set_rows(ctx0, ep, rows, pos);
+            experts = ggml_view_3d(ctx0, merged, n_embd, n_expert_used, n_tokens, merged->nb[1], merged->nb[1]*n_expert_used, 0);
+            cb(experts, "ffn_moe_down_rmerged", il);
+        }
     }
 
     if (down_exps_b) {
@@ -3056,6 +3073,17 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
     if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
         return nullptr;
+    }
+    // remote prefill (bank prefill of a prompt batch): the experts' input goes into the cache's prefill input before
+    // the lookup, whose hook sends it to the boxes with the experts they compute (see build_moe_ffn for the merge)
+    ggml_tensor * pxh = moe_split_allowed && moe_split_input != nullptr ? moe_cache->get_prefill_remote(il, selected_experts->ne[1], 7) : nullptr;
+    if (pxh != nullptr && ggml_nelements(moe_split_input) <= pxh->ne[0]) {
+        ggml_tensor * dst = ggml_view_1d(ctx0, pxh, ggml_nelements(moe_split_input), 0);
+        ggml_tensor * xin = ggml_is_contiguous(moe_split_input) ? moe_split_input : ggml_cont(ctx0, moe_split_input);
+        ggml_tensor * cp = ggml_cpy(ctx0, ggml_reshape_1d(ctx0, xin, ggml_nelements(moe_split_input)), dst);
+        ggml_format_name(cp, "moe_prefill_x-%d", il);
+        ggml_backend_sched_set_tensor_backend(sched, cp, moe_cache->backend(il));
+        ggml_build_forward_expand(gf, cp);
     }
     ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
     cb(slots, "ffn_moe_slots", il);

@@ -3818,7 +3818,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     // kimi-k3-spark patch 0003: with an expert store the records are read into pinned staging and uploaded from there
-    if (lctx->moe_cache && lctx->moe_cache->fill_prefill(backend, src, dst, ids, st.used)) {
+    if (lctx->moe_cache && lctx->moe_cache->fill_prefill(backend, src, dst, ids, st.used, node->src[1], st.ids_data.data())) {
         return true;
     }
 
