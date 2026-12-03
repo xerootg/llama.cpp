@@ -113,8 +113,20 @@ public:
     // The cache lives in host RAM and is filled from the store with O_DIRECT reads; small batches are served
     // through the slot maps (filled from the CPU graph hook), large batches are read into pinned staging
     // and uploaded from there by the scheduler copy callback.
-    bool fill_prefill(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const ggml_tensor * ids, const std::vector<bool> & used);
+    // x: the experts' input of the MUL_MAT_ID (its src1), ids_host: the ids' data on the host in the ids' layout
+    // (both may be nullptr: the staged path then serves every expert locally)
+    bool fill_prefill(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const ggml_tensor * ids, const std::vector<bool> & used,
+                      const ggml_tensor * x = nullptr, const int32_t * ids_host = nullptr);
     void prefill_reset();
+
+    // Remote prefill (LLAMA_EXPERT_STORE_REMOTE_PREFILL=<experts per box per layer>, staged prefill with the remote
+    // tier): whole experts of a prompt batch are computed by the boxes that hold them, rows for every token that
+    // routed to them, while the Spark reads and uploads the rest. The graph merges the rows into the experts' output
+    // with a set_rows: kind 8 the rows (F32 [n_out, n_expert_used*n_tokens] on the device), kind 9 their merge
+    // positions (I32 [n_expert_used*n_tokens]; a row that is not remote points at the scratch row n_expert_used*n_tokens
+    // the graph pads the output with). nullptr when the path does not apply to (il, n_tokens); calling it arms the
+    // layer for that batch width.
+    ggml_tensor * get_prefill_remote(int32_t il, int64_t n_tokens, int kind) const;
 
     struct impl; // named outside the class by llama_moe_cache_make_room (patch 0045)
 
