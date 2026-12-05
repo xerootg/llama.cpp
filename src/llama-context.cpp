@@ -2102,6 +2102,9 @@ void llama_context::pp_pend_reset() {
 }
 
 void llama_context::pp_swap() {
+    if (moe_cache) {
+        pp_alt.moe_wiring = moe_cache->prefill_remote_wiring_exchange(std::move(pp_alt.moe_wiring));
+    }
     std::swap(sched, pp_alt.sched);
     std::swap(gf_res_prev, pp_alt.gf_res_prev);
     std::swap(gf_res_prev_active, pp_alt.gf_res_prev_active);
@@ -3357,7 +3360,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     // kimi-k3-spark patch 0003: with an expert store the records are read into pinned staging and uploaded from there
-    if (lctx->moe_cache && lctx->moe_cache->fill_prefill(backend, src, dst, ids, st.used)) {
+    if (lctx->moe_cache && lctx->moe_cache->fill_prefill(backend, src, dst, ids, st.used, node->src[1], st.ids_data.data())) {
         return true;
     }
 
