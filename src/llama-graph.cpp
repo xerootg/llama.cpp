@@ -2603,7 +2603,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the split GEMV needs the expert lists to be plain slots: no per-expert bias and no weighting before the matmul
     moe_split_allowed = !weight_before_ffn && up_exps_b == nullptr && gate_exps_b == nullptr && gate_up_exps_b == nullptr && down_exps_b == nullptr;
     moe_split_input = cur;
-    const bool plain_experts = moe_split_allowed; // the expert rows are the matmuls' output as is (remote prefill merges rows)
+    // remote prefill merges expert rows a box computed from the base records: the rows must be the matmuls' output as
+    // is, with no adapter on the expert weights (build_lora_mm_id would add what the box does not have)
+    const bool plain_experts = moe_split_allowed && (loras == nullptr || loras->empty());
     ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
     ggml_tensor * split_late  = moe_split_late;
     ggml_tensor * split_merge = moe_split_merge;
@@ -2828,7 +2830,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // remote prefill (LLAMA_EXPERT_STORE_REMOTE_PREFILL, staged prefill of a prompt batch): the boxes compute whole
         // experts of the layer; the copy hook settles which before the matmuls run and leaves their rows in the device
         // rows with merge positions, every other position pointing at the scratch row the pad adds. The replaced
-        // rows are the bits the local kernel computes (one-warp MoE order under GGML_CUDA_BATCH_INVARIANT=1).
+        // rows are the bits the local MMQ kernels compute: the box reproduces their order from the launch shape.
         ggml_tensor * prows = plain_experts && moe_cache != nullptr ? moe_cache->get_prefill_remote(il, n_tokens, 8) : nullptr;
         if (prows != nullptr) {
             ggml_tensor * pmerge = moe_cache->get_prefill_remote(il, n_tokens, 9);

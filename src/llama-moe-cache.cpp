@@ -1113,7 +1113,7 @@ struct remote_client {
     int         trip_after = 8;          // LLAMA_EXPERT_STORE_REMOTE_TRIP: consecutive deadline misses that trip the breaker
     int         trip_ms = 2000;          // LLAMA_EXPERT_STORE_REMOTE_TRIP_MS: how long a tripped box is skipped
     int         n_boxes = 1;             // boxes in all (the trace's SIGUSR1 flag is cleared by the last one)
-    bool        pf_ok = true;            // remote prefill: cleared when the box drops the link on a prompt-batch request
+    std::atomic<bool> pf_ok{true};       // remote prefill: cleared (net thread) when the box drops the link on a prompt-batch request
     int         pf_inflight = 0;         // net thread: prompt-batch requests sent and not yet answered
     int64_t     spin_us = 300;           // LLAMA_EXPERT_STORE_REMOTE_SPIN_US: idle time the net thread spins before it blocks
     int         cpu = -1;                // LLAMA_EXPERT_STORE_REMOTE_CPUS: the net thread's cpu (-1: LLAMA_EXPERT_STORE_CPUS or none)
@@ -1316,9 +1316,9 @@ struct remote_client {
             connected.store(false, std::memory_order_release);
             n_disconnects++;
             LLAMA_LOG_WARN("expert store: remote box %d (%s:%d): %s, reconnecting\n", id, host.c_str(), port, why);
-            if (pf_inflight > 0 && pf_ok) {
+            if (pf_inflight > 0 && pf_ok.load(std::memory_order_relaxed)) {
                 // a server that does not know the prompt-batch request drops the connection on it: stop sending them
-                pf_ok = false;
+                pf_ok.store(false, std::memory_order_release);
                 LLAMA_LOG_WARN("expert store: remote box %d: the link dropped with a prompt-batch request in flight, remote prefill off for this box\n", id);
             }
             pf_inflight = false;
@@ -1358,6 +1358,12 @@ struct remote_client {
             bool broken = false;
             while (next_send < q) {
                 slot & s = slots[next_send % NSLOT];
+                if (s.pf && pf_inflight > 0) {
+                    // one prompt-batch request in flight per box: a box that answers sequentially would block on
+                    // its reply while this thread blocks on the next request's input, and the send timeout would
+                    // drop the link; the reply is drained below first
+                    break;
+                }
                 if (s.state.load(std::memory_order_acquire) == QUEUED) {
                     remote_trace_rec * t = tr(s.tseq);
                     if (t != nullptr) {
@@ -1368,11 +1374,11 @@ struct remote_client {
                     }
                     const size_t hb = s.pf ? sizeof(int32_t)*s.phdr.size() : nd ? sizeof(int32_t)*(4 + 2*KND) : sizeof(int32_t)*(1 + KMAX);
                     const void * hp = s.pf ? (const void *) s.phdr.data() : (const void *) s.hdr;
+                    pf_inflight += s.pf ? 1 : 0; // before the send: a box that closes on the magic fails the send
                     if (!send_all2(fd, hp, hb, s.x.data(), (size_t) (s.pf || nd ? s.ntok : 1)*n_in*sizeof(float))) {
                         broken = true;
                         break;
                     }
-                    pf_inflight += s.pf ? 1 : 0;
                     if (t != nullptr) {
                         t->t_sent = remote_ns();
                     }
@@ -2524,8 +2530,8 @@ struct llama_moe_cache::impl {
     // past that point), placed in the device rows with their merge positions, and an expert whose rows did not all
     // arrive is read and uploaded locally like any other, so the matmul computes it. Everything is settled before the
     // layer's matmuls run: the graph's set_rows (get_prefill_remote) then replaces exactly the remote rows, and the
-    // bits are the ones the local kernel would have computed (the boxes answer in the one-warp MoE kernel order,
-    // which GGML_CUDA_BATCH_INVARIANT=1 uses at every batch width).
+    // bits are the ones the local kernel would have computed: the boxes answer in the order of the MMQ tile kernels
+    // a prompt batch's MUL_MAT_ID runs, from the launch shape the request carries (PF_MAGIC).
     struct prefill_remote {
         int     max_experts = 0;     // LLAMA_EXPERT_STORE_REMOTE_PREFILL
         int     chunk       = 0;     // LLAMA_EXPERT_STORE_REMOTE_PREFILL_CHUNK (0: all of a box's experts in one request)
@@ -3803,7 +3809,7 @@ struct llama_moe_cache::impl {
             pool->prepare_bank(store.n_expert, store.max_record);
             LLAMA_LOG_INFO("prefill bank: %.2f MiB shared landing replaces staging; decode cache budget unchanged\n", landing_bytes/1048576.0);
         }
-        size_t n_tensors_host = 0;
+        size_t n_tensors_host = pr.max_experts > 0 && !remote_box.empty() ? 3 : 0; // remote prefill: input, rows, merge map
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
@@ -6628,6 +6634,12 @@ struct llama_moe_cache::impl {
             n_tokens*n_expert_used > pr.rows_max) {
             return nullptr;
         }
+        // only the two prefill paths write the merge map in their hook: the bank prefill (prefill map lookup) and the
+        // staged prefill (no slot map, the copy callback); an ordinary slot-map batch above 32 tokens stays unmerged
+        const ggml_tensor * sm = get_slot_map(il, n_tokens, n_expert_used);
+        if (prefill_bank ? sm != layers[il].prefill_map : sm != nullptr) {
+            return nullptr;
+        }
         bool has_remote = false;
         for (uint32_t x = 0; x < store.n_expert && !has_remote; ++x) {
             has_remote = remote_box[(size_t) il*store.n_expert + x] != 0;
@@ -6636,6 +6648,8 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         if (n_tokens != pr.ntok_wired) {
+            // the hooks of the batch still running read these: let it finish before the width changes
+            ggml_backend_synchronize(gpu_backend);
             std::fill(pr.wired.begin(), pr.wired.end(), 0);
             pr.ntok_wired = n_tokens;
         }
@@ -6659,7 +6673,7 @@ struct llama_moe_cache::impl {
         if (pr.max_experts <= 0 || pr.rows == nullptr || !remote_on() || il < 0 || il >= (int32_t) pr.wired.size() || !pr.wired[il]) {
             return false;
         }
-        if (n_tok != pr.ntok_wired || n_used != n_expert_used || x == nullptr || ids_host == nullptr) {
+        if (n_tok != pr.ntok_wired || n_used != n_expert_used || ids_host == nullptr) {
             return false;
         }
         const int64_t R = n_tok*n_used;
@@ -6667,10 +6681,13 @@ struct llama_moe_cache::impl {
         std::fill(merge, merge + R, (int32_t) R);
         pr.is_remote.assign(store.n_expert, 0);
         pr.active_il = il; // armed: the all-scratch merge map stands whatever happens below
+        if (x == nullptr) {
+            return true; // the caller has no usable input this layer: everything local, the merge map all scratch
+        }
         pr.usable.assign(remotes.size(), 0);
         bool any = false;
         for (size_t bx = 0; bx < remotes.size(); ++bx) {
-            pr.usable[bx] = remotes[bx]->pf_ok && remotes[bx]->connected.load(std::memory_order_acquire);
+            pr.usable[bx] = remotes[bx]->pf_ok.load(std::memory_order_acquire) && remotes[bx]->connected.load(std::memory_order_acquire);
             any = any || pr.usable[bx];
         }
         if (!any) {
@@ -6907,12 +6924,16 @@ struct llama_moe_cache::impl {
             const auto tp = std::chrono::steady_clock::now();
             // remote prefill: the boxes' requests go out first, so they compute under the local reads
             bool remote = false;
-            if (pr.max_experts > 0 && pr.rows != nullptr && b.il < (int32_t) pr.wired.size() && pr.wired[b.il] && xin != nullptr && ids_host != nullptr &&
-                ids->ne[1] == pr.ntok_wired && xin->type == GGML_TYPE_F32 && ggml_is_contiguous(xin) && xin->ne[0] == pr.n_in && ggml_nelements(xin) == pr.n_in*ids->ne[1]) {
-                pr.x.resize((size_t) ggml_nelements(xin));
-                ggml_backend_tensor_get_async(backend, xin, pr.x.data(), 0, ggml_nbytes(xin));
-                ggml_backend_synchronize(backend);
-                remote = prefill_remote_begin(b.il, ids->ne[1], ids->ne[0], ids_host, ids->nb[1]/sizeof(int32_t), ids->nb[0]/sizeof(int32_t), pr.x.data(), nullptr, n_expert, 0);
+            if (pr.max_experts > 0 && pr.rows != nullptr && b.il < (int32_t) pr.wired.size() && pr.wired[b.il] && ids_host != nullptr && ids->ne[1] == pr.ntok_wired) {
+                // a wired layer always gets its merge map written; the requests need the input as a contiguous F32
+                const float * x = nullptr;
+                if (xin != nullptr && xin->type == GGML_TYPE_F32 && ggml_is_contiguous(xin) && xin->ne[0] == pr.n_in && ggml_nelements(xin) == pr.n_in*ids->ne[1]) {
+                    pr.x.resize((size_t) ggml_nelements(xin));
+                    ggml_backend_tensor_get_async(backend, xin, pr.x.data(), 0, ggml_nbytes(xin));
+                    ggml_backend_synchronize(backend);
+                    x = pr.x.data();
+                }
+                remote = prefill_remote_begin(b.il, ids->ne[1], ids->ne[0], ids_host, ids->nb[1]/sizeof(int32_t), ids->nb[0]/sizeof(int32_t), x, nullptr, n_expert, 0);
             }
             jobs.clear();
             for (int64_t x = 0; x < n_expert; ++x) {
