@@ -262,6 +262,7 @@ private:
         ggml_backend_sched_ptr sched;
         std::array<llm_graph_result_ptr, 2> gf_res_prev;
         llm_graph_result * gf_res_prev_active = nullptr;
+        std::vector<int64_t> moe_wiring; // the parked remote-prefill wiring of the other side (llama_moe_cache)
     } pp_alt;
     int  pp_slice_layers = 0;     // LLAMA_PREFILL_SLICE_LAYERS (0: off)
     uint32_t reserve_cap_pp = 0;    // patch 0062: KV cells the prompt graph is reserved for (0 = full depth)

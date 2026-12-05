@@ -6625,8 +6625,8 @@ struct llama_moe_cache::impl {
     // once per MoE layer per graph build. A value that changes waits for the GPU first: the hooks of the batch still
     // running read the old one.
     void prefill_remote_arm(int32_t il, int64_t n_tokens, int64_t n_used, bool on) {
-        if (pr.rows == nullptr || il < 0 || il >= (int32_t) pr.wired.size()) {
-            return;
+        if (pr.rows == nullptr || il < 0 || il >= (int32_t) pr.wired.size() || n_tokens <= 32) {
+            return; // a decode-width graph (an interleaved step between a prompt's pieces) leaves the wiring alone
         }
         const int64_t v = on ? pr.wire_word(n_tokens, n_used) : 0;
         if (pr.wired[il].load(std::memory_order_acquire) == v) {
@@ -6636,6 +6636,23 @@ struct llama_moe_cache::impl {
             ggml_backend_synchronize(gpu_backend);
         }
         pr.wired[il].store(v, std::memory_order_release);
+    }
+
+    // prompt in pieces: the wiring belongs to the prompt graph; a step interleaved between its pieces may build other
+    // graphs, so the context parks the prompt's wiring while they run and restores it before the next piece
+    std::vector<int64_t> prefill_remote_wiring_exchange(std::vector<int64_t> v) {
+        std::vector<int64_t> cur(pr.wired.size());
+        if (pr.rows == nullptr) {
+            return cur;
+        }
+        if (gpu_backend != nullptr) {
+            ggml_backend_synchronize(gpu_backend); // the hooks of the graph still running read the wiring
+        }
+        for (size_t i = 0; i < pr.wired.size(); ++i) {
+            cur[i] = pr.wired[i].load(std::memory_order_acquire);
+            pr.wired[i].store(i < v.size() ? v[i] : 0, std::memory_order_release);
+        }
+        return cur;
     }
 
     // remote prefill, before the local reads of layer il: pick the experts the boxes compute (the selected experts a
@@ -7338,6 +7355,10 @@ ggml_tensor * llama_moe_cache::get_prefill_remote(int32_t il, int64_t n_tokens, 
 
 void llama_moe_cache::prefill_remote_arm(int32_t il, int64_t n_tokens, int64_t n_used, bool on) const {
     pimpl->prefill_remote_arm(il, n_tokens, n_used, on);
+}
+
+std::vector<int64_t> llama_moe_cache::prefill_remote_wiring_exchange(std::vector<int64_t> v) {
+    return pimpl->prefill_remote_wiring_exchange(std::move(v));
 }
 
 void llama_moe_cache::prefill_reset() {
