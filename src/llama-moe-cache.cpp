@@ -4878,7 +4878,11 @@ struct llama_moe_cache::impl {
                 continue;
             }
             if (remote && pr.is_remote[x]) {
-                map[x] = g.n_slots; // the zero record: its rows come from the box (see prefill_remote_resolve)
+                // its own landing slot, not read: the rows come from the box (prefill_remote_resolve). Every remote
+                // expert on the one zero-record slot piled hundreds of tokens onto a single expert index, which the
+                // MMQ tile kernels did not survive (illegal address); a stale landing slot computes finite noise the
+                // merge replaces, at the cost of an expert's worth of matmul
+                map[x] = g.n_slots + 1 + x;
                 continue;
             }
             const int32_t resident = g.lru.slot_map[il][x];
@@ -4901,7 +4905,7 @@ struct llama_moe_cache::impl {
             prefill_remote_resolve(il, g.record_size);
             pr.late_jobs.clear();
             for (const int32_t x : pr.late) {
-                map[x] = g.n_slots + 1 + x;
+                GGML_ASSERT(map[x] == g.n_slots + 1 + x);
                 pr.late_jobs.push_back({ (char *) g.region + (size_t) map[x]*g.slot_stride, g.record_size, (off_t) e->offset(x) });
             }
             if (!pr.late_jobs.empty() && !pool->run(store.fd, pr.late_jobs, true)) {
