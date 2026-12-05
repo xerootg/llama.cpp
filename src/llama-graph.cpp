@@ -2328,10 +2328,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // remote prefill merges expert rows a box computed from the base records: the rows must be the matmuls' output as
     // is, with no adapter, per-expert scale or Hadamard transform on the expert weights (build_lora_mm_id would apply
     // what the box does not have) and no norm after the experts (run_experts applies post_exp_norm locally only)
+    // The box computes the one configuration the prompt-batch protocol (0x4E470000) defines: separate gate and up
+    // K-quant experts (Q4_K/Q5_K/Q6_K), SiLU-gated GLU as ggml_swiglu_clamp with limit 10, K-quant down; everything
+    // else stays local.
     bool plain_experts = moe_split_allowed && (loras == nullptr || loras->empty()) && post_exp_norm == nullptr &&
-        up_exps_s == nullptr && gate_exps_s == nullptr && down_exps_s == nullptr; // the fused gate_up path uses up_exps_s
-    for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
-        if (w != nullptr && hdmd != nullptr && hdmd->rot.count(w) != 0) {
+        up_exps_s == nullptr && gate_exps_s == nullptr && down_exps_s == nullptr && // the fused gate_up path uses up_exps_s
+        type_op == LLM_FFN_SILU && gate_exps != nullptr && gate_up_exps == nullptr && il >= 0 &&
+        fabsf(hparams.swiglu_clamp_exp[il] - 10.0f) < 1e-6f &&
+        (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4);
+    for (ggml_tensor * w : { up_exps, gate_exps, down_exps }) {
+        if (w != nullptr && (hdmd != nullptr && hdmd->rot.count(w) != 0)) {
+            plain_experts = false;
+        }
+        if (w != nullptr && w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_Q6_K) {
             plain_experts = false;
         }
     }

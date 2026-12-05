@@ -4221,6 +4221,14 @@ struct llama_moe_cache::impl {
                             pr.max_experts = 0;
                         }
                     }
+                    // the box reproduces the MMQ launch the request describes; an override of the tiling rule
+                    // (patch 0043) or of the activation precision changes the local bits without a word on the wire
+                    for (const char * knob : { "GGML_CUDA_MMQ_ID_TILING", "GGML_CUDA_MMQ_PREC" }) {
+                        if (getenv(knob) != nullptr && getenv(knob)[0] != 0) {
+                            LLAMA_LOG_WARN("%s: expert store: %s is set, which changes the prompt matmuls' bits: remote prefill off\n", __func__, knob);
+                            pr.max_experts = 0;
+                        }
+                    }
                 }
                 if (pr.rows != nullptr && pr.max_experts > 0) {
                     memset(pr.xh->data, 0, ggml_nbytes(pr.xh));
