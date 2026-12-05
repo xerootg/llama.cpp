@@ -6642,6 +6642,9 @@ struct llama_moe_cache::impl {
         }
         pr.usable.assign(remotes.size(), 0);
         bool any = false;
+        if (remote_shadow) {
+            return true; // shadow mode promises every expert is read locally: no prompt-batch requests
+        }
         for (size_t bx = 0; bx < remotes.size(); ++bx) {
             pr.usable[bx] = remotes[bx]->pf_ok.load(std::memory_order_acquire) && remotes[bx]->connected.load(std::memory_order_acquire);
             any = any || pr.usable[bx];
@@ -6880,6 +6883,7 @@ struct llama_moe_cache::impl {
             const auto tp = std::chrono::steady_clock::now();
             // remote prefill: the boxes' requests go out first, so they compute under the local reads
             bool remote = false;
+            pr.active_il = -1; // a fresh staged fill: nothing of the previous layer's remote state applies to it
             if (pr.max_experts > 0 && pr.rows != nullptr && b.il < (int32_t) pr.wired.size() && ids_host != nullptr &&
                 pr.wired[b.il].load(std::memory_order_acquire) == pr.wire_word(ids->ne[1], ids->ne[0])) {
                 // a wired layer always gets its merge map written; the requests need the input as a contiguous F32
