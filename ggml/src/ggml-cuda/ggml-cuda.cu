@@ -6588,6 +6588,20 @@ static bool ggml_cuda_fuse_gdn_state_enabled() {
     return enabled;
 }
 
+// The GET_ROWS a GATED_DELTA_NET takes its input state from (the gather, or a view of it at offset 0), or nullptr.
+// Structural only: graph_optimize uses it before allocation and must give every ubatch size the same topology.
+static const ggml_tensor * ggml_cuda_gdn_state_gather(const ggml_tensor * gdn) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || gdn->src[5] == nullptr) {
+        return nullptr;
+    }
+    const ggml_tensor * st = gdn->src[5];
+    const ggml_tensor * gr = st->view_src ? st->view_src : st;
+    if (gr->op != GGML_OP_GET_ROWS || (st->view_src && st->view_offs != 0)) {
+        return nullptr;
+    }
+    return gr;
+}
+
 static int ggml_cuda_try_gdn_cache_fusion(
         const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy);
 
@@ -6616,21 +6630,17 @@ static void ggml_cuda_plan_gdn_state(ggml_backend_cuda_context * ctx, const ggml
                 !ggml_is_contiguous(st) || ggml_nelements(st) != D * n_seqs) {
             continue;
         }
-        const ggml_tensor * gr = st->view_src ? st->view_src : st;
-        if (gr->op != GGML_OP_GET_ROWS || (st->view_src && st->view_offs != 0) || idx_of.find(gr) == idx_of.end()) {
+        const ggml_tensor * gr = ggml_cuda_gdn_state_gather(gdn);
+        if (gr == nullptr || idx_of.find(gr) == idx_of.end()) {
             continue;
         }
         const ggml_tensor * table = gr->src[0];
         const ggml_tensor * ids   = gr->src[1];
-        // kimi-k3-spark patch 0052 kept the fusion to a single-sequence recurrent cache (--parallel 1): with several
-        // slots the fused read faulted (illegal address) on the first one-sequence decode after another slot
-        // finished (window ek, 2026-11-08). Patch 0080 (2026-11-27, window kw4): the fault does not reproduce on
-        // the stack through 0079, neither in the ek configuration (--parallel 2, 128k, elastic KV off) nor in the
-        // production one (five slots), with the ids and pointers of the lookups dispatched eagerly checked
-        // (GGML_CUDA_GDN_STATE_CHECK=1 below: outside stream capture only; replayed graphs are not checked).
-        // GGML_CUDA_FUSE_GDN_STATE_MULTI=1 lifts the one-row guard for a deployment that has run that check (the
-        // Spark); the default keeps it, so the GH200 and anything else on this image behave as before.
-        // Single stream +1.5 % (the 4 MiB state gather per KDA layer is gone), bytes identical.
+        // GGML_CUDA_FUSE_GDN_STATE_MULTI=1 lifts the one-row guard (patches 0052, 0080). The multi-slot fault
+        // (illegal address in the fused GDN) was the ids lifetime: the GDN reads the gather's ids when it runs, but
+        // ggml-alloc freed them after the skipped GET_ROWS (the last recurrent layer's gather is their last reader),
+        // so a node in between could take their memory. graph_optimize now keeps them until the GDN.
+        // The default stays off. Single stream +1.5 % (no 4 MiB state gather per KDA layer), bytes identical.
         static const bool multi = ggml_cuda_env_flag("GGML_CUDA_FUSE_GDN_STATE_MULTI");
         if (!multi && ggml_nrows(table) != 1) {
             continue;
@@ -6659,18 +6669,28 @@ static void ggml_cuda_plan_gdn_state(ggml_backend_cuda_context * ctx, const ggml
                 }
             }
         }
-        // nothing between the gather and the GDN may write the table rows
+        // nothing between the gather and the GDN may write the table rows, and nothing up to the GDN (its dst
+        // included) may be placed on the ids (graph_optimize keeps them alive; this covers callers without it)
         const char * t0 = (const char *) table->data;
         const char * t1 = t0 + ggml_nbytes(table);
-        for (int j = idx_of[gr] + 1; j < i && ok; ++j) {
+        const char * d0 = (const char *) ids->data;
+        const char * d1 = d0 + ggml_nbytes(ids);
+        for (int j = idx_of[gr] + 1; j <= i && ok; ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
             if (ggml_cuda_is_view_or_noop(n) || !n->data) {
                 continue;
             }
             const char * b0 = (const char *) n->data;
             const char * b1 = b0 + ggml_nbytes(n);
-            if (b0 < t1 && t0 < b1) {
+            if (j < i && b0 < t1 && t0 < b1) {
                 ok = false;
+            }
+            if (b0 < d1 && d0 < b1) {
+                ok = false;
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true)) {
+                    GGML_LOG_WARN("%s: the state ids of %s overlap %s; gathering instead\n", __func__, gdn->name, n->name);
+                }
             }
         }
         if (ok) {
@@ -7447,6 +7467,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                             i += ops.size() - 1;
                         }
                     }
+                }
+            }
+        }
+
+        // GGML_CUDA_FUSE_GDN_STATE: the fused GDN reads the gather's table and ids when it runs and the GET_ROWS is
+        // skipped, so keep both allocated until the GDN (a superset of what ggml_cuda_plan_gdn_state fuses)
+        if (ggml_cuda_fuse_gdn_state_enabled() && !ggml_cuda_fusion_class_disabled(ggml_cuda_fusion_class::gdn_cache)) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const ggml_tensor * gr = ggml_cuda_gdn_state_gather(cgraph->nodes[i]);
+                if (gr != nullptr) {
+                    params->add_alloc_dep(params->user_data, gr->src[0], cgraph->nodes[i]);
+                    params->add_alloc_dep(params->user_data, gr->src[1], cgraph->nodes[i]);
                 }
             }
         }
