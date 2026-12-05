@@ -1029,8 +1029,8 @@ struct remote_client {
     static constexpr uint32_t ND_MAGIC_MOE = 0x4E450000u;
     // remote prefill: the prompt-batch request in the order of the MMQ tile kernels a prompt batch's MUL_MAT_ID runs,
     // int32 { 0x4E470000, npairs, ntok, seq, layer, T, nch, 0 } + int32 (gid, tok, z, rank) x npairs + ntok inputs
-    // of n_in f32: T is the launch's token count (the ubatch), nch its expert channels (src0->ne[2]), z the expert's
-    // channel and rank the token's rank among the expert's tokens in token order (the box derives the tile from them).
+    // of n_in f32: T is the launch's token count (the ubatch), nch its expert channels (the prefill map's length with
+    // the bank, n_expert staged), z the expert's channel (its index in that numbering) and rank the token's rank among the expert's tokens in token order (the box derives the tile from them).
     // The reply is npairs rows of n_out f32 in pair order, streamed per expert group. Pairs are grouped by gid,
     // gids ascending. (0x4E460000, the same without T, nch, z, rank, answers in the one-warp MoE order: decode's.)
     static constexpr uint32_t PF_MAGIC = 0x4E470000u;
@@ -4810,10 +4810,11 @@ struct llama_moe_cache::impl {
         std::fill(map, map + store.n_expert, g.n_slots);
         // remote prefill: the misses a box holds are posted first and computed there under the landing reads; their
         // slot is the zero record (replaced by the merge), or the landing slot if the rows do not arrive
-        const ggml_tensor * pfv = l.experts.empty() ? nullptr : bindings.at(l.experts[0]).cached_prefill; // the matmul's src0
-        const bool remote = n % n_expert_used == 0 && pr.max_experts > 0 && pr.rows != nullptr && pfv != nullptr &&
+        // the MMQ launch of a bank prefill numbers its channels by the prefill map (n_expert of them, channel = expert
+        // index); the landing slot only selects the weights (ggml_cuda_mul_mat_q, bank_prefill)
+        const bool remote = n % n_expert_used == 0 && pr.max_experts > 0 && pr.rows != nullptr &&
             prefill_remote_begin(il, (int64_t) (n/n_expert_used), n_expert_used, selected, (size_t) n_expert_used, 1, (const float *) pr.xh->data, g.lru.slot_map[il],
-                                 pfv->ne[2], g.n_slots + 1);
+                                 l.prefill_map->ne[1], 0);
         bank_jobs.clear();
         size_t hits = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -6590,7 +6591,7 @@ struct llama_moe_cache::impl {
     // usable box holds; with a resident map, the misses only) and post the requests. ids_host: the n_tok*n_used ids
     // with strides s1 (token) and s0 (position); x: the batch's expert input on the host. True when the layer is
     // armed, which means the merge map is written at resolve even when nothing went remote.
-    // nch: the expert channels of the layer's MUL_MAT_ID (src0->ne[2]), z_base: expert x computes in channel z_base + x
+    // nch: the expert channels of the layer's MMQ launch, z_base: expert x computes in channel z_base + x
     bool prefill_remote_begin(int32_t il, int64_t n_tok, int64_t n_used, const int32_t * ids_host, size_t s1, size_t s0, const float * x, const int32_t * resident, int64_t nch, int32_t z_base) {
         pr.active_il = -1;
         pr.reqs.clear();
