@@ -1200,6 +1200,7 @@ struct llm_graph_context {
     mutable ggml_tensor * moe_split_pf    = nullptr;
     mutable bool          moe_split_bank  = false; // build_lora_mm_id: index the bank with the zero record included
     mutable bool          moe_split_allowed = false; // set by build_moe_ffn around build_moe_cache_slots
+    mutable bool          moe_plain_experts = false; // same: the expert rows are the matmuls' output as is (remote prefill)
     // remote experts (LLAMA_EXPERT_STORE_REMOTE, see llama_moe_cache::get_split_map kinds 6-9): the experts' input,
     // set by build_moe_ffn for build_moe_cache_slots, and the remote rows + their merge positions it leaves back
     mutable ggml_tensor * moe_split_input  = nullptr;

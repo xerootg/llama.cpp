@@ -122,11 +122,14 @@ public:
     // Remote prefill (LLAMA_EXPERT_STORE_REMOTE_PREFILL=<experts per box per layer>, staged prefill with the remote
     // tier): whole experts of a prompt batch are computed by the boxes that hold them, rows for every token that
     // routed to them, while the Spark reads and uploads the rest. The graph merges the rows into the experts' output
-    // with a set_rows: kind 8 the rows (F32 [n_out, n_expert_used*n_tokens] on the device), kind 9 their merge
-    // positions (I32 [n_expert_used*n_tokens]; a row that is not remote points at the scratch row n_expert_used*n_tokens
-    // the graph pads the output with). nullptr when the path does not apply to (il, n_tokens); calling it arms the
-    // layer for that batch width.
-    ggml_tensor * get_prefill_remote(int32_t il, int64_t n_tokens, int kind) const;
+    // with a set_rows: kind 7 the experts' input the graph copies before the bank lookup, kind 8 the rows (F32
+    // [n_out, n_used*n_tokens], host memory the GPU reads in place), kind 9 their merge positions (I32 [n_used*n_tokens];
+    // a row that is not remote points at the scratch row n_used*n_tokens the graph pads the output with). nullptr when
+    // the path does not apply to (il, n_tokens, n_used). A query: the graph then tells the cache whether it merges
+    // layer il's rows at that shape with prefill_remote_arm (on = the set_rows is in the graph), once per MoE layer per
+    // graph build, so the hooks never post for a graph without the merge.
+    ggml_tensor * get_prefill_remote(int32_t il, int64_t n_tokens, int64_t n_used, int kind) const;
+    void prefill_remote_arm(int32_t il, int64_t n_tokens, int64_t n_used, bool on) const;
 
     struct impl; // named outside the class by llama_moe_cache_make_room (patch 0045)
 
