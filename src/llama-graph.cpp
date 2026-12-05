@@ -2604,9 +2604,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     moe_split_allowed = !weight_before_ffn && up_exps_b == nullptr && gate_exps_b == nullptr && gate_up_exps_b == nullptr && down_exps_b == nullptr;
     moe_split_input = cur;
     // remote prefill merges expert rows a box computed from the base records: the rows must be the matmuls' output as
-    // is, with no adapter on the expert weights (build_lora_mm_id would add what the box does not have) and no norm
-    // after the experts (run_experts applies post_exp_norm to the local rows only)
-    const bool plain_experts = moe_split_allowed && (loras == nullptr || loras->empty()) && post_exp_norm == nullptr;
+    // is, with no adapter, per-expert scale or Hadamard transform on the expert weights (build_lora_mm_id would apply
+    // what the box does not have) and no norm after the experts (run_experts applies post_exp_norm locally only)
+    bool plain_experts = moe_split_allowed && (loras == nullptr || loras->empty()) && post_exp_norm == nullptr;
+    for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+        if (w != nullptr && hdmd != nullptr && hdmd->rot.count(w) != 0) {
+            plain_experts = false;
+        }
+        // per-expert weight or input scales (upstream keeps them beside the weight, see get_weight_scale)
+        if (w != nullptr && (get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr)) {
+            plain_experts = false;
+        }
+    }
     moe_plain_experts = plain_experts;
     ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
     moe_plain_experts = false;
