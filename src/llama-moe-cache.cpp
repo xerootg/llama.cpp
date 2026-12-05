@@ -1314,7 +1314,7 @@ struct remote_client {
                     break;
                 }
                 if (s.state.load(std::memory_order_acquire) == QUEUED) {
-                    remote_trace_rec * t = tr(s.tseq);
+                    remote_trace_rec * t = s.pf ? nullptr : tr(s.tseq);
                     if (t != nullptr) {
                         t->t_pick = remote_ns();
                         t->sleeps = sleeps;
@@ -1366,7 +1366,7 @@ struct remote_client {
                     break;
                 }
                 work = true;
-                remote_trace_rec * t = tr(s.tseq);
+                remote_trace_rec * t = s.pf ? nullptr : tr(s.tseq);
                 if (t != nullptr) {
                     const uint64_t now = remote_ns();
                     if (got == 0) {
@@ -2510,6 +2510,7 @@ struct llama_moe_cache::impl {
         struct req {
             remote_client * rc;
             remote_client::slot * s;
+            int64_t token;                       // the slot's tseq at the post: a reused slot (link dropped meanwhile) no longer matches
             int row0, n;                         // rows in the rows tensor, count
             std::vector<int32_t> exps, exp_row0; // experts of the request and the first row of each (exp_row0 has one more)
         };
@@ -4210,7 +4211,18 @@ struct llama_moe_cache::impl {
                 if (getenv("LLAMA_EXPERT_STORE_SPLIT_LATE") != nullptr) {
                     split_late_max = std::min(std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_SPLIT_LATE"))), n_expert_used);
                 }
-                if (pr.rows != nullptr) {
+                if (pr.rows != nullptr && gpu_reg != nullptr) {
+                    // the box reproduces the MMQ tile kernels: a build that forces cuBLAS for the prompt matmuls
+                    // (GGML_CUDA_FORCE_CUBLAS) computes other bits locally, so remote prefill stays off there
+                    auto * get_features = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_get_features");
+                    for (const ggml_backend_feature * f = get_features != nullptr ? get_features(gpu_reg) : nullptr; f != nullptr && f->name != nullptr; ++f) {
+                        if (strcmp(f->name, "FORCE_CUBLAS") == 0) {
+                            LLAMA_LOG_WARN("%s: expert store: this CUDA build forces cuBLAS for the prompt matmuls (FORCE_CUBLAS): remote prefill off, its rows would not be the local bits\n", __func__);
+                            pr.max_experts = 0;
+                        }
+                    }
+                }
+                if (pr.rows != nullptr && pr.max_experts > 0) {
                     memset(pr.xh->data, 0, ggml_nbytes(pr.xh));
                     memset(pr.rows->data, 0, ggml_nbytes(pr.rows));
                     memset(pr.merge->data, 0, ggml_nbytes(pr.merge));
@@ -6709,14 +6721,15 @@ struct llama_moe_cache::impl {
                 if (j == i) {
                     break; // cannot happen: one expert has at most n_tok <= PF_TOK_MAX pairs
                 }
-                remote_client::slot * s = rc.next_free();
+                remote_client::slot * s = rc.pf_ok.load(std::memory_order_acquire) && rc.connected.load(std::memory_order_acquire) ? rc.next_free() : nullptr;
                 if (s == nullptr) {
-                    rc.n_unsent++;
+                    rc.n_unsent++; // no slot, or the link dropped under us: the rest of this box's experts stay local
                     break;
                 }
                 prefill_remote::req r;
                 r.rc = &rc;
                 r.s = s;
+                r.token = (int64_t) rc.n_posts;
                 r.row0 = row0;
                 r.n = npairs;
                 s->pf = true;
@@ -6755,7 +6768,7 @@ struct llama_moe_cache::impl {
                 s->phdr[7] = 0;
                 s->k = npairs;
                 s->ntok = nt;
-                s->tseq = -1;
+                s->tseq = (int64_t) rc.n_posts; // the request's token (no trace record: pf requests are not traced)
                 rc.post(s);
                 rc.n_posts++;
                 rc.n_rows += npairs;
@@ -6786,6 +6799,18 @@ struct llama_moe_cache::impl {
         for (prefill_remote::req & r : pr.reqs) {
             remote_client & rc = *r.rc;
             remote_client::slot * s = r.s;
+            if (s->tseq != r.token) {
+                // the link dropped and the slot went to a later request: nothing of this one survives
+                for (const int32_t ex : r.exps) {
+                    pr.is_remote[ex] = 0;
+                    pr.late.push_back(ex);
+                }
+                pr.n_experts_late += r.exps.size();
+                pr.n_rows_late += r.n;
+                rc.n_late++;
+                rc.n_late_rows += r.n;
+                continue;
+            }
             int st = s->state.load(std::memory_order_acquire);
             while (st != remote_client::DONE && st != remote_client::FREE && std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
