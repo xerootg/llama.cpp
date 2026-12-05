@@ -2487,9 +2487,13 @@ struct llama_moe_cache::impl {
         int     wait_ms     = 2000;  // LLAMA_EXPERT_STORE_REMOTE_PREFILL_WAIT_MS
         int     rows_max    = 16384; // LLAMA_EXPERT_STORE_REMOTE_PREFILL_ROWS: capacity of the rows (pairs of a batch)
         int64_t n_in = 0, n_out = 0;
-        int64_t ntok_wired = 0;      // the batch width the graph wired the merge for
         int32_t active_il = -1;      // the layer whose remote experts are pending (begin .. resolve), -1 none
-        std::vector<uint8_t> wired;  // per layer: the graph merges rows of this layer at ntok_wired
+        // per layer: the batch width and experts per token the current graph merges rows for (ntok << 32 | n_used),
+        // 0 when the layer's graph has no merge. Written by prefill_remote_arm at graph build (after the GPU is
+        // synchronized when a value changes, so the hooks of the batch still running never see the next graph's
+        // wiring), read by the hooks.
+        std::vector<std::atomic<int64_t>> wired;
+        static int64_t wire_word(int64_t ntok, int64_t n_used) { return (ntok << 32) | n_used; }
         // host memory the GPU reads in place (the slot maps' buffer): the graph copies the experts' input into xh
         // before the bank lookup (bank prefill; the staged prefill reads it off the device in its hook instead), the
         // hook writes the rows and their merge positions before the matmuls run
@@ -4032,7 +4036,7 @@ struct llama_moe_cache::impl {
                             for (ggml_tensor * t : { pr.xh, pr.rows, pr.merge }) {
                                 buf_host_size += GGML_PAD(ggml_nbytes(t), alignment_host);
                             }
-                            pr.wired.assign(layers.size(), 0);
+                            pr.wired = std::vector<std::atomic<int64_t>>(layers.size());
                         }
                         remote_rows_max = getenv("LLAMA_EXPERT_STORE_REMOTE_ROWS") != nullptr ?
                             std::min(std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_REMOTE_ROWS"))), std::min(n_expert_used, (int32_t) remote_client::KMAX)) :
@@ -4818,8 +4822,10 @@ struct llama_moe_cache::impl {
         // slot is the zero record (replaced by the merge), or the landing slot if the rows do not arrive
         // the MMQ launch of a bank prefill numbers its channels by the prefill map (n_expert of them, channel = expert
         // index); the landing slot only selects the weights (ggml_cuda_mul_mat_q, bank_prefill)
-        const bool remote = n % n_expert_used == 0 && pr.max_experts > 0 && pr.rows != nullptr &&
-            prefill_remote_begin(il, (int64_t) (n/n_expert_used), n_expert_used, selected, (size_t) n_expert_used, 1, (const float *) pr.xh->data, g.lru.slot_map[il],
+        const int64_t wire = pr.rows != nullptr && il < (int32_t) pr.wired.size() ? pr.wired[il].load(std::memory_order_acquire) : 0;
+        const int64_t w_used = wire & 0xffffffff, w_tok = wire >> 32;
+        const bool remote = wire != 0 && pr.max_experts > 0 && w_used > 0 && n % w_used == 0 && (int64_t) (n/w_used) == w_tok &&
+            prefill_remote_begin(il, w_tok, w_used, selected, (size_t) w_used, 1, (const float *) pr.xh->data, g.lru.slot_map[il],
                                  l.prefill_map->ne[1], 0);
         bank_jobs.clear();
         size_t hits = 0;
@@ -6566,16 +6572,17 @@ struct llama_moe_cache::impl {
     // large batch: the scheduler offloads the matmul and asks for a copy of w's used experts; read them from the
     // store into the staging (once per layer and ids) and upload this tensor's part of every record
     // remote prefill: kind 7 the experts' input (the graph copies it there before the bank lookup), 8 the rows, 9 the
-    // merge positions the graph merges for layer il at n_tokens; the layer is armed for that width on the way
-    ggml_tensor * get_prefill_remote(int32_t il, int64_t n_tokens, int kind) {
+    // merge positions, when the path applies to layer il at n_tokens tokens of n_used experts; a query only, the graph
+    // arms the layer with prefill_remote_arm once it has decided whether it merges
+    ggml_tensor * get_prefill_remote(int32_t il, int64_t n_tokens, int64_t n_used, int kind) const {
         if (pr.max_experts <= 0 || pr.rows == nullptr || !remote_on() || remote_box.empty() ||
             il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || n_tokens <= 32 || n_tokens > remote_client::PF_TOK_MAX ||
-            n_tokens*n_expert_used > pr.rows_max) {
+            n_used < 1 || n_used > n_expert_used || n_tokens*n_used > pr.rows_max) {
             return nullptr;
         }
         // only the two prefill paths write the merge map in their hook: the bank prefill (prefill map lookup) and the
         // staged prefill (no slot map, the copy callback); an ordinary slot-map batch above 32 tokens stays unmerged
-        const ggml_tensor * sm = get_slot_map(il, n_tokens, n_expert_used);
+        const ggml_tensor * sm = get_slot_map(il, n_tokens, n_used);
         if (prefill_bank ? sm != layers[il].prefill_map : sm != nullptr) {
             return nullptr;
         }
@@ -6586,19 +6593,29 @@ struct llama_moe_cache::impl {
         if (!has_remote) {
             return nullptr;
         }
-        if (n_tokens != pr.ntok_wired) {
-            // the hooks of the batch still running read these: let it finish before the width changes
-            ggml_backend_synchronize(gpu_backend);
-            std::fill(pr.wired.begin(), pr.wired.end(), 0);
-            pr.ntok_wired = n_tokens;
-        }
-        pr.wired[il] = 1;
         switch (kind) {
             case 7: return pr.xh;
             case 8: return pr.rows;
             case 9: return pr.merge;
             default: return nullptr;
         }
+    }
+
+    // the graph of layer il merges remote rows for n_tokens tokens of n_used experts (on), or does not (off): called
+    // once per MoE layer per graph build. A value that changes waits for the GPU first: the hooks of the batch still
+    // running read the old one.
+    void prefill_remote_arm(int32_t il, int64_t n_tokens, int64_t n_used, bool on) {
+        if (pr.rows == nullptr || il < 0 || il >= (int32_t) pr.wired.size()) {
+            return;
+        }
+        const int64_t v = on ? pr.wire_word(n_tokens, n_used) : 0;
+        if (pr.wired[il].load(std::memory_order_acquire) == v) {
+            return;
+        }
+        if (gpu_backend != nullptr) {
+            ggml_backend_synchronize(gpu_backend);
+        }
+        pr.wired[il].store(v, std::memory_order_release);
     }
 
     // remote prefill, before the local reads of layer il: pick the experts the boxes compute (the selected experts a
@@ -6609,10 +6626,10 @@ struct llama_moe_cache::impl {
     bool prefill_remote_begin(int32_t il, int64_t n_tok, int64_t n_used, const int32_t * ids_host, size_t s1, size_t s0, const float * x, const int32_t * resident, int64_t nch, int32_t z_base) {
         pr.active_il = -1;
         pr.reqs.clear();
-        if (pr.max_experts <= 0 || pr.rows == nullptr || !remote_on() || il < 0 || il >= (int32_t) pr.wired.size() || !pr.wired[il]) {
+        if (pr.max_experts <= 0 || pr.rows == nullptr || !remote_on() || il < 0 || il >= (int32_t) pr.wired.size() || ids_host == nullptr) {
             return false;
         }
-        if (n_tok != pr.ntok_wired || n_used != n_expert_used || ids_host == nullptr) {
+        if (pr.wired[il].load(std::memory_order_acquire) != pr.wire_word(n_tok, n_used) || n_used < 1 || n_used > n_expert_used) {
             return false;
         }
         const int64_t R = n_tok*n_used;
@@ -6863,7 +6880,8 @@ struct llama_moe_cache::impl {
             const auto tp = std::chrono::steady_clock::now();
             // remote prefill: the boxes' requests go out first, so they compute under the local reads
             bool remote = false;
-            if (pr.max_experts > 0 && pr.rows != nullptr && b.il < (int32_t) pr.wired.size() && pr.wired[b.il] && ids_host != nullptr && ids->ne[1] == pr.ntok_wired) {
+            if (pr.max_experts > 0 && pr.rows != nullptr && b.il < (int32_t) pr.wired.size() && ids_host != nullptr &&
+                pr.wired[b.il].load(std::memory_order_acquire) == pr.wire_word(ids->ne[1], ids->ne[0])) {
                 // a wired layer always gets its merge map written; the requests need the input as a contiguous F32
                 const float * x = nullptr;
                 if (xin != nullptr && xin->type == GGML_TYPE_F32 && ggml_is_contiguous(xin) && xin->ne[0] == pr.n_in && ggml_nelements(xin) == pr.n_in*ids->ne[1]) {
@@ -6950,13 +6968,18 @@ struct llama_moe_cache::impl {
         if (prefill_timing && pf_layers) {
             LLAMA_LOG_INFO("prefill pass: mode %s layers %zu plan %.3f ms read %.3f ms copy 0 ms upload %.3f ms bytes %zu MUL_MAT_ID %.3f ms\n", prefill_bank ? "bank" : "staged", pf_layers, pf_plan_ms, pf_read_ms, pf_upload_ms, pf_bytes, mmid_ms);
         }
-        if (prefill_timing && pr.n_layers) {
-            LLAMA_LOG_INFO("remote prefill pass: layers %zu requests %zu experts %zu rows %zu late experts %zu rows %zu bytes not read %zu post %.3f ms wait %.3f ms\n",
-                pr.n_layers, pr.n_reqs, pr.n_experts, pr.n_rows, pr.n_experts_late, pr.n_rows_late, pr.bytes_saved, pr.post_ms_sum, pr.wait_ms_sum);
+        {
+            // the bank hook of the previous batch may still be in a fill (it holds the lock): the pass counters are
+            // read and cleared under it, and active_il is left alone (begin sets it, resolve of the same hook call
+            // reads it)
+            std::lock_guard<std::recursive_mutex> lock(lru_mutex);
+            if (prefill_timing && pr.n_layers) {
+                LLAMA_LOG_INFO("remote prefill pass: layers %zu requests %zu experts %zu rows %zu late experts %zu rows %zu bytes not read %zu post %.3f ms wait %.3f ms\n",
+                    pr.n_layers, pr.n_reqs, pr.n_experts, pr.n_rows, pr.n_experts_late, pr.n_rows_late, pr.bytes_saved, pr.post_ms_sum, pr.wait_ms_sum);
+            }
+            pr.n_layers = pr.n_reqs = pr.n_experts = pr.n_rows = pr.n_experts_late = pr.n_rows_late = pr.bytes_saved = 0;
+            pr.post_ms_sum = pr.wait_ms_sum = 0;
         }
-        pr.n_layers = pr.n_reqs = pr.n_experts = pr.n_rows = pr.n_experts_late = pr.n_rows_late = pr.bytes_saved = 0;
-        pr.post_ms_sum = pr.wait_ms_sum = 0;
-        pr.active_il = -1;
         pf_layers = pf_bytes = 0;
         pf_plan_ms = pf_read_ms = pf_upload_ms = 0;
         prefill.il  = -1;
@@ -7272,8 +7295,12 @@ bool llama_moe_cache::fill_prefill(ggml_backend_t backend, const ggml_tensor * w
     return pimpl->fill_prefill(backend, w, dst, ids, used, x, ids_host);
 }
 
-ggml_tensor * llama_moe_cache::get_prefill_remote(int32_t il, int64_t n_tokens, int kind) const {
-    return pimpl->get_prefill_remote(il, n_tokens, kind);
+ggml_tensor * llama_moe_cache::get_prefill_remote(int32_t il, int64_t n_tokens, int64_t n_used, int kind) const {
+    return pimpl->get_prefill_remote(il, n_tokens, n_used, kind);
+}
+
+void llama_moe_cache::prefill_remote_arm(int32_t il, int64_t n_tokens, int64_t n_used, bool on) const {
+    pimpl->prefill_remote_arm(il, n_tokens, n_used, on);
 }
 
 void llama_moe_cache::prefill_reset() {
