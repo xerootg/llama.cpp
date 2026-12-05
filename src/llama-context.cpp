@@ -2459,6 +2459,9 @@ void llama_context::pp_pend_reset() {
 }
 
 void llama_context::pp_swap() {
+    if (moe_cache) {
+        pp_alt.moe_wiring = moe_cache->prefill_remote_wiring_exchange(std::move(pp_alt.moe_wiring));
+    }
     std::swap(sched, pp_alt.sched);
     std::swap(gf_res_prev, pp_alt.gf_res_prev);
     std::swap(gf_res_prev_active, pp_alt.gf_res_prev_active);

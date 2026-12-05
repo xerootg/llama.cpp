@@ -130,6 +130,9 @@ public:
     // graph build, so the hooks never post for a graph without the merge.
     ggml_tensor * get_prefill_remote(int32_t il, int64_t n_tokens, int64_t n_used, int kind) const;
     void prefill_remote_arm(int32_t il, int64_t n_tokens, int64_t n_used, bool on) const;
+    // a prompt computed in pieces: the context parks the prompt graph's wiring while interleaved steps run and
+    // restores it before the next piece (the per-layer words, swapped; empty = none)
+    std::vector<int64_t> prefill_remote_wiring_exchange(std::vector<int64_t> v);
 
     struct impl; // named outside the class by llama_moe_cache_make_room (patch 0045)
 
