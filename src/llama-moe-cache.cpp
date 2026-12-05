@@ -1078,10 +1078,14 @@ struct remote_client {
     static constexpr int TND   = 8;
     static constexpr uint32_t ND_MAGIC = 0x4E440000u;
     static constexpr uint32_t ND_MAGIC_MOE = 0x4E450000u;
-    // remote prefill: the prompt-batch request, int32 { 0x4E460000, npairs, ntok, seq, layer, 0 } + int32 (gid, tok)
-    // x npairs + ntok inputs of n_in f32; the reply is npairs rows of n_out f32 in pair order (one-warp MoE kernel
-    // order, as ND_MAGIC_MOE), streamed per expert group. Pairs are grouped by gid, gids ascending.
-    static constexpr uint32_t PF_MAGIC = 0x4E460000u;
+    // remote prefill: the prompt-batch request in the order of the MMQ tile kernels a prompt batch's MUL_MAT_ID runs,
+    // int32 { 0x4E470000, npairs, ntok, seq, layer, T, nch, 0 } + int32 (gid, tok, z, rank) x npairs + ntok inputs
+    // of n_in f32: T is the launch's token count (the ubatch), nch its expert channels (src0->ne[2]), z the expert's
+    // channel and rank the token's rank among the expert's tokens in token order (the box derives the tile from them).
+    // The reply is npairs rows of n_out f32 in pair order, streamed per expert group. Pairs are grouped by gid,
+    // gids ascending. (0x4E460000, the same without T, nch, z, rank, answers in the one-warp MoE order: decode's.)
+    static constexpr uint32_t PF_MAGIC = 0x4E470000u;
+    static constexpr int PF_HDR = 8;
     static constexpr int PF_PAIRS_MAX = 16384;
     static constexpr int PF_TOK_MAX = 2048;
     enum { FREE = 0, QUEUED = 1, SENT = 2, DONE = 3, ABANDONED = 4 };
@@ -1091,7 +1095,7 @@ struct remote_client {
         bool             sent = false; // net thread only
         int32_t          hdr[4 + 2*KND] = {};
         bool             pf = false;   // a prompt-batch request: the header and pairs are in phdr, not hdr
-        std::vector<int32_t> phdr;     // { PF_MAGIC, npairs, ntok, seq, layer, 0, (gid, tok) x npairs }
+        std::vector<int32_t> phdr;     // { PF_MAGIC, npairs, ntok, seq, layer, T, nch, 0, (gid, tok, z, rank) x npairs }
         int              k = 0;        // rows the reply carries
         int              ntok = 1;     // inputs the request carries (batched protocol)
         std::vector<float> x;
@@ -4867,8 +4871,10 @@ struct llama_moe_cache::impl {
         std::fill(map, map + store.n_expert, g.n_slots);
         // remote prefill: the misses a box holds are posted first and computed there under the landing reads; their
         // slot is the zero record (replaced by the merge), or the landing slot if the rows do not arrive
-        const bool remote = n % n_expert_used == 0 && pr.max_experts > 0 && pr.rows != nullptr &&
-            prefill_remote_begin(il, (int64_t) (n/n_expert_used), n_expert_used, selected, (size_t) n_expert_used, 1, (const float *) pr.xh->data, g.lru.slot_map[il]);
+        const ggml_tensor * pfv = l.experts.empty() ? nullptr : bindings.at(l.experts[0]).cached_prefill; // the matmul's src0
+        const bool remote = n % n_expert_used == 0 && pr.max_experts > 0 && pr.rows != nullptr && pfv != nullptr &&
+            prefill_remote_begin(il, (int64_t) (n/n_expert_used), n_expert_used, selected, (size_t) n_expert_used, 1, (const float *) pr.xh->data, g.lru.slot_map[il],
+                                 pfv->ne[2], g.n_slots + 1);
         bank_jobs.clear();
         size_t hits = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -6645,7 +6651,8 @@ struct llama_moe_cache::impl {
     // usable box holds; with a resident map, the misses only) and post the requests. ids_host: the n_tok*n_used ids
     // with strides s1 (token) and s0 (position); x: the batch's expert input on the host. True when the layer is
     // armed, which means the merge map is written at resolve even when nothing went remote.
-    bool prefill_remote_begin(int32_t il, int64_t n_tok, int64_t n_used, const int32_t * ids_host, size_t s1, size_t s0, const float * x, const int32_t * resident) {
+    // nch: the expert channels of the layer's MUL_MAT_ID (src0->ne[2]), z_base: expert x computes in channel z_base + x
+    bool prefill_remote_begin(int32_t il, int64_t n_tok, int64_t n_used, const int32_t * ids_host, size_t s1, size_t s0, const float * x, const int32_t * resident, int64_t nch, int32_t z_base) {
         pr.active_il = -1;
         pr.reqs.clear();
         if (pr.max_experts <= 0 || pr.rows == nullptr || !remote_on() || il < 0 || il >= (int32_t) pr.wired.size() || !pr.wired[il]) {
@@ -6736,7 +6743,7 @@ struct llama_moe_cache::impl {
                 r.row0 = row0;
                 r.n = npairs;
                 s->pf = true;
-                s->phdr.resize(6 + 2*(size_t) npairs);
+                s->phdr.resize(remote_client::PF_HDR + 4*(size_t) npairs);
                 s->x.resize((size_t) pr.n_in*n_tok);
                 s->rows.resize((size_t) npairs*pr.n_out);
                 std::fill(pr.tmap.begin(), pr.tmap.end(), -1);
@@ -6752,8 +6759,10 @@ struct llama_moe_cache::impl {
                             memcpy(s->x.data() + (size_t) nt*pr.n_in, x + (size_t) t*pr.n_in, (size_t) pr.n_in*sizeof(float));
                             nt++;
                         }
-                        s->phdr[6 + 2*p] = il*(int32_t) store.n_expert + ex;
-                        s->phdr[7 + 2*p] = pr.tmap[t];
+                        s->phdr[remote_client::PF_HDR + 4*p + 0] = il*(int32_t) store.n_expert + ex;
+                        s->phdr[remote_client::PF_HDR + 4*p + 1] = pr.tmap[t];
+                        s->phdr[remote_client::PF_HDR + 4*p + 2] = z_base + ex;
+                        s->phdr[remote_client::PF_HDR + 4*p + 3] = a - pr.off[ex];
                     }
                     pr.is_remote[ex] = 1;
                 }
@@ -6764,7 +6773,9 @@ struct llama_moe_cache::impl {
                 s->phdr[2] = nt;
                 s->phdr[3] = (int32_t) rc.n_posts;
                 s->phdr[4] = il;
-                s->phdr[5] = 0;
+                s->phdr[5] = (int32_t) n_tok;
+                s->phdr[6] = (int32_t) nch;
+                s->phdr[7] = 0;
                 s->k = npairs;
                 s->ntok = nt;
                 s->tseq = -1;
@@ -6900,7 +6911,7 @@ struct llama_moe_cache::impl {
                 pr.x.resize((size_t) ggml_nelements(xin));
                 ggml_backend_tensor_get_async(backend, xin, pr.x.data(), 0, ggml_nbytes(xin));
                 ggml_backend_synchronize(backend);
-                remote = prefill_remote_begin(b.il, ids->ne[1], ids->ne[0], ids_host, ids->nb[1]/sizeof(int32_t), ids->nb[0]/sizeof(int32_t), pr.x.data(), nullptr);
+                remote = prefill_remote_begin(b.il, ids->ne[1], ids->ne[0], ids_host, ids->nb[1]/sizeof(int32_t), ids->nb[0]/sizeof(int32_t), pr.x.data(), nullptr, n_expert, 0);
             }
             jobs.clear();
             for (int64_t x = 0; x < n_expert; ++x) {
