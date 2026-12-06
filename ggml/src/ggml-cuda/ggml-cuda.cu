@@ -6588,6 +6588,20 @@ static bool ggml_cuda_fuse_gdn_state_enabled() {
     return enabled;
 }
 
+// The GET_ROWS a GATED_DELTA_NET takes its input state from (the gather, or a view of it at offset 0), or nullptr.
+// Structural only: graph_optimize uses it before allocation and must give every ubatch size the same topology.
+static const ggml_tensor * ggml_cuda_gdn_state_gather(const ggml_tensor * gdn) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || gdn->src[5] == nullptr) {
+        return nullptr;
+    }
+    const ggml_tensor * st = gdn->src[5];
+    const ggml_tensor * gr = st->view_src ? st->view_src : st;
+    if (gr->op != GGML_OP_GET_ROWS || (st->view_src && st->view_offs != 0)) {
+        return nullptr;
+    }
+    return gr;
+}
+
 static int ggml_cuda_try_gdn_cache_fusion(
         const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy);
 
@@ -6616,21 +6630,17 @@ static void ggml_cuda_plan_gdn_state(ggml_backend_cuda_context * ctx, const ggml
                 !ggml_is_contiguous(st) || ggml_nelements(st) != D * n_seqs) {
             continue;
         }
-        const ggml_tensor * gr = st->view_src ? st->view_src : st;
-        if (gr->op != GGML_OP_GET_ROWS || (st->view_src && st->view_offs != 0) || idx_of.find(gr) == idx_of.end()) {
+        const ggml_tensor * gr = ggml_cuda_gdn_state_gather(gdn);
+        if (gr == nullptr || idx_of.find(gr) == idx_of.end()) {
             continue;
         }
         const ggml_tensor * table = gr->src[0];
         const ggml_tensor * ids   = gr->src[1];
-        // kimi-k3-spark patch 0052 kept the fusion to a single-sequence recurrent cache (--parallel 1): with several
-        // slots the fused read faulted (illegal address) on the first one-sequence decode after another slot
-        // finished (window ek, 2026-11-08). Patch 0080 (2026-11-27, window kw4): the fault does not reproduce on
-        // the stack through 0079, neither in the ek configuration (--parallel 2, 128k, elastic KV off) nor in the
-        // production one (five slots), with the ids and pointers of the lookups dispatched eagerly checked
-        // (GGML_CUDA_GDN_STATE_CHECK=1 below: outside stream capture only; replayed graphs are not checked).
-        // GGML_CUDA_FUSE_GDN_STATE_MULTI=1 lifts the one-row guard for a deployment that has run that check (the
-        // Spark); the default keeps it, so the GH200 and anything else on this image behave as before.
-        // Single stream +1.5 % (the 4 MiB state gather per KDA layer is gone), bytes identical.
+        // GGML_CUDA_FUSE_GDN_STATE_MULTI=1 lifts the one-row guard (patches 0052, 0080). The multi-slot fault
+        // (illegal address in the fused GDN) was the ids lifetime: the GDN reads the gather's ids when it runs, but
+        // ggml-alloc freed them after the skipped GET_ROWS (the last recurrent layer's gather is their last reader),
+        // so a node in between could take their memory. graph_optimize now keeps them until the GDN.
+        // The default stays off. Single stream +1.5 % (no 4 MiB state gather per KDA layer), bytes identical.
         static const bool multi = ggml_cuda_env_flag("GGML_CUDA_FUSE_GDN_STATE_MULTI");
         if (!multi && ggml_nrows(table) != 1) {
             continue;
@@ -6659,18 +6669,28 @@ static void ggml_cuda_plan_gdn_state(ggml_backend_cuda_context * ctx, const ggml
                 }
             }
         }
-        // nothing between the gather and the GDN may write the table rows
+        // nothing between the gather and the GDN may write the table rows, and nothing up to the GDN (its dst
+        // included) may be placed on the ids (graph_optimize keeps them alive; this covers callers without it)
         const char * t0 = (const char *) table->data;
         const char * t1 = t0 + ggml_nbytes(table);
-        for (int j = idx_of[gr] + 1; j < i && ok; ++j) {
+        const char * d0 = (const char *) ids->data;
+        const char * d1 = d0 + ggml_nbytes(ids);
+        for (int j = idx_of[gr] + 1; j <= i && ok; ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
             if (ggml_cuda_is_view_or_noop(n) || !n->data) {
                 continue;
             }
             const char * b0 = (const char *) n->data;
             const char * b1 = b0 + ggml_nbytes(n);
-            if (b0 < t1 && t0 < b1) {
+            if (j < i && b0 < t1 && t0 < b1) {
                 ok = false;
+            }
+            if (b0 < d1 && d0 < b1) {
+                ok = false;
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true)) {
+                    GGML_LOG_WARN("%s: the state ids of %s overlap %s; gathering instead\n", __func__, gdn->name, n->name);
+                }
             }
         }
         if (ok) {
@@ -6687,6 +6707,37 @@ static void ggml_cuda_plan_gdn_state(ggml_backend_cuda_context * ctx, const ggml
 static bool ggml_cuda_fuse_conv_state_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_FUSE_CONV_STATE");
     return enabled;
+}
+
+// The GET_ROWS a conv-state CONCAT takes its old taps from (src[0] a view of it), or nullptr.
+// Structural only, like ggml_cuda_gdn_state_gather: graph_optimize uses it before allocation.
+static const ggml_tensor * ggml_cuda_conv_state_gather(const ggml_tensor * concat) {
+    if (concat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(concat, 0) != 0 || concat->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    const ggml_tensor * a = concat->src[0];
+    if (a == nullptr || a->view_src == nullptr || a->view_src->op != GGML_OP_GET_ROWS) {
+        return nullptr;
+    }
+    return a->view_src;
+}
+
+// The SILU a fused conv step writes (UNARY SILU <- RESHAPE <- SSM_CONV <- CONCAT with a gather), and that CONCAT.
+// The fused kernel runs at the CONCAT, reads the gather's ids and writes the SILU's memory, so graph_optimize keeps
+// the ids allocated until the SILU is allocated (a superset of what ggml_cuda_plan_conv_state fuses).
+static const ggml_tensor * ggml_cuda_conv_state_silu_concat(const ggml_tensor * silu) {
+    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return nullptr;
+    }
+    const ggml_tensor * rs = silu->src[0];
+    if (rs == nullptr || rs->op != GGML_OP_RESHAPE) {
+        return nullptr;
+    }
+    const ggml_tensor * sc = rs->src[0];
+    if (sc == nullptr || sc->op != GGML_OP_SSM_CONV || sc->src[0] == nullptr) {
+        return nullptr;
+    }
+    return ggml_cuda_conv_state_gather(sc->src[0]) ? sc->src[0] : nullptr;
 }
 
 static void ggml_cuda_plan_conv_state(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph) {
@@ -6736,12 +6787,11 @@ static void ggml_cuda_plan_conv_state(ggml_backend_cuda_context * ctx, const ggm
         int last = i;
         for (int jc : uit->second) {
             const ggml_tensor * c = cgraph->nodes[jc];
-            if (c->op != GGML_OP_CONCAT || ggml_get_op_params_i32(c, 0) != 0 || c->type != GGML_TYPE_F32 ||
-                    (c->flags & GGML_TENSOR_FLAG_OUTPUT)) { ok = false; break; }
+            if (ggml_cuda_conv_state_gather(c) != gr || (c->flags & GGML_TENSOR_FLAG_OUTPUT)) { ok = false; break; }
             const ggml_tensor * a = c->src[0];
             const ggml_tensor * x = c->src[1];
             const int64_t K = c->ne[0], C = c->ne[1];
-            if (a->view_src != gr || a->ne[0] != K - 1 || a->ne[1] != C || a->ne[2] != 1 || a->ne[3] != 1 ||
+            if (a->ne[0] != K - 1 || a->ne[1] != C || a->ne[2] != 1 || a->ne[3] != 1 ||
                     a->nb[0] != sizeof(float) || a->nb[1] != (size_t) (K - 1) * sizeof(float) ||
                     x->type != GGML_TYPE_F32 || x->ne[0] != 1 || x->ne[1] != C || x->ne[2] != 1 || x->ne[3] != 1 ||
                     x->nb[1] != sizeof(float) || !ggml_is_contiguous(c) || c->ne[2] != 1 || c->ne[3] != 1 || K < 3 || K > 5) {
@@ -6775,8 +6825,7 @@ static void ggml_cuda_plan_conv_state(ggml_backend_cuda_context * ctx, const ggm
             const ggml_tensor * rs   = cgraph->nodes[js + 1];
             const ggml_tensor * silu = cgraph->nodes[js + 2];
             const auto sit = users.find(sc);
-            if (rs->op != GGML_OP_RESHAPE || rs->src[0] != sc || silu->op != GGML_OP_UNARY ||
-                    ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != rs || silu->type != GGML_TYPE_F32 ||
+            if (ggml_cuda_conv_state_silu_concat(silu) != c || silu->src[0] != rs || rs->src[0] != sc || silu->type != GGML_TYPE_F32 ||
                     ggml_nelements(silu) != C || !ggml_is_contiguous(silu) || (sc->flags & GGML_TENSOR_FLAG_OUTPUT) ||
                     sit == users.end() || sit->second.size() != 1 || sit->second[0] != js + 2) {
                 ok = false; break;
@@ -6809,6 +6858,7 @@ static void ggml_cuda_plan_conv_state(ggml_backend_cuda_context * ctx, const ggm
             args.write      = (float *) dv->data;
             args.ssm_conv   = sc;
             args.silu       = silu;
+            args.gather     = gr;
             plans.push_back({ c, args });
             skips.push_back(cp);
             skips.push_back(sc);
@@ -6818,15 +6868,26 @@ static void ggml_cuda_plan_conv_state(ggml_backend_cuda_context * ctx, const ggm
         if (!ok || plans.empty()) {
             continue;
         }
-        // nothing else between the gather and the last conv may write the cache; reads of it must be ours
+        // nothing else between the gather and the last conv may write the cache; reads of it must be ours. And
+        // nothing up to the last SILU may be placed on the ids, which every fused step reads when it runs
+        // (graph_optimize keeps them alive; this covers callers without it)
         const char * t0 = (const char *) cache->data;
         const char * t1 = t0 + ggml_nbytes(cache);
+        const char * d0 = (const char *) ids->data;
+        const char * d1 = d0 + ggml_nbytes(ids);
         for (int j = i + 1; j <= last && ok; ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
             if (ggml_cuda_is_view_or_noop(n) || !n->data) { continue; }
-            if (std::find(skips.begin(), skips.end(), n) != skips.end()) { continue; }
             const char * b0 = (const char *) n->data;
             const char * b1 = b0 + ggml_nbytes(n);
+            if (b0 < d1 && d0 < b1) {
+                ok = false;
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true)) {
+                    GGML_LOG_WARN("%s: the conv state ids of %s overlap %s; gathering instead\n", __func__, gr->name, n->name);
+                }
+            }
+            if (std::find(skips.begin(), skips.end(), n) != skips.end()) { continue; }
             if (b0 < t1 && t0 < b1) { ok = false; }
         }
         if (!ok) {
@@ -7013,6 +7074,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const auto it = cuda_ctx->conv_state_plan.find(node);
                     if (it != cuda_ctx->conv_state_plan.end()) {
                         const ggml_cuda_conv_state_args & a = it->second;
+                        // GGML_CUDA_GDN_STATE_CHECK=1: on an eager dispatch, read the id the fused step uses back and
+                        // check it against the cache, as for the GDN state
+                        static const bool check = ggml_cuda_env_flag("GGML_CUDA_GDN_STATE_CHECK");
+                        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                        if (check) { CUDA_CHECK(cudaStreamIsCapturing(cuda_ctx->stream(), &cap)); }
+                        if (check && cap == cudaStreamCaptureStatusNone) {
+                            const ggml_tensor * table = a.gather->src[0];
+                            int32_t id = 0;
+                            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                            CUDA_CHECK(cudaMemcpy(&id, a.ids, sizeof(id), cudaMemcpyDeviceToHost));
+                            const int64_t rows = ggml_nrows(table);
+                            const bool bad = id < 0 || id >= rows;
+                            GGML_LOG_INFO("conv-state-check %s: ids[1]=%d table %s rows=%lld ids=%p%s\n", node->name, id,
+                                table->name, (long long) rows, (const void *) a.ids, bad ? "  <-- OUT OF RANGE" : "");
+                            if (bad) {
+                                GGML_ABORT("conv-state-check: recurrent state id out of range");
+                            }
+                        }
                         ggml_cuda_op_ssm_conv_state(*cuda_ctx, const_cast<ggml_tensor *>(a.ssm_conv), const_cast<ggml_tensor *>(a.silu), a);
                         if (cuda_ctx->q8_reuse_active) {
                             cuda_ctx->q8_reuse_invalidate(a.silu);
@@ -7447,6 +7526,31 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                             i += ops.size() - 1;
                         }
                     }
+                }
+            }
+        }
+
+        // GGML_CUDA_FUSE_GDN_STATE: the fused GDN reads the gather's table and ids when it runs and the GET_ROWS is
+        // skipped, so keep both allocated until the GDN (a superset of what ggml_cuda_plan_gdn_state fuses)
+        if (ggml_cuda_fuse_gdn_state_enabled() && !ggml_cuda_fusion_class_disabled(ggml_cuda_fusion_class::gdn_cache)) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const ggml_tensor * gr = ggml_cuda_gdn_state_gather(cgraph->nodes[i]);
+                if (gr != nullptr) {
+                    params->add_alloc_dep(params->user_data, gr->src[0], cgraph->nodes[i]);
+                    params->add_alloc_dep(params->user_data, gr->src[1], cgraph->nodes[i]);
+                }
+            }
+        }
+
+        // GGML_CUDA_FUSE_CONV_STATE: the same for the fused conv step, which runs at the CONCAT, reads the gather's
+        // ids there and writes the SILU's memory; the GET_ROWS is skipped, so keep the ids allocated until the SILU
+        if (ggml_cuda_fuse_conv_state_enabled()) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const ggml_tensor * c = ggml_cuda_conv_state_silu_concat(cgraph->nodes[i]);
+                if (c != nullptr) {
+                    const ggml_tensor * gr = c->src[0]->view_src;
+                    params->add_alloc_dep(params->user_data, gr->src[0], cgraph->nodes[i]);
+                    params->add_alloc_dep(params->user_data, gr->src[1], cgraph->nodes[i]);
                 }
             }
         }

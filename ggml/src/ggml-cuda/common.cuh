@@ -1500,6 +1500,7 @@ struct ggml_cuda_conv_state_args {
     float         * write;      // where the CPY wrote the shifted taps ([d_conv-1] per channel)
     const ggml_tensor * ssm_conv = nullptr; // the replaced SSM_CONV (weights) and SILU (output)
     const ggml_tensor * silu     = nullptr;
+    const ggml_tensor * gather   = nullptr; // the skipped GET_ROWS (GGML_CUDA_GDN_STATE_CHECK reads its ids back)
 };
 
 struct ggml_backend_cuda_context {
