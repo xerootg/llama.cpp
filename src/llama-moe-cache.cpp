@@ -5976,7 +5976,8 @@ struct llama_moe_cache::impl {
             remote_client::slot * s = remote_slot[bx];
             remote_slot[bx] = nullptr;
             const int off = remote_off[bx];
-            int n_ok = 0; // rows of this box placed
+            int n_ok = 0;   // rows of this box placed
+            int n_good = 0; // rows of this box that arrived whole and valid (= n_ok, except under REMOTE_DISCARD)
             if (s != nullptr) {
                 const auto deadline = s->t_post + std::chrono::microseconds(rc.deadline_us);
                 int st = s->state.load(std::memory_order_acquire);
@@ -6011,11 +6012,15 @@ struct llama_moe_cache::impl {
                 if (remote_shadow) {
                     rc.n_shadow_ontime += done;
                 } else {
-                    for (int r = 0; r < (remote_discard ? 0 : n_rows); ++r) {
+                    for (int r = 0; r < n_rows; ++r) {
                         const float * src = s->rows.data() + (size_t) r*row;
                         if (!remote_row_ok(src, row)) {
                             rc.n_nan_rows++;
                             break; // this row and the rest are read locally
+                        }
+                        n_good++;
+                        if (remote_discard) {
+                            continue; // test: every row is read locally, the box still counts as healthy
                         }
                         memcpy((float *) l.remote_rows->data + (size_t) (off + r)*row, src, row*sizeof(float));
                         rm[off + r] = remote_pos[off + r];
@@ -6036,10 +6041,9 @@ struct llama_moe_cache::impl {
             if (remote_shadow) {
                 continue;
             }
-            if (n_ok == k) {
-                rc.misses_in_row = 0;
-            } else {
-                rc.misses_in_row++;
+            // the breaker counts replies that came whole and valid (REMOTE_DISCARD drops them but must not trip it)
+            rc.misses_in_row = n_good == k ? 0 : rc.misses_in_row + 1;
+            if (n_ok != k) {
                 rc.n_late++;
                 rc.n_late_rows += k - n_ok;
                 for (int r = n_ok; r < k; ++r) {
