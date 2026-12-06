@@ -2620,6 +2620,7 @@ struct llama_moe_cache::impl {
     uint64_t n_rc_layers_posted = 0, t_rc_resolve_us = 0;
     size_t   split_late_used = 0;      // late rows the early lookup filled
     uint64_t n_remote_layers = 0, t_remote_wait_us = 0, n_remote_fallback_layers = 0;
+    uint64_t n_remote_fallback_late_lost = 0; // late-matmul slots of the layer that a fallback read gave to another expert
     int      remote_dma_fd = -1;      // /dev/cpu_dma_latency, held while the remote experts are on
     // LLAMA_EXPERT_STORE_REMOTE_TRACE (poller only): hook entry times of the layer's early lookup, "moe_rpost" and real
     // lookup, and each box's trace record of the request in flight
@@ -4421,6 +4422,9 @@ struct llama_moe_cache::impl {
                         remote_slot.assign(remotes.size(), nullptr);
                         remote_usable.assign(remotes.size(), 0);
                         remote_split_box.assign((size_t) n_expert_used*4, -1);
+                        // LLAMA_EXPERT_STORE_REMOTE_DISCARD=1 (test): send and wait as usual, then drop every reply and
+                        // compute its rows locally (the fallback path on every remote row; output must not change)
+                        remote_discard = getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD"), "1") == 0;
                         if (remote_single_offload > 0 && !remote_cols) {
                             const char * bi = getenv("GGML_CUDA_BATCH_INVARIANT");
                             if (bi != nullptr && strcmp(bi, "1") == 0) {
@@ -4446,7 +4450,6 @@ struct llama_moe_cache::impl {
                                 remote_cols_resident = !(getenv("LLAMA_EXPERT_STORE_REMOTE_OFFLOAD") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_OFFLOAD"), "0") == 0);
                                 rc_mark.assign((size_t) store.n_expert, 0);
                                 remote_adapt = getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT"), "1") == 0;
-                                remote_discard = getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD"), "1") == 0;
                                 if (getenv("LLAMA_EXPERT_STORE_REMOTE_DUMP") != nullptr && getenv("LLAMA_EXPERT_STORE_REMOTE_DUMP")[0] != 0) {
                                     rc_dump_path = getenv("LLAMA_EXPERT_STORE_REMOTE_DUMP");
                                     rc_dump_cap = getenv("LLAMA_EXPERT_STORE_REMOTE_DUMP_N") ? (size_t) std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_REMOTE_DUMP_N"))) : 4096;
@@ -6007,7 +6010,7 @@ struct llama_moe_cache::impl {
                 if (remote_shadow) {
                     rc.n_shadow_ontime += done;
                 } else {
-                    for (int r = 0; r < n_rows; ++r) {
+                    for (int r = 0; r < (remote_discard ? 0 : n_rows); ++r) {
                         const float * src = s->rows.data() + (size_t) r*row;
                         if (!remote_row_ok(src, row)) {
                             rc.n_nan_rows++;
@@ -6047,14 +6050,23 @@ struct llama_moe_cache::impl {
         if (!remote_miss_ids.empty()) {
             // missed the deadline, never sent, a partial or a refused reply: the same experts from the store, into the
             // late matmul's free rows (fill_early kept local misses + remote candidates within its rows)
+            int32_t * late  = (int32_t *) l.late_map->data;
+            int32_t * merge = (int32_t *) l.merge_map->data;
+            int32_t late_keys[64];
+            const size_t n_late_keys = std::min(split_late_used, (size_t) 64);
+            for (size_t r = 0; r < n_late_keys; ++r) {
+                late_keys[r] = g.lru.key_of[late[r]];
+            }
             size_t n_hit = 0;
             fill_plan(il, remote_miss_ids.data(), remote_miss_ids.size(), true, n_hit);
             if (!jobs.empty() && !pool->run(store.fd, jobs)) {
                 GGML_ABORT("expert store: read failed for layer %d: %s", il, strerror(errno));
             }
             fill_adopt(il);
-            int32_t * late  = (int32_t *) l.late_map->data;
-            int32_t * merge = (int32_t *) l.merge_map->data;
+            for (size_t r = 0; r < n_late_keys; ++r) {
+                // a slot the late matmul of this layer still reads must keep its expert
+                n_remote_fallback_late_lost += g.lru.key_of[late[r]] != late_keys[r];
+            }
             size_t j = split_late_used;
             for (size_t r = 0; r < remote_miss_ids.size(); ++r) {
                 GGML_ASSERT(j < (size_t) split_late_max);
@@ -6101,8 +6113,9 @@ struct llama_moe_cache::impl {
                                     std::to_string(remote_cap_cur[8*remotes.size() + p->id])).c_str() : "");
             }
         }
-        LLAMA_LOG_INFO("%s: expert store: remote experts%s: %llu layers with candidates, %llu of them read some locally; wait at the real lookup %.3f ms per layer with candidates\n", func,
-            remote_shadow ? " (SHADOW)" : "", (unsigned long long) n_remote_layers, (unsigned long long) n_remote_fallback_layers,
+        LLAMA_LOG_INFO("%s: expert store: remote experts%s%s: %llu layers with candidates, %llu of them read some locally (%llu late-matmul slots lost to those reads); wait at the real lookup %.3f ms per layer with candidates\n", func,
+            remote_shadow ? " (SHADOW)" : "", remote_discard ? " (DISCARD)" : "", (unsigned long long) n_remote_layers, (unsigned long long) n_remote_fallback_layers,
+            (unsigned long long) n_remote_fallback_late_lost,
             n_remote_layers ? t_remote_wait_us/1e3/n_remote_layers : 0.0);
         for (const auto & p : remotes) {
             const remote_client & rc = *p;
