@@ -328,6 +328,8 @@ if (GGML_CUDA)
         # the capture and replay checks need CUDA graphs built in
         target_compile_definitions(test-gdn-state-lifetime PRIVATE GDN_TEST_CUDA_GRAPHS)
     endif()
+    # old vs new timing and output bytes of the one-warp MoE vector kernel; a benchmark, not run by CTest
+    llama_build(bench-cuda-moe-vec.cpp LINK ggml)
 endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp LINK ggml)

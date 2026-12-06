@@ -37,6 +37,28 @@ static __device__ __forceinline__ void mmvq_prefetch_l2(const void * p) {
 }
 #endif
 
+// The one-warp MoE kernel (mul_mat_vec_q_moe) on DGX Spark: K-quant types whose warps start by asking L2 for their
+// whole rows. Declared for host and device, the host picks the kernel variant with it.
+static constexpr __host__ __device__ bool mmvq_moe_should_prefetch(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// GGML_CUDA_MOE_PREFETCH=0 launches the MoE kernel without the row prefetch (same output bytes, for A/B timing).
+static bool mmvq_moe_prefetch_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_CUDA_MOE_PREFETCH");
+        return !(value && std::strcmp(value, "0") == 0);
+    }();
+    return enabled;
+}
+
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
 static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) {
@@ -1128,7 +1150,11 @@ static __global__ void mul_mat_vec_q6_K_tma(
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // No shared memory reduction needed since each warp works alone.
-template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
+// row_prefetch (DGX Spark, mmvq_moe_should_prefetch types): each warp first asks L2 for every byte of its rows with a
+// bulk prefetch and the K loop is unrolled by four, so the loads of later iterations are issued before the earlier ones
+// return. Only memory requests move: each lane visits the same K blocks in the same order and every float operation,
+// its operands and the warp reduction are those of the plain kernel, so the output bytes are identical.
+template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool row_prefetch = false>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1216,11 +1242,36 @@ static __global__ void mul_mat_vec_q_moe(
     }
     const int kbx_offset  = row0*stride_row_x;
 
+#if __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+    if constexpr (row_prefetch) {
+        // lane i asks for row i (and its gate row). The range is shrunk to 16-byte boundaries, as the bulk prefetch
+        // requires, so it never reaches outside the row.
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+            const size_t row_off = (size_t) (kbx_offset + threadIdx.x*stride_row_x) * ggml_cuda_type_traits<type>::bs;
+            const size_t row_len = (size_t) blocks_per_row_x * ggml_cuda_type_traits<type>::bs;
+            const auto prefetch_row = [&](const void * base) {
+                const uintptr_t p0 = (uintptr_t) base + row_off;
+                const uintptr_t a0 = (p0 + 15) & ~(uintptr_t) 15;
+                const uintptr_t a1 = (p0 + row_len) & ~(uintptr_t) 15;
+                if (a1 > a0) {
+                    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(a0), "r"((uint32_t) (a1 - a0)) : "memory");
+                }
+            };
+            prefetch_row(vx);
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    prefetch_row(vgate);
+                }
+            }
+        }
+    }
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
     float tmp_gate[c_rows_per_block] = {0.0f};
 
-    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    const auto k_step = [&](const int kbx) {
         const int kby = kbx * (qk/QK8_1);
         const int kqs = vdr * (threadIdx.x % (qi/vdr));
 
@@ -1232,6 +1283,17 @@ static __global__ void mul_mat_vec_q_moe(
                     tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
                 }
             }
+        }
+    };
+
+    if constexpr (row_prefetch) {
+#pragma unroll 4
+        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            k_step(kbx);
+        }
+    } else {
+        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            k_step(kbx);
         }
     }
 
@@ -1363,18 +1425,30 @@ static void mul_mat_vec_q_moe_launch(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
+    const auto launch = [&](auto fusion_tag, auto prefetch_tag) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, decltype(fusion_tag)::value, decltype(prefetch_tag)::value>,
+            launch_params, vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst,
+            stride_channel_x, stride_channel_y, stride_channel_dst,
+            ncols_dst, ids_stride);
+    };
+
+    if constexpr (mmvq_moe_should_prefetch(type)) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (cc == GGML_CUDA_CC_DGX_SPARK && mmvq_moe_prefetch_enabled()) {
+            if (has_fusion) {
+                launch(std::true_type{}, std::true_type{});
+            } else {
+                launch(std::false_type{}, std::true_type{});
+            }
+            return;
+        }
+    }
+
     if (has_fusion) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        launch(std::true_type{}, std::false_type{});
     } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        launch(std::false_type{}, std::false_type{});
     }
 }
 
