@@ -5025,6 +5025,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const auto it = cuda_ctx->conv_state_plan.find(node);
                     if (it != cuda_ctx->conv_state_plan.end()) {
                         const ggml_cuda_conv_state_args & a = it->second;
+                        // GGML_CUDA_GDN_STATE_CHECK=1: on an eager dispatch, read the id the fused step uses back and
+                        // check it against the cache, as for the GDN state
+                        static const bool check = ggml_cuda_env_flag("GGML_CUDA_GDN_STATE_CHECK");
+                        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                        if (check) { CUDA_CHECK(cudaStreamIsCapturing(cuda_ctx->stream(), &cap)); }
+                        if (check && cap == cudaStreamCaptureStatusNone) {
+                            const ggml_tensor * table = a.gather->src[0];
+                            int32_t id = 0;
+                            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                            CUDA_CHECK(cudaMemcpy(&id, a.ids, sizeof(id), cudaMemcpyDeviceToHost));
+                            const int64_t rows = ggml_nrows(table);
+                            const bool bad = id < 0 || id >= rows;
+                            GGML_LOG_INFO("conv-state-check %s: ids[1]=%d table %s rows=%lld ids=%p%s\n", node->name, id,
+                                table->name, (long long) rows, (const void *) a.ids, bad ? "  <-- OUT OF RANGE" : "");
+                            if (bad) {
+                                GGML_ABORT("conv-state-check: recurrent state id out of range");
+                            }
+                        }
                         ggml_cuda_op_ssm_conv_state(*cuda_ctx, const_cast<ggml_tensor *>(a.ssm_conv), const_cast<ggml_tensor *>(a.silu), a);
                         if (cuda_ctx->q8_reuse_active) {
                             cuda_ctx->q8_reuse_invalidate(a.silu);
