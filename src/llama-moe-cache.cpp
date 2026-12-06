@@ -2523,6 +2523,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> remote_local; // scratch of fill_early: the selected experts that stay local
     std::vector<int32_t> remote_pf;    // scratch of prefetch_decode: the predictions minus the remote ones
     std::vector<int32_t> remote_miss_ids, remote_miss_pos; // scratch of remote_resolve: the rows that did not arrive
+    std::vector<int32_t> remote_plan_ids; // scratch of remote_resolve: the layer's local experts + the missing ones
     // remote prefill (LLAMA_EXPERT_STORE_REMOTE_PREFILL=<experts per box per layer>): in the staged prefill of a prompt
     // batch, whole experts of a layer are computed by the boxes that hold them (one prompt-batch request per box, or
     // per LLAMA_EXPERT_STORE_REMOTE_PREFILL_CHUNK experts) while the Spark reads and uploads the rest. The requests go
@@ -6057,8 +6058,15 @@ struct llama_moe_cache::impl {
             for (size_t r = 0; r < n_late_keys; ++r) {
                 late_keys[r] = g.lru.key_of[late[r]];
             }
+            // The plan names every local expert of the layer as well as the missing ones: the LRU/LFU protects only
+            // the plan's own experts within the layer being planned, so a plan of the missing experts alone could
+            // evict an expert the early lookup read for this layer's late matmul, which has not run yet (its slot
+            // would then hold another expert's weights). The local ones are resident now: hits, no reads.
+            remote_plan_ids.assign(split_ids.begin(), split_ids.end());
+            remote_plan_ids.insert(remote_plan_ids.end(), remote_miss_ids.begin(), remote_miss_ids.end());
             size_t n_hit = 0;
-            fill_plan(il, remote_miss_ids.data(), remote_miss_ids.size(), true, n_hit);
+            fill_plan(il, remote_plan_ids.data(), remote_plan_ids.size(), true, n_hit);
+            n_hit = n_hit > split_ids.size() ? n_hit - split_ids.size() : 0; // hits among the missing experts only
             if (!jobs.empty() && !pool->run(store.fd, jobs)) {
                 GGML_ABORT("expert store: read failed for layer %d: %s", il, strerror(errno));
             }
