@@ -4423,8 +4423,7 @@ struct llama_moe_cache::impl {
                         remote_slot.assign(remotes.size(), nullptr);
                         remote_usable.assign(remotes.size(), 0);
                         remote_split_box.assign((size_t) n_expert_used*4, -1);
-                        // LLAMA_EXPERT_STORE_REMOTE_DISCARD=1 (test): send and wait as usual, then drop every reply and
-                        // compute its rows locally (the fallback path on every remote row; output must not change)
+                        // LLAMA_EXPERT_STORE_REMOTE_DISCARD=1 (test): drop every reply, so every remote row takes the local fallback
                         remote_discard = getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD"), "1") == 0;
                         if (remote_single_offload > 0 && !remote_cols) {
                             const char * bi = getenv("GGML_CUDA_BATCH_INVARIANT");
@@ -6062,10 +6061,7 @@ struct llama_moe_cache::impl {
             for (size_t r = 0; r < n_late_keys; ++r) {
                 late_keys[r] = g.lru.key_of[late[r]];
             }
-            // The plan names every local expert of the layer as well as the missing ones: the LRU/LFU protects only
-            // the plan's own experts within the layer being planned, so a plan of the missing experts alone could
-            // evict an expert the early lookup read for this layer's late matmul, which has not run yet (its slot
-            // would then hold another expert's weights). The local ones are resident now: hits, no reads.
+            // plan the layer's local experts too: the cache protects only the plan's own experts, and the late matmul has not read its slots yet
             remote_plan_ids.assign(split_ids.begin(), split_ids.end());
             remote_plan_ids.insert(remote_plan_ids.end(), remote_miss_ids.begin(), remote_miss_ids.end());
             size_t n_hit = 0;
