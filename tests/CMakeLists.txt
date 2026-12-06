@@ -324,6 +324,10 @@ if (GGML_CUDA)
     # the fused GDN state read keeps the recurrent state ids alive until the GDN runs
     llama_build_and_test(test-gdn-state-lifetime.cpp LINK ggml)
     set_tests_properties(test-gdn-state-lifetime PROPERTIES SKIP_RETURN_CODE 77)
+    if (GGML_CUDA_GRAPHS)
+        # the capture and replay checks need CUDA graphs built in
+        target_compile_definitions(test-gdn-state-lifetime PRIVATE GDN_TEST_CUDA_GRAPHS)
+    endif()
 endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp LINK ggml)
