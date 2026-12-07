@@ -71,6 +71,10 @@ public:
     // does not need the routed experts (shared expert, latent down projection) before the real lookup, so the misses
     // are read while the GPU computes. The real lookup still plans and waits as before: correctness never depends on it.
     bool self_prefetch_enabled() const;
+    // LLAMA_EXPERT_STORE_SHARED_EARLY=1 (split GEMV): models that support it build the shared expert before the routed
+    // experts and queue it right after the early lookup, so it computes while the layer's misses are read or computed
+    // remotely. Node order only; the predictive prefetch implies it where its predictor needs the shared expert.
+    bool shared_early() const;
     // kimi-k3-spark patch 0003: split expert GEMV (LLAMA_EXPERT_STORE_SPLIT=1, same requirements, single-token decode):
     // the graph looks the selected experts up twice, early ("moe_early-<il>", the experts already complete in the bank,
     // the rest pointing at a zero record) and for real (the misses, the rest pointing at the zero record), runs the
