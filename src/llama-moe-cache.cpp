@@ -2473,6 +2473,8 @@ struct llama_moe_cache::impl {
     // left to the box); a correct one is complete in the bank at the next early lookup and never goes to the box
     bool     spec_remote = false;
     std::vector<int32_t> pf_sel;     // the predicted misses an LFU prefetch plans
+    std::vector<int32_t> pf_keep_uniq;                 // an early-posted prediction keeps the executing layer's plan
+    std::vector<moe_cache_lru::fill> pf_keep_fills;    // state aside while it plans (see prefetch_decode)
     bool     shared_early = false;   // LLAMA_EXPERT_STORE_SHARED_EARLY=1, see llama_moe_cache::shared_early
     bool     pf_early = false;       // LLAMA_EXPERT_STORE_PREFETCH_EARLY=1, see llama_moe_cache::prefetch_early
     // LLAMA_EXPERT_STORE_PREFETCH_EVAL=1: measure only. The prediction is posted and scored against the real selection,
@@ -6448,15 +6450,31 @@ struct llama_moe_cache::impl {
             }
         }
         size_t n_hit = 0;
+        // posted early (LLAMA_EXPERT_STORE_PREFETCH_EARLY), the prediction arrives between the early and the real
+        // lookup of the executing layer, whose real lookup still needs this group's plan state: the selected experts
+        // the plan left in lru.uniq (spec_adopt waits for their records) and the fills (its accounting). Kept aside.
+        const bool between = split_il >= 0;
+        if (between) {
+            pf_keep_uniq.assign(g.lru.uniq.begin(), g.lru.uniq.end());
+            pf_keep_fills.assign(fills.begin(), fills.end());
+        }
         g.lru.count = false;
         const bool planned = g.lru.plan(il, ids_data, n_ids, fills, n_hit, true);
         g.lru.count = true;
         g.lru.skip_layer = previous_skip;
+        auto restore = [&]() {
+            if (between) {
+                g.lru.uniq.assign(pf_keep_uniq.begin(), pf_keep_uniq.end());
+                fills.assign(pf_keep_fills.begin(), pf_keep_fills.end());
+            }
+        };
         if (!planned) {
+            restore();
             return;
         }
         n_prefetch_calls++;
         if (fills.empty()) {
+            restore();
             return;
         }
         // the ids come best first per token: read the misses in that order, and only the first spec_max
@@ -6506,6 +6524,7 @@ struct llama_moe_cache::impl {
         spec_recs.clear();
         n_spec_posts++;
         n_prefetch_reads += fills.size();
+        restore();
     }
 
     // --- cache snapshot: which experts are resident, their recency and use counts (the bytes are re-read from the store) ---
