@@ -2474,6 +2474,7 @@ struct llama_moe_cache::impl {
     bool     spec_remote = false;
     std::vector<int32_t> pf_sel;     // the predicted misses an LFU prefetch plans
     bool     shared_early = false;   // LLAMA_EXPERT_STORE_SHARED_EARLY=1, see llama_moe_cache::shared_early
+    bool     pf_early = false;       // LLAMA_EXPERT_STORE_PREFETCH_EARLY=1, see llama_moe_cache::prefetch_early
     // LLAMA_EXPERT_STORE_PREFETCH_EVAL=1: measure only. The prediction is posted and scored against the real selection,
     // but nothing is planned or read, so the bank evolves exactly as without the prefetch. The accuracy counters below
     // run whenever the prefetch is on: per class of predicted miss (not in the bank and on no box: "local"; not in the
@@ -4580,6 +4581,7 @@ struct llama_moe_cache::impl {
                 spec_demote    = getenv("LLAMA_EXPERT_STORE_PREFETCH_DEMOTE") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_DEMOTE")[0] == '1';
                 spec_remote    = getenv("LLAMA_EXPERT_STORE_PREFETCH_REMOTE") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_REMOTE")[0] == '1';
                 pf_eval_dry    = getenv("LLAMA_EXPERT_STORE_PREFETCH_EVAL") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_EVAL")[0] == '1';
+                pf_early       = getenv("LLAMA_EXPERT_STORE_PREFETCH_EARLY") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_EARLY")[0] == '1';
                 pf_eval_ids.assign(model.layers.size(), {});
                 pf_eval_cls.assign(model.layers.size(), {});
                 prefetch_input = getenv("LLAMA_EXPERT_STORE_PREFETCH_INPUT") != nullptr ? atoi(getenv("LLAMA_EXPERT_STORE_PREFETCH_INPUT")) : 0;
@@ -5425,7 +5427,8 @@ struct llama_moe_cache::impl {
                 for (size_t i = 0; i < n_ids; ++i) {
                     const int32_t x = ids_data[i];
                     int bx = taken < cap ? box_of(x, false) : -1;
-                    if (bx < 0 && taken < cap && remote_single_offload > 0 && taken_resident < (size_t) remote_single_offload && g.lru.slot_map[il][x] >= 0) {
+                    if (bx < 0 && taken < cap && remote_single_offload > 0 && taken_resident < (size_t) remote_single_offload && g.lru.slot_map[il][x] >= 0 &&
+                            !(prefetch && prefetched[(size_t) il*store.n_expert + x])) { // a record the prefetch just read is computed here
                         // single-token offload: a resident expert the box holds goes there instead of being read here
                         bx = box_of(x, true);
                         taken_resident += bx >= 0;
@@ -7538,6 +7541,10 @@ ggml_tensor * llama_moe_cache::get_experts_split(const ggml_tensor * w) const {
 
 bool llama_moe_cache::self_prefetch_enabled() const {
     return pimpl->self_prefetch;
+}
+
+bool llama_moe_cache::prefetch_early() const {
+    return pimpl->prefetch && pimpl->split && pimpl->pf_early;
 }
 
 bool llama_moe_cache::shared_early() const {

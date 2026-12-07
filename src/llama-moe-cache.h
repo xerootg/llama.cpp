@@ -75,6 +75,10 @@ public:
     // experts and queue it right after the early lookup, so it computes while the layer's misses are read or computed
     // remotely. Node order only; the predictive prefetch implies it where its predictor needs the shared expert.
     bool shared_early() const;
+    // LLAMA_EXPERT_STORE_PREFETCH_EARLY=1 (split GEMV, predictor inputs 0-2): the prediction of the next layer is
+    // posted right after the shared expert, before this layer's early matmuls and real lookup, instead of after the
+    // real lookup, which gives its reads the time of the early matmuls and the wait as well
+    bool prefetch_early() const;
     // kimi-k3-spark patch 0003: split expert GEMV (LLAMA_EXPERT_STORE_SPLIT=1, same requirements, single-token decode):
     // the graph looks the selected experts up twice, early ("moe_early-<il>", the experts already complete in the bank,
     // the rest pointing at a zero record) and for real (the misses, the rest pointing at the zero record), runs the
