@@ -831,8 +831,34 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
                         if (mode == 3 && partial != nullptr) {
                             f = ggml_add(ctx0, f, partial);
                         }
-                        ggml_tensor * s1 = build_hc_post(f, hc_res, hc_post_w, hc_comb, il);
-                        ggml_tensor * x1 = build_hc_pre(s1, nl.hc_ffn_fn, nl.hc_ffn_scale, nl.hc_ffn_base, il + 1).cur;
+                        // the hyper-connection mixing in plain ops: the fused builders register nodes for the
+                        // startup probe, and a prediction that is replaced (input 3) or a mixing weight it does not
+                        // need would leave them out of the graph, which turns those fusions off for the model
+                        const int64_t hc = hparams.dsv4_hc_mult;
+                        const int64_t nt = f->ne[1];
+                        ggml_tensor * s1 = nullptr;
+                        for (int64_t dst = 0; dst < hc; ++dst) {
+                            ggml_tensor * acc = ggml_mul(ctx0, f, ggml_view_2d(ctx0, hc_post_w, 1, nt, hc_post_w->nb[1], dst*hc_post_w->nb[0]));
+                            for (int64_t src = 0; src < hc; ++src) {
+                                ggml_tensor * r = ggml_view_2d(ctx0, hc_res, n_embd, nt, hc_res->nb[2], src*hc_res->nb[1]);
+                                ggml_tensor * w = ggml_view_2d(ctx0, hc_comb, 1, nt, hc_comb->nb[2], dst*hc_comb->nb[0] + src*hc_comb->nb[1]);
+                                acc = ggml_add(ctx0, acc, ggml_mul(ctx0, r, w));
+                            }
+                            acc = ggml_reshape_3d(ctx0, acc, n_embd, 1, nt);
+                            s1 = s1 ? ggml_concat(ctx0, s1, acc, 1) : acc;
+                        }
+                        ggml_tensor * flat = ggml_rms_norm(ctx0, ggml_reshape_2d(ctx0, s1, hc*n_embd, nt), norm_rms_eps);
+                        ggml_tensor * mixes = ggml_mul_mat(ctx0, nl.hc_ffn_fn, flat);
+                        ggml_tensor * pre = dsv4_view_2d(ctx0, mixes, hc, nt, 0);
+                        pre = ggml_add(ctx0, ggml_mul(ctx0, pre, dsv4_view_1d(ctx0, nl.hc_ffn_scale, 1, 0)), dsv4_view_1d(ctx0, nl.hc_ffn_base, hc, 0));
+                        pre = ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, pre), 1.0f, hparams.dsv4_hc_eps);
+                        ggml_tensor * x1 = nullptr;
+                        for (int64_t ih = 0; ih < hc; ++ih) {
+                            ggml_tensor * xh = ggml_view_2d(ctx0, s1, n_embd, nt, s1->nb[2], ih*s1->nb[1]);
+                            ggml_tensor * wh = ggml_view_2d(ctx0, pre, 1, nt, pre->nb[1], ih*pre->nb[0]);
+                            ggml_tensor * t = ggml_mul(ctx0, xh, wh);
+                            x1 = x1 ? ggml_add(ctx0, x1, t) : t;
+                        }
                         alt = build_norm(x1, nl.ffn_norm, nullptr, LLM_NORM_RMS, il + 1);
                     } else if (mode == 4) {
                         ggml_tensor * f = ggml_add(ctx0, hc_x, ffn_shexp);
