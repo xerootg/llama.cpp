@@ -791,6 +791,7 @@ llama_model_glm5_next::graph::graph(const llama_model & model, const llm_graph_p
         residual = inpL;
         cur = build_hc_pre(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, &post, &comb, il);
         cb(cur, "hc_ffn_pre", il);
+        ggml_tensor * ffn_pre = cur; // the FFN input before its norm (prefetch predictor input 4)
 
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
@@ -803,6 +804,70 @@ llama_model_glm5_next::graph::graph(const llama_model & model, const llm_graph_p
                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
+            // expert store (single-token decode, or the split's token columns): the shared expert does not need the
+            // routed experts, so it can run while their misses are read (moe_overlap, queued right after the early
+            // lookup), and the predictive prefetch applies layer il + 1's router to an estimate of its FFN input.
+            // Only node order and what is read into the bank change; every value is computed as before.
+            const bool store_decode = moe_cache != nullptr && (n_tokens == 1 || moe_cache->get_split_map(il, n_tokens, 1) != nullptr);
+            const bool predict_next = store_decode && moe_cache->prefetch_enabled() && il + 1 < n_layer &&
+                model.layers[il + 1].ffn_gate_inp != nullptr;
+            const bool shexp_early = store_decode && (predict_next || moe_cache->shared_early());
+            ggml_tensor * ffn_shexp = nullptr;
+            auto build_shexp = [&]() {
+                ffn_shexp = build_ffn(cur,
+                        layer.ffn_up_shexp,   nullptr, nullptr,
+                        layer.ffn_gate_shexp, nullptr, nullptr,
+                        layer.ffn_down_shexp, nullptr, nullptr,
+                        nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                cb(ffn_shexp, "ffn_shexp", il);
+            };
+            moe_overlap.clear();
+            moe_split_partial_cb = nullptr;
+            if (shexp_early) {
+                build_shexp();
+                moe_overlap.push_back(ffn_shexp);
+            }
+            if (predict_next) {
+                // LLAMA_EXPERT_STORE_PREFETCH_INPUT: 0 this layer's router input; 1 and 2 the stream after this layer
+                // with the shared expert as its FFN output, mixed into layer il + 1's FFN input by its own
+                // hyper-connection weights and FFN norm (the attention of il + 1 is unknown and left out); 3 the same
+                // plus the resident experts' weighted share of the routed output (split GEMV only); 4 the cheap form
+                // of 3: this layer's FFN input before its norm plus the shared expert and the resident share, under
+                // layer il + 1's FFN norm, with no hyper-connection mixing
+                const int mode = moe_cache->prefetch_input();
+                const auto & nl = model.layers[il + 1];
+                ggml_tensor * ffn_in = cur; // normed
+                ggml_tensor * hc_res = residual, * hc_post_w = post, * hc_comb = comb, * hc_x = ffn_pre;
+                auto predict = [&, ffn_in, hc_res, hc_post_w, hc_comb, hc_x, il, mode](ggml_tensor * partial) -> ggml_tensor * {
+                    ggml_tensor * alt = nullptr;
+                    if (mode >= 1 && mode <= 3) {
+                        ggml_tensor * f = ffn_shexp;
+                        if (mode == 3 && partial != nullptr) {
+                            f = ggml_add(ctx0, f, partial);
+                        }
+                        ggml_tensor * s1 = build_hc_post(f, hc_res, hc_post_w, hc_comb, il);
+                        ggml_tensor * p1 = nullptr, * c1 = nullptr;
+                        ggml_tensor * x1 = build_hc_pre(s1, nl.hc_ffn_fn, nl.hc_ffn_scale, nl.hc_ffn_base, &p1, &c1, il + 1);
+                        alt = build_norm(x1, nl.ffn_norm, nullptr, LLM_NORM_RMS, il + 1);
+                    } else if (mode == 4) {
+                        ggml_tensor * f = ggml_add(ctx0, hc_x, ffn_shexp);
+                        if (partial != nullptr) {
+                            f = ggml_add(ctx0, f, partial);
+                        }
+                        alt = build_norm(f, nl.ffn_norm, nullptr, LLM_NORM_RMS, il + 1);
+                    }
+                    build_moe_cache_prefetch(ffn_in, alt, nl.ffn_gate_inp, nl.ffn_exp_probs_b, n_expert_used,
+                        (llama_expert_gating_func_type) hparams.expert_gating_func, il + 1);
+                    ggml_tensor * pf = moe_prefetch_node;
+                    moe_prefetch_node = nullptr;
+                    return pf;
+                };
+                moe_prefetch_node = predict(nullptr); // the fallback when the split GEMV does not apply to this layer
+                if ((mode == 3 || mode == 4) && moe_cache->split_enabled()) {
+                    moe_split_partial_cb = predict;
+                }
+            }
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                     layer.ffn_gate_inp,
                     layer.ffn_up_exps,
@@ -815,13 +880,13 @@ llama_model_glm5_next::graph::graph(const llama_model & model, const llm_graph_p
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il);
             cb(moe_out, "ffn_moe_out", il);
+            moe_overlap.clear();
+            moe_split_partial_cb = nullptr;
+            moe_prefetch_node = nullptr;
 
-            ggml_tensor * ffn_shexp = build_ffn(cur,
-                    layer.ffn_up_shexp,   nullptr, nullptr,
-                    layer.ffn_gate_shexp, nullptr, nullptr,
-                    layer.ffn_down_shexp, nullptr, nullptr,
-                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-            cb(ffn_shexp, "ffn_shexp", il);
+            if (ffn_shexp == nullptr) {
+                build_shexp();
+            }
 
             cur = ggml_add(ctx0, moe_out, ffn_shexp);
             cb(cur, "ffn_out", il);
