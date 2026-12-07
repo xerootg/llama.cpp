@@ -2596,6 +2596,8 @@ struct llama_moe_cache::impl {
     // LLAMA_EXPERT_STORE_REMOTE_MAX_WAIT_US: how long the real lookup waits for a box whose pairs are all resident on
     // the Spark (default: until the deadline). A late pair then costs only its row in the late matmul (the expert is
     // in the bank), not a wait; pairs of experts the Spark would have to read still wait until the deadline.
+    // The single-token path honours it with per-box caps or the adaptive cap on (remote_single_shape): once every row
+    // still missing from a box's reply is a resident expert's.
     int64_t  remote_max_wait_us = -1;
     uint64_t n_rc_cut = 0;
     // LLAMA_EXPERT_STORE_REMOTE_DUMP=<path> (test): the first LLAMA_EXPERT_STORE_REMOTE_DUMP_N (4096) placed rows with
@@ -2606,6 +2608,24 @@ struct llama_moe_cache::impl {
     uint64_t rc_step = 0;          // LLAMA_EXPERT_STORE_REMOTE_DISCARD=1 (test): send, wait, but compute every pair locally
     int64_t  remote_adapt_wait_us = 100;
     std::vector<int> remote_cap_cur, remote_good; // [ncols*n_boxes + box]: the window grows with the step's columns
+    // single-token path (no REMOTE_COLS), both off by default:
+    //  - LLAMA_EXPERT_STORE_REMOTE_BOX_ROWS=<n>[,<n>...] caps the rows each box gets per layer (in box order, the last
+    //    repeats), under the global cap (REMOTE_ROWS and the late matmul's free rows);
+    //  - LLAMA_EXPERT_STORE_REMOTE_ADAPT=1 adapts each box's cap between 1 and its static cap from whether its replies
+    //    are complete when the real lookup comes: one fewer after a reply it had to wait for longer than
+    //    LLAMA_EXPERT_STORE_REMOTE_ADAPT_WAIT_US (default 100) or that missed, one more after
+    //    LLAMA_EXPERT_STORE_REMOTE_ADAPT_GROW (default 8) replies in a row that were already complete.
+    // With either on, the rows that go remote are chosen by value when a cap binds: first the selected experts the
+    // Spark would read from the store (not resident), best router score first, then resident ones (REMOTE_SINGLE),
+    // which only save a bank read and are offloaded only while the late matmul still has a free row for their fallback.
+    // An expert listed in two boxes' sets goes to the second when the first has no room left.
+    bool     remote_single_shape = false;
+    std::vector<int> remote_single_cap_max;   // per box: static cap of the single-token path
+    std::vector<int> remote_single_cap, remote_single_good; // per box: current cap, early replies in a row
+    int      remote_adapt_grow = 8;
+    std::vector<uint8_t> remote_box_alt;      // [n_layer*n_expert]: 0 = none, else the second box holding the expert + 1
+    std::vector<int32_t> remote_box_pick;     // scratch of fill_early: per position, the chosen box or -1
+    uint64_t n_rs_early_done = 0, n_rs_waited = 0, n_rs_shrink = 0, n_rs_grow = 0, n_rs_cut = 0, n_rs_alt = 0, n_rs_capped = 0;
     size_t   remote_cols_nc = 0;              // columns of the pending remote layer
     uint64_t n_rc_waited = 0, n_rc_early_done = 0;
     int      remote_cols_rmax = 0;            // rows of the remote rows tensor (all boxes)
@@ -3777,6 +3797,15 @@ struct llama_moe_cache::impl {
                     if (a >= 0 && (size_t) a < model.layers.size() && b >= 0 && (uint32_t) b < store.n_expert && !remote_box[(size_t) a*store.n_expert + b]) {
                         remote_box[(size_t) a*store.n_expert + b] = (uint8_t) (bx + 1); // an expert listed twice stays with the first box
                         n_set++;
+                    } else if (a >= 0 && (size_t) a < model.layers.size() && b >= 0 && (uint32_t) b < store.n_expert &&
+                               remote_box[(size_t) a*store.n_expert + b] != (uint8_t) (bx + 1)) {
+                        // ... and the second box is its alternate (single-token path with per-box caps)
+                        if (remote_box_alt.empty()) {
+                            remote_box_alt.assign(model.layers.size()*(size_t) store.n_expert, 0);
+                        }
+                        if (!remote_box_alt[(size_t) a*store.n_expert + b]) {
+                            remote_box_alt[(size_t) a*store.n_expert + b] = (uint8_t) (bx + 1);
+                        }
                     }
                 }
                 fclose(f);
@@ -4432,6 +4461,46 @@ struct llama_moe_cache::impl {
                             }
                             LLAMA_LOG_INFO("%s: expert store: remote experts: single-token offload of up to %d selected experts per layer (resident ones too), rows in the %s order\n", __func__,
                                 remote_single_offload, remote_nd_magic == remote_client::ND_MAGIC_MOE ? "one-warp MoE kernel" : "four-warp ncols_dst=1 kernel");
+                        }
+                        if (!remote_cols) {
+                            // single-token path: per-box caps and the adaptive cap (see remote_single_shape)
+                            const char * v = getenv("LLAMA_EXPERT_STORE_REMOTE_BOX_ROWS");
+                            remote_adapt = getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT"), "1") == 0;
+                            remote_single_shape = (v != nullptr && v[0] != 0) || remote_adapt;
+                            if (remote_single_shape) {
+                                std::vector<int> per;
+                                for (const char * c = v ? v : ""; *c; ) {
+                                    char * end = nullptr;
+                                    const long n = strtol(c, &end, 10);
+                                    if (end == c) {
+                                        break;
+                                    }
+                                    per.push_back((int) std::min(std::max(n, 1L), (long) remote_rows_max));
+                                    c = *end == ',' ? end + 1 : end;
+                                }
+                                if (getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT_WAIT_US") != nullptr) {
+                                    remote_adapt_wait_us = std::max(0, atoi(getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT_WAIT_US")));
+                                }
+                                if (getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT_GROW") != nullptr) {
+                                    remote_adapt_grow = std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT_GROW")));
+                                }
+                                if (getenv("LLAMA_EXPERT_STORE_REMOTE_MAX_WAIT_US") != nullptr) {
+                                    remote_max_wait_us = std::max(0, atoi(getenv("LLAMA_EXPERT_STORE_REMOTE_MAX_WAIT_US")));
+                                }
+                                std::string caps;
+                                for (size_t bx = 0; bx < remotes.size(); ++bx) {
+                                    const int cmax = per.empty() ? remote_rows_max : per[std::min(bx, per.size() - 1)];
+                                    remote_single_cap_max.push_back(cmax);
+                                    remote_single_cap.push_back(remote_adapt ? 1 : cmax); // adaptive: start at one row and climb
+                                    remote_single_good.push_back(0);
+                                    caps += (bx ? "," : "") + std::to_string(cmax);
+                                }
+                                remote_box_pick.assign((size_t) n_expert_used, -1);
+                                LLAMA_LOG_INFO("%s: expert store: remote experts: single-token rows per box per layer at most %s%s, store reads first%s%s\n", __func__,
+                                    caps.c_str(), remote_adapt ? (" (adaptive from 1, wait " + std::to_string(remote_adapt_wait_us) + " us, grow after " + std::to_string(remote_adapt_grow) + ")").c_str() : "",
+                                    remote_box_alt.empty() ? "" : ", alternate boxes for experts in two sets",
+                                    remote_max_wait_us >= 0 ? (", wait at most " + std::to_string(remote_max_wait_us) + " us for resident rows").c_str() : "");
+                            }
                         }
                         if (remote_cols) {
                             if (!split_cols) {
@@ -5388,7 +5457,78 @@ struct llama_moe_cache::impl {
                 const size_t cap = std::min((size_t) remote_rows_max, n_local_miss < (size_t) split_late_max ? (size_t) split_late_max - n_local_miss : 0);
                 remote_local.clear();
                 size_t taken = 0, taken_resident = 0;
-                for (size_t i = 0; i < n_ids; ++i) {
+                if (remote_single_shape) {
+                    // per-box caps: store reads first (best score first), then resident experts while the late matmul
+                    // keeps a free row for each one's fallback; an expert in two sets takes the alternate box when the
+                    // first is full
+                    auto pick = [&](int32_t x) -> int {
+                        const size_t k = (size_t) il*store.n_expert + x;
+                        const int b1 = (int) remote_box[k] - 1;
+                        if (b1 >= 0 && remote_usable[b1] && remote_cnt[b1] < remote_single_cap[b1]) {
+                            return b1;
+                        }
+                        const int b2 = remote_box_alt.empty() ? -1 : (int) remote_box_alt[k] - 1;
+                        if (b2 >= 0 && remote_usable[b2] && remote_cnt[b2] < remote_single_cap[b2]) {
+                            n_rs_alt++;
+                            return b2;
+                        }
+                        if (b1 >= 0 || b2 >= 0) {
+                            n_rs_capped++;
+                        }
+                        return -1;
+                    };
+                    auto in_set = [&](int32_t x) {
+                        const size_t k = (size_t) il*store.n_expert + x;
+                        return remote_box[k] != 0 || (!remote_box_alt.empty() && remote_box_alt[k] != 0);
+                    };
+                    // late rows needed: local misses outside the sets + every non-resident set expert (a miss or a
+                    // fallback row either way) + one per resident offload
+                    size_t late_need = 0;
+                    for (size_t i = 0; i < n_ids; ++i) {
+                        const int32_t x = ids_data[i];
+                        const int32_t sl = g.lru.slot_map[il][x];
+                        remote_box_pick[i] = -1;
+                        if (sl < 0 || (spec_ok() && g.spec_state[sl].load(std::memory_order_acquire) != 0)) {
+                            late_need++;
+                        }
+                    }
+                    for (size_t i = 0; i < n_ids && taken < cap; ++i) {
+                        const int32_t x = ids_data[i];
+                        if (g.lru.slot_map[il][x] < 0 && in_set(x)) {
+                            const int bx = pick(x);
+                            if (bx >= 0) {
+                                remote_box_pick[i] = bx;
+                                remote_cnt[bx]++;
+                                taken++;
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < n_ids && remote_single_offload > 0; ++i) {
+                        const int32_t x = ids_data[i];
+                        if (taken >= cap || taken_resident >= (size_t) remote_single_offload || late_need >= (size_t) split_late_max) {
+                            break;
+                        }
+                        const int32_t sl = g.lru.slot_map[il][x];
+                        if (sl >= 0 && in_set(x)) {
+                            const int bx = pick(x);
+                            if (bx >= 0) {
+                                remote_box_pick[i] = bx;
+                                remote_cnt[bx]++;
+                                taken++;
+                                taken_resident++;
+                                // a resident expert the speculative reader still writes is already a local miss
+                                late_need += !(spec_ok() && g.spec_state[sl].load(std::memory_order_acquire) != 0);
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < n_ids; ++i) {
+                        remote_split_box[i] = remote_box_pick[i];
+                        if (remote_box_pick[i] < 0) {
+                            remote_local.push_back(ids_data[i]);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < n_ids && !remote_single_shape; ++i) {
                     const int32_t x = ids_data[i];
                     int bx = taken < cap ? box_of(x, false) : -1;
                     if (bx < 0 && taken < cap && remote_single_offload > 0 && taken_resident < (size_t) remote_single_offload && g.lru.slot_map[il][x] >= 0) {
@@ -5977,12 +6117,60 @@ struct llama_moe_cache::impl {
             const int off = remote_off[bx];
             int n_ok = 0;   // rows of this box placed
             int n_good = 0; // rows of this box that arrived whole and valid (= n_ok, except under REMOTE_DISCARD)
+            bool cut_short = false; // REMOTE_MAX_WAIT_US gave up on resident rows only
             if (s != nullptr) {
                 const auto deadline = s->t_post + std::chrono::microseconds(rc.deadline_us);
                 int st = s->state.load(std::memory_order_acquire);
+                // judged from the real lookup's entry (t0), not from this box's turn in the loop: a box served after
+                // another box's wait must not look faster than it is
+                const bool early_done = st == remote_client::DONE && s->t_done <= t0;
+                bool cut = false;
                 if (!remote_shadow) {
-                    while ((st == remote_client::QUEUED || st == remote_client::SENT) && std::chrono::steady_clock::now() < deadline) {
+                    const auto tw = std::chrono::steady_clock::now();
+                    // REMOTE_MAX_WAIT_US (single-token path with per-box caps): once only resident rows are missing,
+                    // wait at most that long: a late resident row costs one row of the late matmul, not a read
+                    int last_nr = -1; // last row whose expert the Spark would have to read
+                    std::chrono::steady_clock::time_point cut_at = deadline;
+                    if (remote_single_shape && remote_max_wait_us >= 0) {
+                        for (int r = 0; r < k; ++r) {
+                            const int32_t sl = g.lru.slot_map[il][remote_ids[off + r]];
+                            if (sl < 0 || (spec_ok() && g.spec_state[sl].load(std::memory_order_acquire) != 0)) {
+                                last_nr = r;
+                            }
+                        }
+                        cut_at = std::min(deadline, tw + std::chrono::microseconds(remote_max_wait_us));
+                    }
+                    while (st == remote_client::QUEUED || st == remote_client::SENT) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= deadline) {
+                            break;
+                        }
+                        if (now >= cut_at && s->rows_done.load(std::memory_order_acquire) > last_nr) {
+                            cut = true;
+                            break;
+                        }
                         st = s->state.load(std::memory_order_acquire);
+                    }
+                    if (remote_single_shape) {
+                        const bool ok = st == remote_client::DONE;
+                        const auto t_end = ok ? s->t_done : std::chrono::steady_clock::now();
+                        const int64_t waited = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(t_end - t0).count());
+                        n_rs_early_done += early_done;
+                        n_rs_waited += !early_done;
+                        n_rs_cut += cut && !ok;
+                        cut_short = cut && !ok;
+                        if (remote_adapt) {
+                            int & cur = remote_single_cap[bx];
+                            if (!ok || waited > remote_adapt_wait_us) {
+                                n_rs_shrink += cur > 1;
+                                cur = std::max(1, cur - 1);
+                                remote_single_good[bx] = 0;
+                            } else if (early_done && ++remote_single_good[bx] >= remote_adapt_grow) {
+                                n_rs_grow += cur < remote_single_cap_max[bx];
+                                cur = std::min(remote_single_cap_max[bx], cur + 1);
+                                remote_single_good[bx] = 0;
+                            }
+                        }
                     }
                 }
                 remote_trace_rec * t = remote_trace_on && bx < remote_tr_cur.size() ? remote_tr_cur[bx] : nullptr;
@@ -6041,7 +6229,8 @@ struct llama_moe_cache::impl {
                 continue;
             }
             // the breaker counts replies that came whole and valid (REMOTE_DISCARD drops them but must not trip it)
-            rc.misses_in_row = n_good == k ? 0 : rc.misses_in_row + 1;
+            // (a reply cut short on purpose, resident rows only, neither trips nor closes it)
+            rc.misses_in_row = n_good == k ? 0 : cut_short ? rc.misses_in_row : rc.misses_in_row + 1;
             if (n_ok != k) {
                 rc.n_late++;
                 rc.n_late_rows += k - n_ok;
@@ -6125,6 +6314,16 @@ struct llama_moe_cache::impl {
             remote_shadow ? " (SHADOW)" : "", remote_discard ? " (DISCARD)" : "", (unsigned long long) n_remote_layers, (unsigned long long) n_remote_fallback_layers,
             (unsigned long long) n_remote_fallback_late_lost,
             n_remote_layers ? t_remote_wait_us/1e3/n_remote_layers : 0.0);
+        if (remote_single_shape) {
+            std::string caps;
+            for (size_t bx = 0; bx < remotes.size(); ++bx) {
+                caps += (bx ? "," : "") + std::to_string(remote_single_cap[bx]) + "/" + std::to_string(remote_single_cap_max[bx]);
+            }
+            LLAMA_LOG_INFO("%s: expert store: remote single-token caps: replies complete when the real lookup came %llu, waited for %llu (%llu cut short on resident rows); %llu set experts kept local by a cap, %llu sent to their alternate box; cap per box now %s (%llu shrinks, %llu grows)\n", func,
+                (unsigned long long) n_rs_early_done, (unsigned long long) n_rs_waited, (unsigned long long) n_rs_cut,
+                (unsigned long long) n_rs_capped, (unsigned long long) n_rs_alt, caps.c_str(),
+                (unsigned long long) n_rs_shrink, (unsigned long long) n_rs_grow);
+        }
         for (const auto & p : remotes) {
             const remote_client & rc = *p;
             std::vector<uint32_t> v(rc.rtt_us.begin(), rc.rtt_us.begin() + std::min(rc.rtt_next, rc.rtt_us.size()));
