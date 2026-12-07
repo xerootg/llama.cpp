@@ -2534,9 +2534,9 @@ static std::thread              g_bank_poller;
 // outside stream capture reads with acquire); the mailbox itself stays GPU/CPU shared memory
 static std::atomic<uint32_t>    g_bank_served[GGML_CUDA_MAX_STREAMS];
 static std::atomic<bool>        g_bank_poller_stop{false};
-// set once a device bank is allocated: its records reach the GPU through copies the poller queues, so the launcher
-// must wait for each lookup (see ggml_cuda_host_bank_request_async)
-static std::atomic<bool>        g_bank_device_live{false};
+// device bank buffers alive: their records reach the GPU through copies the poller queues, so while one exists the
+// launcher waits for each lookup (see ggml_cuda_host_bank_request_async)
+static std::atomic<int>         g_bank_device_live{0};
 
 // GGML_CUDA_HOST_BANK_LAUNCHER_WAIT: -1 unset (wait only with a device bank), 1 always wait, 0 never
 static int ggml_cuda_host_bank_launcher_wait_env() {
@@ -2545,7 +2545,7 @@ static int ggml_cuda_host_bank_launcher_wait_env() {
 }
 static bool ggml_cuda_host_bank_launcher_wait() {
     const int env = ggml_cuda_host_bank_launcher_wait_env();
-    return env == 1 || (env == -1 && g_bank_device_live.load(std::memory_order_relaxed));
+    return env == 1 || (env == -1 && g_bank_device_live.load(std::memory_order_relaxed) > 0);
 }
 static std::atomic<uint64_t>    g_bank_async_requests{0};
 
@@ -2711,7 +2711,7 @@ void ggml_backend_cuda_set_host_bank_hook(ggml_backend_cuda_host_bank_hook_t fn,
         }
         GGML_LOG_INFO("%s: host bank hook: %s%s\n", __func__, g_bank_mb != nullptr ?
             "asynchronous (GPU-side wait on a mapped mailbox, CUDA graphs stay on)" : "synchronous (mailbox allocation failed)",
-            g_bank_device_live && ggml_cuda_host_bank_launcher_wait() ? "; device bank: eager launches wait for each lookup's answer" : "");
+            g_bank_device_live > 0 && ggml_cuda_host_bank_launcher_wait() ? "; device bank: eager launches wait for each lookup's answer" : "");
     }
 #endif
 }
@@ -3054,6 +3054,13 @@ static ggml_backend_buffer_t ggml_backend_cuda_prefill_bank_buffer_from_ptr(void
 // store lands its reads in pinned staging and copies every record in with ggml_backend_cuda_bank_upload before it
 // is published. The buffer carries the host-bank buffer type, so the lookup hooks, the split GEMV and the scheduler
 // treat it exactly as the registered bank; only the address the kernels read from changes.
+#ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+static void ggml_backend_cuda_device_bank_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    g_bank_device_live--;
+    ggml_backend_cuda_buffer_free_buffer(buffer);
+}
+#endif
+
 ggml_backend_buffer_t ggml_backend_cuda_device_bank_buffer_alloc(size_t size) {
 #ifndef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
     GGML_LOG_ERROR("%s: the device bank needs the CUDA driver API (stream memory operations)\n", __func__);
@@ -3070,10 +3077,12 @@ ggml_backend_buffer_t ggml_backend_cuda_device_bank_buffer_alloc(size_t size) {
     }
     CUDA_CHECK(cudaMemset(p, 0, size));
     CUDA_CHECK(cudaDeviceSynchronize());
-    g_bank_device_live = true;
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(0, p);
     GGML_LOG_INFO("%s: device bank: %.2f MiB in device memory at %p\n", __func__, size/1024.0/1024.0, p);
-    return ggml_backend_buffer_init(ggml_backend_cuda_device_bank_buffer_type(), ggml_backend_cuda_buffer_interface, ctx, size);
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(ggml_backend_cuda_device_bank_buffer_type(), ggml_backend_cuda_buffer_interface, ctx, size);
+    buffer->iface.free_buffer = ggml_backend_cuda_device_bank_buffer_free_buffer;
+    g_bank_device_live++;
+    return buffer;
 #endif
 }
 
