@@ -2123,6 +2123,19 @@ static std::thread              g_bank_poller;
 // outside stream capture reads with acquire); the mailbox itself stays GPU/CPU shared memory
 static std::atomic<uint32_t>    g_bank_served[GGML_CUDA_MAX_STREAMS];
 static std::atomic<bool>        g_bank_poller_stop{false};
+// set once a device bank is allocated: its records reach the GPU through copies the poller queues, so the launcher
+// must wait for each lookup (see ggml_cuda_host_bank_request_async)
+static std::atomic<bool>        g_bank_device_live{false};
+
+// GGML_CUDA_HOST_BANK_LAUNCHER_WAIT: -1 unset (wait only with a device bank), 1 always wait, 0 never
+static int ggml_cuda_host_bank_launcher_wait_env() {
+    static const int v = [] { const char * e = getenv("GGML_CUDA_HOST_BANK_LAUNCHER_WAIT"); return e == nullptr || e[0] == 0 ? -1 : e[0] == '1' ? 1 : 0; }();
+    return v;
+}
+static bool ggml_cuda_host_bank_launcher_wait() {
+    const int env = ggml_cuda_host_bank_launcher_wait_env();
+    return env == 1 || (env == -1 && g_bank_device_live.load(std::memory_order_relaxed));
+}
 static std::atomic<uint64_t>    g_bank_async_requests{0};
 
 static bool ggml_cuda_host_bank_hook_lean() {
@@ -2285,8 +2298,9 @@ void ggml_backend_cuda_set_host_bank_hook(ggml_backend_cuda_host_bank_hook_t fn,
             g_bank_poller_stop = false;
             g_bank_poller = std::thread(ggml_cuda_bank_poller_main);
         }
-        GGML_LOG_INFO("%s: host bank hook: %s\n", __func__, g_bank_mb != nullptr ?
-            "asynchronous (GPU-side wait on a mapped mailbox, CUDA graphs stay on)" : "synchronous (mailbox allocation failed)");
+        GGML_LOG_INFO("%s: host bank hook: %s%s\n", __func__, g_bank_mb != nullptr ?
+            "asynchronous (GPU-side wait on a mapped mailbox, CUDA graphs stay on)" : "synchronous (mailbox allocation failed)",
+            g_bank_device_live && ggml_cuda_host_bank_launcher_wait() ? "; device bank: eager launches wait for each lookup's answer" : "");
     }
 #endif
 }
@@ -2359,11 +2373,13 @@ static void ggml_cuda_host_bank_request_async(ggml_backend_cuda_context & ctx, c
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    // patch 0078 (GGML_CUDA_HOST_BANK_LAUNCHER_WAIT=1, needed with the device bank): outside stream capture the
-    // launching thread waits here until the poller has served this lookup. Otherwise it runs thousands of launches
-    // ahead into a full launch queue while the GPU waits on the mailbox, and the poller's record copies into the
-    // device bank are never executed (deadlock seen 2026-11-27). The GPU keeps the queued work meanwhile.
-    static const bool launcher_wait = [] { const char * e = getenv("GGML_CUDA_HOST_BANK_LAUNCHER_WAIT"); return e != nullptr && e[0] == '1'; }();
+    // patch 0078: outside stream capture the launching thread waits here until the poller has served this lookup.
+    // Otherwise it runs thousands of launches ahead into a full launch queue while the GPU waits on the mailbox; it
+    // then blocks inside cuLaunchKernel holding a driver lock, and the poller's cudaMemcpyAsync of a record into the
+    // device bank blocks on that lock, so the lookup is never answered (deadlock seen 2026-11-27 and 2026-12-06).
+    // On by default with a device bank, off without one (the host bank needs no copies);
+    // GGML_CUDA_HOST_BANK_LAUNCHER_WAIT=1/0 forces it either way. The GPU keeps the queued work meanwhile.
+    const bool launcher_wait = ggml_cuda_host_bank_launcher_wait();
     const uint32_t expect = launcher_wait ? g_bank_served[s].load(std::memory_order_acquire) + 1 : 0;
     k_bank_request<<<1, threads, 0, stream>>>((const int32_t *) ids->data, n, &g_bank_mb_d[s], slot_map, (uint32_t) kind);
     CUDA_CHECK(cudaGetLastError());
@@ -2643,6 +2659,7 @@ ggml_backend_buffer_t ggml_backend_cuda_device_bank_buffer_alloc(size_t size) {
     }
     CUDA_CHECK(cudaMemset(p, 0, size));
     CUDA_CHECK(cudaDeviceSynchronize());
+    g_bank_device_live = true;
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(0, p);
     GGML_LOG_INFO("%s: device bank: %.2f MiB in device memory at %p\n", __func__, size/1024.0/1024.0, p);
     return ggml_backend_buffer_init(ggml_backend_cuda_device_bank_buffer_type(), ggml_backend_cuda_buffer_interface, ctx, size);
