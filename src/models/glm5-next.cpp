@@ -865,6 +865,10 @@ llama_model_glm5_next::graph::graph(const llama_model & model, const llm_graph_p
                 moe_prefetch_node = predict(nullptr); // the fallback when the split GEMV does not apply to this layer
                 if ((mode == 3 || mode == 4) && moe_cache->split_enabled()) {
                     moe_split_partial_cb = predict;
+                } else if (mode <= 2 && moe_cache->prefetch_early() && n_tokens == 1 && moe_prefetch_node != nullptr) {
+                    // posted with the shared expert, right after the early lookup (moe_overlap), not after the real one
+                    moe_overlap.push_back(moe_prefetch_node);
+                    moe_prefetch_node = nullptr;
                 }
             }
 
