@@ -2484,6 +2484,7 @@ struct llama_moe_cache::impl {
     bool     pf_eval_dry = false;
     std::vector<std::vector<int32_t>> pf_eval_ids; // [n_layer] the prediction best first, single-token decode only
     std::vector<std::vector<int8_t>>  pf_eval_cls; // [n_layer] 0 resident, 1 local miss, 2 remote miss, at the post
+    std::vector<std::vector<int8_t>>  pf_eval_all; // [n_layer][n_expert] the same class for every expert, at the post
     uint64_t pf_eval_pairs = 0;
     uint64_t pf_eval_real[3]    = {};    // real misses by class (index 1, 2) and all real ids (index 0), at the early lookup
     uint64_t pf_eval_pick[3][3] = {};    // [class: 0 any miss, 1 local, 2 remote][k = 1, 2, 4]: predicted misses taken
@@ -4586,6 +4587,7 @@ struct llama_moe_cache::impl {
                 pf_early       = getenv("LLAMA_EXPERT_STORE_PREFETCH_EARLY") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_EARLY")[0] == '1';
                 pf_eval_ids.assign(model.layers.size(), {});
                 pf_eval_cls.assign(model.layers.size(), {});
+                pf_eval_all.assign(model.layers.size(), {});
                 prefetch_input = getenv("LLAMA_EXPERT_STORE_PREFETCH_INPUT") != nullptr ? atoi(getenv("LLAMA_EXPERT_STORE_PREFETCH_INPUT")) : 0;
                 spec_uring     = pool->use_uring;
                 if (getenv("LLAMA_EXPERT_STORE_PREFETCH_URING") != nullptr) {
@@ -5041,6 +5043,7 @@ struct llama_moe_cache::impl {
         if (n_ids != (size_t) n_expert_used) {
             prediction_discard();
         } else {
+            pf_eval_score(il, ids_data, n_ids);
             prediction_measure(il, ids_data, n_ids);
         }
         layer & l = layers[il];
@@ -6220,11 +6223,18 @@ struct llama_moe_cache::impl {
         for (size_t i = 0; i < n_ids; ++i) {
             pf_eval_cls[il][i] = pf_eval_class(il, ids_data[i]);
         }
+        // the real ids are classed from this snapshot too: with reads on, a correct prediction is resident by the
+        // early lookup, and recall must count it as the miss it was when the prediction was made
+        pf_eval_all[il].resize(store.n_expert);
+        for (uint32_t x = 0; x < store.n_expert; ++x) {
+            pf_eval_all[il][x] = pf_eval_class(il, (int32_t) x);
+        }
         pf_eval_t_post = std::chrono::steady_clock::now();
         pf_eval_il = il;
     }
 
-    // at the early lookup of layer il, before its plan: the real ids against the prediction posted for it
+    // at the real selection of layer il (the early lookup of the split, or the decode fill), before its plan: the
+    // real ids against the prediction posted for it, both classed by the snapshot taken at the post
     void pf_eval_score(int32_t il, const int32_t * ids_data, size_t n_ids) {
         if (!prefetch || pf_eval_ids.empty() || pf_eval_ids[il].empty()) {
             return;
@@ -6237,7 +6247,7 @@ struct llama_moe_cache::impl {
         pf_eval_pairs++;
         pf_eval_real[0] += n_ids;
         for (size_t i = 0; i < n_ids; ++i) {
-            const int8_t c = pf_eval_class(il, ids_data[i]);
+            const int8_t c = pf_eval_all[il][ids_data[i]];
             if (c > 0) {
                 pf_eval_real[c]++;
             }
@@ -6389,9 +6399,9 @@ struct llama_moe_cache::impl {
         prediction_ids[il].assign(ids_data, ids_data + n_ids);
         if (!columns) {
             pf_eval_record(il, ids_data, n_ids);
-            if (pf_eval_dry) {
-                return;
-            }
+        }
+        if (pf_eval_dry) {
+            return;
         }
         spec_reclaim(); // a prediction not started by now is stale
         if (remote_on() && !remote_cols && !remote_shadow && l.rpost_map != nullptr && !spec_remote) {
@@ -6454,6 +6464,11 @@ struct llama_moe_cache::impl {
         // lookup of the executing layer, whose real lookup still needs this group's plan state: the selected experts
         // the plan left in lru.uniq (spec_adopt waits for their records) and the fills (its accounting). Kept aside.
         const bool between = split_il >= 0;
+        if (between && !g.lru.lfu) {
+            // only the LFU plan keeps the executing layer's slots out of the victim search (skip_layer, the protected
+            // layers and the victim count above); under LRU an early-posted prediction is dropped
+            return;
+        }
         if (between) {
             pf_keep_uniq.assign(g.lru.uniq.begin(), g.lru.uniq.end());
             pf_keep_fills.assign(fills.begin(), fills.end());
