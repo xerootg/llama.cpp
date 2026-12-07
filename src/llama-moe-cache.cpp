@@ -4803,7 +4803,9 @@ struct llama_moe_cache::impl {
         // the memory valve releases slots under the same lock, and never those of the last layers looked up: the
         // split GEMV's early lookup leaves its misses' reads in flight on the fill thread until the late lookup
         std::lock_guard<std::recursive_mutex> lock(self->lru_mutex);
-        self->protect_layer(it->second, ids, (size_t) n_ids);
+        if (!(kind == 1 && self->pf_eval_dry)) { // a measure-only prediction must not change what is evictable
+            self->protect_layer(it->second, ids, (size_t) n_ids);
+        }
         if (slot_map == self->layers[it->second].prefill_map) {
             self->fill_bank(it->second, ids, (size_t) n_ids);
             return;
@@ -4846,7 +4848,8 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const bool lfu = groups[layers[it->second].ig].lru.lfu;
-            if (!lfu) {
+            const bool pf_dry = pf_eval_dry && strncmp(node->name, "moe_prefetch-", 13) == 0; // measure-only prediction
+            if (!lfu && !pf_dry) {
                 protect_layer(it->second, nullptr, 0);
             }
             const ggml_tensor * sel  = node->src[1];
@@ -4862,7 +4865,7 @@ struct llama_moe_cache::impl {
                 }
                 continue;
             }
-            if (lfu) {
+            if (lfu && !pf_dry) {
                 protect_layer(it->second, (const int32_t *) sel->data, (size_t) ggml_nelements(sel));
             }
             if (strncmp(node->name, "moe_prefetch_self-", 18) == 0) {
@@ -5064,7 +5067,7 @@ struct llama_moe_cache::impl {
         // a batch of more than 32 tokens is prefill: its fills must not evict the generation's working set
         const bool promote = prefill_promote || n_expert_used <= 0 || n_ids <= (size_t) 32*n_expert_used;
         fill_real(il, ids_data, n_ids, promote, n_hit);
-        if (g.lru.n_hbm > 0 && promote && !prefetch) {
+        if (g.lru.n_hbm > 0 && promote && (!prefetch || pf_eval_dry)) { // measure-only keeps the tier as without the prefetch
             hbm_tier(il, g);
         }
         const auto t2 = std::chrono::steady_clock::now();
