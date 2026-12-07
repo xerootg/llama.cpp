@@ -175,6 +175,7 @@ struct moe_cache_lru {
 
     // Volatile LFU state, independent of the snapshot's HBM use counts.
     bool lfu = false;
+    bool count = true; // false while the predictive prefetch plans: a guess is not a use (LFU frequencies)
     const int32_t * protected_layers = nullptr; // owner's four layers the GPU may still read
     const std::vector<int32_t> * protected_keys = nullptr; // selected keys in those layers
     const size_t * protected_lengths = nullptr;
@@ -359,7 +360,9 @@ struct moe_cache_lru {
             if (needed > 0) {
                 return false; // no partial reservations if all remaining slots are protected
             }
-            count_frequency(il);
+            if (count) {
+                count_frequency(il);
+            }
         }
         int32_t * slots = slot_map[il];
 
@@ -2466,6 +2469,29 @@ struct llama_moe_cache::impl {
     bool     spec_demote = false;    // LLAMA_EXPERT_STORE_PREFETCH_DEMOTE=1: predictions the real fill did not use go to the eviction end
     int      prefetch_input = 0;     // LLAMA_EXPERT_STORE_PREFETCH_INPUT: what the next layer's router is applied to (see build_moe_cache_prefetch)
     std::vector<std::vector<int32_t>> spec_ids; // [n_layer] the experts of the last prediction of each layer
+    // LLAMA_EXPERT_STORE_PREFETCH_REMOTE=1: predicted misses a remote box holds are read here too (by default they are
+    // left to the box); a correct one is complete in the bank at the next early lookup and never goes to the box
+    bool     spec_remote = false;
+    std::vector<int32_t> pf_sel;     // the predicted misses an LFU prefetch plans
+    std::vector<int32_t> pf_keep_uniq;                 // an early-posted prediction keeps the executing layer's plan
+    std::vector<moe_cache_lru::fill> pf_keep_fills;    // state aside while it plans (see prefetch_decode)
+    bool     shared_early = false;   // LLAMA_EXPERT_STORE_SHARED_EARLY=1, see llama_moe_cache::shared_early
+    bool     pf_early = false;       // LLAMA_EXPERT_STORE_PREFETCH_EARLY=1, see llama_moe_cache::prefetch_early
+    // LLAMA_EXPERT_STORE_PREFETCH_EVAL=1: measure only. The prediction is posted and scored against the real selection,
+    // but nothing is planned or read, so the bank evolves exactly as without the prefetch. The accuracy counters below
+    // run whenever the prefetch is on: per class of predicted miss (not in the bank and on no box: "local"; not in the
+    // bank, held by a box: "remote"), the top-k of that class in the prediction's rank order against the real ids.
+    bool     pf_eval_dry = false;
+    std::vector<std::vector<int32_t>> pf_eval_ids; // [n_layer] the prediction best first, single-token decode only
+    std::vector<std::vector<int8_t>>  pf_eval_cls; // [n_layer] 0 resident, 1 local miss, 2 remote miss, at the post
+    std::vector<std::vector<int8_t>>  pf_eval_all; // [n_layer][n_expert] the same class for every expert, at the post
+    uint64_t pf_eval_pairs = 0;
+    uint64_t pf_eval_real[3]    = {};    // real misses by class (index 1, 2) and all real ids (index 0), at the early lookup
+    uint64_t pf_eval_pick[3][3] = {};    // [class: 0 any miss, 1 local, 2 remote][k = 1, 2, 4]: predicted misses taken
+    uint64_t pf_eval_tp[3][3]   = {};    // of those, the ones the real selection has
+    uint64_t pf_eval_lag_us = 0;         // post -> early lookup of the predicted layer
+    std::chrono::steady_clock::time_point pf_eval_t_post;
+    int32_t  pf_eval_il = -1;
     uint64_t n_spec_posts = 0, n_spec_reclaimed = 0, n_spec_adopted = 0, n_spec_waits = 0, t_spec_wait_us = 0;
     uint64_t t_fill_plan_us = 0, t_fill_io_us = 0; // of the last fill_real
     size_t   pool_chunk = 0;
@@ -4527,6 +4553,7 @@ struct llama_moe_cache::impl {
                     LLAMA_LOG_INFO("%s: expert store: self-prefetch on (a layer's misses are read while its shared expert computes)\n", __func__);
                 }
                 if (split) {
+                    shared_early = getenv("LLAMA_EXPERT_STORE_SHARED_EARLY") != nullptr && getenv("LLAMA_EXPERT_STORE_SHARED_EARLY")[0] == '1';
                     filler.start_thread(pool.get());
                     LLAMA_LOG_INFO("%s: expert store: split expert GEMV on (the resident experts' matmuls run while a layer's misses are read; the late matmul has %d rows; the zero record is slot %d of each group)\n", __func__, split_late_max, groups[0].n_slots);
                 }
@@ -4555,6 +4582,12 @@ struct llama_moe_cache::impl {
                     spec_max = std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_PREFETCH_MAX")));
                 }
                 spec_demote    = getenv("LLAMA_EXPERT_STORE_PREFETCH_DEMOTE") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_DEMOTE")[0] == '1';
+                spec_remote    = getenv("LLAMA_EXPERT_STORE_PREFETCH_REMOTE") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_REMOTE")[0] == '1';
+                pf_eval_dry    = getenv("LLAMA_EXPERT_STORE_PREFETCH_EVAL") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_EVAL")[0] == '1';
+                pf_early       = getenv("LLAMA_EXPERT_STORE_PREFETCH_EARLY") != nullptr && getenv("LLAMA_EXPERT_STORE_PREFETCH_EARLY")[0] == '1';
+                pf_eval_ids.assign(model.layers.size(), {});
+                pf_eval_cls.assign(model.layers.size(), {});
+                pf_eval_all.assign(model.layers.size(), {});
                 prefetch_input = getenv("LLAMA_EXPERT_STORE_PREFETCH_INPUT") != nullptr ? atoi(getenv("LLAMA_EXPERT_STORE_PREFETCH_INPUT")) : 0;
                 spec_uring     = pool->use_uring;
                 if (getenv("LLAMA_EXPERT_STORE_PREFETCH_URING") != nullptr) {
@@ -4590,6 +4623,12 @@ struct llama_moe_cache::impl {
                     LLAMA_LOG_INFO("%s: expert store: predictive prefetch on (the next layer's predicted misses are read by a side reader, %u pieces of %zu KiB in flight at most through %s, %d records per post at most, unused predictions %s, router input %d, posted by the %s)\n", __func__,
                         spec_depth, pool_chunk/1024, spec_uring ? "one io_uring ring" : "pread threads", spec_max, spec_demote ? "demoted" : "kept", prefetch_input,
                         slots_on_gpu ? "GPU's host hook" : "CPU graph hook");
+                    if (pf_eval_dry) {
+                        LLAMA_LOG_INFO("%s: expert store: predictive prefetch: measure only (LLAMA_EXPERT_STORE_PREFETCH_EVAL=1): predictions are scored, nothing is read\n", __func__);
+                    }
+                    if (spec_remote) {
+                        LLAMA_LOG_INFO("%s: expert store: predictive prefetch: predicted misses a remote box holds are read here too\n", __func__);
+                    }
                 } else {
                     prefetch = false;
                     LLAMA_LOG_WARN("%s: expert store: predictive prefetch: the speculative reader could not start, off\n", __func__);
@@ -4764,7 +4803,9 @@ struct llama_moe_cache::impl {
         // the memory valve releases slots under the same lock, and never those of the last layers looked up: the
         // split GEMV's early lookup leaves its misses' reads in flight on the fill thread until the late lookup
         std::lock_guard<std::recursive_mutex> lock(self->lru_mutex);
-        self->protect_layer(it->second, ids, (size_t) n_ids);
+        if (!(kind == 1 && self->pf_eval_dry)) { // a measure-only prediction must not change what is evictable
+            self->protect_layer(it->second, ids, (size_t) n_ids);
+        }
         if (slot_map == self->layers[it->second].prefill_map) {
             self->fill_bank(it->second, ids, (size_t) n_ids);
             return;
@@ -4807,7 +4848,8 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const bool lfu = groups[layers[it->second].ig].lru.lfu;
-            if (!lfu) {
+            const bool pf_dry = pf_eval_dry && strncmp(node->name, "moe_prefetch-", 13) == 0; // measure-only prediction
+            if (!lfu && !pf_dry) {
                 protect_layer(it->second, nullptr, 0);
             }
             const ggml_tensor * sel  = node->src[1];
@@ -4823,7 +4865,7 @@ struct llama_moe_cache::impl {
                 }
                 continue;
             }
-            if (lfu) {
+            if (lfu && !pf_dry) {
                 protect_layer(it->second, (const int32_t *) sel->data, (size_t) ggml_nelements(sel));
             }
             if (strncmp(node->name, "moe_prefetch_self-", 18) == 0) {
@@ -5004,6 +5046,7 @@ struct llama_moe_cache::impl {
         if (n_ids != (size_t) n_expert_used) {
             prediction_discard();
         } else {
+            pf_eval_score(il, ids_data, n_ids);
             prediction_measure(il, ids_data, n_ids);
         }
         layer & l = layers[il];
@@ -5024,7 +5067,7 @@ struct llama_moe_cache::impl {
         // a batch of more than 32 tokens is prefill: its fills must not evict the generation's working set
         const bool promote = prefill_promote || n_expert_used <= 0 || n_ids <= (size_t) 32*n_expert_used;
         fill_real(il, ids_data, n_ids, promote, n_hit);
-        if (g.lru.n_hbm > 0 && promote && !prefetch) {
+        if (g.lru.n_hbm > 0 && promote && (!prefetch || pf_eval_dry)) { // measure-only keeps the tier as without the prefetch
             hbm_tier(il, g);
         }
         const auto t2 = std::chrono::steady_clock::now();
@@ -5336,6 +5379,7 @@ struct llama_moe_cache::impl {
         group & g = groups[l.ig];
         GGML_ASSERT(split && n_ids == (size_t) n_expert_used);
         trace_fill(il, ids_data, n_ids, TRACE_DECODE);
+        pf_eval_score(il, ids_data, n_ids);
         prediction_measure(il, ids_data, n_ids);
         const auto t0 = std::chrono::steady_clock::now();
         if (split_il >= 0) {
@@ -5391,7 +5435,8 @@ struct llama_moe_cache::impl {
                 for (size_t i = 0; i < n_ids; ++i) {
                     const int32_t x = ids_data[i];
                     int bx = taken < cap ? box_of(x, false) : -1;
-                    if (bx < 0 && taken < cap && remote_single_offload > 0 && taken_resident < (size_t) remote_single_offload && g.lru.slot_map[il][x] >= 0) {
+                    if (bx < 0 && taken < cap && remote_single_offload > 0 && taken_resident < (size_t) remote_single_offload && g.lru.slot_map[il][x] >= 0 &&
+                            !(prefetch && prefetched[(size_t) il*store.n_expert + x])) { // a record the prefetch just read is computed here
                         // single-token offload: a resident expert the box holds goes there instead of being read here
                         bx = box_of(x, true);
                         taken_resident += bx >= 0;
@@ -6162,6 +6207,71 @@ struct llama_moe_cache::impl {
         t_self_io_us += t_fill_io_us;
     }
 
+    // the class of expert x of layer il now: 0 in the bank (complete or being read), 1 a miss no box holds, 2 a miss a
+    // box holds (whether the box is up or not: the set, not the moment)
+    int8_t pf_eval_class(int32_t il, int32_t x) const {
+        const group & g = groups[layers[il].ig];
+        if (g.lru.slot_map[il][x] >= 0) {
+            return 0;
+        }
+        return remote_on() && !remote_box.empty() && remote_box[(size_t) il*store.n_expert + x] > 0 ? 2 : 1;
+    }
+
+    void pf_eval_record(int32_t il, const int32_t * ids_data, size_t n_ids) {
+        if (layers[il].ig < 0) {
+            return;
+        }
+        pf_eval_ids[il].assign(ids_data, ids_data + n_ids);
+        pf_eval_cls[il].resize(n_ids);
+        for (size_t i = 0; i < n_ids; ++i) {
+            pf_eval_cls[il][i] = pf_eval_class(il, ids_data[i]);
+        }
+        // the real ids are classed from this snapshot too: with reads on, a correct prediction is resident by the
+        // early lookup, and recall must count it as the miss it was when the prediction was made
+        pf_eval_all[il].resize(store.n_expert);
+        for (uint32_t x = 0; x < store.n_expert; ++x) {
+            pf_eval_all[il][x] = pf_eval_class(il, (int32_t) x);
+        }
+        pf_eval_t_post = std::chrono::steady_clock::now();
+        pf_eval_il = il;
+    }
+
+    // at the real selection of layer il (the early lookup of the split, or the decode fill), before its plan: the
+    // real ids against the prediction posted for it, both classed by the snapshot taken at the post
+    void pf_eval_score(int32_t il, const int32_t * ids_data, size_t n_ids) {
+        if (!prefetch || pf_eval_ids.empty() || pf_eval_ids[il].empty()) {
+            return;
+        }
+        if (pf_eval_il == il) {
+            pf_eval_lag_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - pf_eval_t_post).count();
+        }
+        const std::vector<int32_t> & pid = pf_eval_ids[il];
+        const std::vector<int8_t>  & pcl = pf_eval_cls[il];
+        pf_eval_pairs++;
+        pf_eval_real[0] += n_ids;
+        for (size_t i = 0; i < n_ids; ++i) {
+            const int8_t c = pf_eval_all[il][ids_data[i]];
+            if (c > 0) {
+                pf_eval_real[c]++;
+            }
+        }
+        static const size_t ks[3] = { 1, 2, 4 };
+        for (int c = 0; c < 3; ++c) {
+            for (int ik = 0; ik < 3; ++ik) {
+                size_t taken = 0;
+                for (size_t i = 0; i < pid.size() && taken < ks[ik]; ++i) {
+                    if (pcl[i] == 0 || (c > 0 && pcl[i] != c)) {
+                        continue;
+                    }
+                    taken++;
+                    pf_eval_pick[c][ik]++;
+                    pf_eval_tp[c][ik] += std::find(ids_data, ids_data + n_ids, pid[i]) != ids_data + n_ids;
+                }
+            }
+        }
+        pf_eval_ids[il].clear();
+    }
+
     void prediction_measure(int32_t il, const int32_t * ids_data, size_t n_ids) {
         if (!prefetch || prediction_ids[il].empty()) {
             return;
@@ -6290,8 +6400,14 @@ struct llama_moe_cache::impl {
             ids_data = cols_predict;
         }
         prediction_ids[il].assign(ids_data, ids_data + n_ids);
+        if (!columns) {
+            pf_eval_record(il, ids_data, n_ids);
+        }
+        if (pf_eval_dry) {
+            return;
+        }
         spec_reclaim(); // a prediction not started by now is stale
-        if (remote_on() && !remote_cols && !remote_shadow && l.rpost_map != nullptr) {
+        if (remote_on() && !remote_cols && !remote_shadow && l.rpost_map != nullptr && !spec_remote) {
             // the remote experts are not read ahead: saving the drive those reads is the point
             remote_pf.clear();
             for (size_t i = 0; i < n_ids; ++i) {
@@ -6301,6 +6417,22 @@ struct llama_moe_cache::impl {
             }
             ids_data = remote_pf.data();
             n_ids = remote_pf.size();
+        }
+        if (g.lru.lfu && !columns) {
+            // LFU: plan only the predicted misses that will be read, best first, so the guess neither raises the
+            // use counts of the experts it names nor touches the resident ones (the real fill counts real uses)
+            pf_sel.clear();
+            for (size_t i = 0; i < n_ids && pf_sel.size() < predict_cap; ++i) {
+                if (g.lru.slot_map[il][ids_data[i]] < 0) {
+                    pf_sel.push_back(ids_data[i]);
+                }
+            }
+            if (pf_sel.empty()) {
+                n_prefetch_calls++;
+                return;
+            }
+            ids_data = pf_sel.data();
+            n_ids = pf_sel.size();
         }
         const int32_t previous_skip = g.lru.skip_layer;
         const int32_t executing_il = split_il >= 0 ? split_il : last_fill_il;
@@ -6331,13 +6463,36 @@ struct llama_moe_cache::impl {
             }
         }
         size_t n_hit = 0;
+        // posted early (LLAMA_EXPERT_STORE_PREFETCH_EARLY), the prediction arrives between the early and the real
+        // lookup of the executing layer, whose real lookup still needs this group's plan state: the selected experts
+        // the plan left in lru.uniq (spec_adopt waits for their records) and the fills (its accounting). Kept aside.
+        const bool between = split_il >= 0;
+        if (between && !g.lru.lfu) {
+            // only the LFU plan keeps the executing layer's slots out of the victim search (skip_layer, the protected
+            // layers and the victim count above); under LRU an early-posted prediction is dropped
+            return;
+        }
+        if (between) {
+            pf_keep_uniq.assign(g.lru.uniq.begin(), g.lru.uniq.end());
+            pf_keep_fills.assign(fills.begin(), fills.end());
+        }
+        g.lru.count = false;
         const bool planned = g.lru.plan(il, ids_data, n_ids, fills, n_hit, true);
+        g.lru.count = true;
         g.lru.skip_layer = previous_skip;
+        auto restore = [&]() {
+            if (between) {
+                g.lru.uniq.assign(pf_keep_uniq.begin(), pf_keep_uniq.end());
+                fills.assign(pf_keep_fills.begin(), pf_keep_fills.end());
+            }
+        };
         if (!planned) {
+            restore();
             return;
         }
         n_prefetch_calls++;
         if (fills.empty()) {
+            restore();
             return;
         }
         // the ids come best first per token: read the misses in that order, and only the first spec_max
@@ -6387,6 +6542,7 @@ struct llama_moe_cache::impl {
         spec_recs.clear();
         n_spec_posts++;
         n_prefetch_reads += fills.size();
+        restore();
     }
 
     // --- cache snapshot: which experts are resident, their recency and use counts (the bytes are re-read from the store) ---
@@ -6640,6 +6796,19 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: expert store: prefetch: %llu predicted misses read, %llu of them used by the real fill (%.1f%%)\n", func,
                 (unsigned long long) n_prefetch_reads, (unsigned long long) n_prefetch_used,
                 n_prefetch_reads ? 100.0*n_prefetch_used/n_prefetch_reads : 0.0);
+            if (pf_eval_pairs > 0) {
+                const double np = (double) pf_eval_pairs;
+                LLAMA_LOG_INFO("%s: expert store: prefetch accuracy: %llu predicted layers, %.2f ms post to early lookup; real misses per layer: %.2f local, %.2f remote-held (of %.1f ids)\n", func,
+                    (unsigned long long) pf_eval_pairs, pf_eval_lag_us/1e3/np, pf_eval_real[1]/np, pf_eval_real[2]/np, pf_eval_real[0]/np);
+                static const char * cname[3] = { "any miss", "local", "remote-held" };
+                for (int c = 0; c < 3; ++c) {
+                    const uint64_t den = c == 0 ? pf_eval_real[1] + pf_eval_real[2] : pf_eval_real[c];
+                    LLAMA_LOG_INFO("%s: expert store: prefetch accuracy, %s: k=1 precision %.1f%% recall %.1f%% (%.2f/layer); k=2 %.1f%% %.1f%% (%.2f/layer); k=4 %.1f%% %.1f%% (%.2f/layer)\n", func, cname[c],
+                        pf_eval_pick[c][0] ? 100.0*pf_eval_tp[c][0]/pf_eval_pick[c][0] : 0.0, den ? 100.0*pf_eval_tp[c][0]/den : 0.0, pf_eval_pick[c][0]/np,
+                        pf_eval_pick[c][1] ? 100.0*pf_eval_tp[c][1]/pf_eval_pick[c][1] : 0.0, den ? 100.0*pf_eval_tp[c][1]/den : 0.0, pf_eval_pick[c][1]/np,
+                        pf_eval_pick[c][2] ? 100.0*pf_eval_tp[c][2]/pf_eval_pick[c][2] : 0.0, den ? 100.0*pf_eval_tp[c][2]/den : 0.0, pf_eval_pick[c][2]/np);
+                }
+            }
             LLAMA_LOG_INFO("%s: expert store: prefetch: %llu posts, %.2f records queued per post, %llu handed back unread, %llu adopted in flight (%.3f ms per wait, %llu waits)\n", func,
                 (unsigned long long) n_spec_posts, n_spec_posts ? (double) (n_prefetch_reads)/n_spec_posts : 0.0,
                 (unsigned long long) n_spec_reclaimed, (unsigned long long) n_spec_adopted,
@@ -7409,6 +7578,14 @@ ggml_tensor * llama_moe_cache::get_experts_split(const ggml_tensor * w) const {
 
 bool llama_moe_cache::self_prefetch_enabled() const {
     return pimpl->self_prefetch;
+}
+
+bool llama_moe_cache::prefetch_early() const {
+    return pimpl->prefetch && pimpl->split && pimpl->pf_early;
+}
+
+bool llama_moe_cache::shared_early() const {
+    return pimpl->split && pimpl->shared_early;
 }
 
 bool llama_moe_cache::lookups_on_gpu() const {
