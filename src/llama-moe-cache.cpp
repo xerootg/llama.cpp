@@ -2611,14 +2611,16 @@ struct llama_moe_cache::impl {
     // single-token path (no REMOTE_COLS), both off by default:
     //  - LLAMA_EXPERT_STORE_REMOTE_BOX_ROWS=<n>[,<n>...] caps the rows each box gets per layer (in box order, the last
     //    repeats), under the global cap (REMOTE_ROWS and the late matmul's free rows);
-    //  - LLAMA_EXPERT_STORE_REMOTE_ADAPT=1 adapts each box's cap between 1 and its static cap from whether its replies
+    //  - LLAMA_EXPERT_STORE_REMOTE_ADAPT=1 adapts each box's cap between 0 and its static cap from whether its replies
     //    are complete when the real lookup comes: one fewer after a reply it had to wait for longer than
     //    LLAMA_EXPERT_STORE_REMOTE_ADAPT_WAIT_US (default 100) or that missed, one more after
     //    LLAMA_EXPERT_STORE_REMOTE_ADAPT_GROW (default 8) replies in a row that were already complete.
-    // With either on, the rows that go remote are chosen by value when a cap binds: first the selected experts the
-    // Spark would read from the store (not resident), best router score first, then resident ones (REMOTE_SINGLE),
-    // which only save a bank read and are offloaded only while the late matmul still has a free row for their fallback.
-    // An expert listed in two boxes' sets goes to the second when the first has no room left.
+    // With either on, the rows that go remote are chosen by value: first the selected experts the Spark would read
+    // from the store (not resident), best router score first, then resident ones (REMOTE_SINGLE). A store read always
+    // goes to a box that holds it, over the box's cap if need be (measured: a 16 MB Q4 record from the NVMe takes
+    // longer than even a late reply, so keeping it local only moves the wait), so the caps decide the resident
+    // offloads: those only save a bank read and are sent while the box is under its cap and the late matmul still has a
+    // free row for their fallback. An expert listed in two boxes' sets goes to the second when the first is full.
     bool     remote_single_shape = false;
     std::vector<int> remote_single_cap_max;   // per box: static cap of the single-token path
     std::vector<int> remote_single_cap, remote_single_good; // per box: current cap, early replies in a row
@@ -4491,7 +4493,7 @@ struct llama_moe_cache::impl {
                                 for (size_t bx = 0; bx < remotes.size(); ++bx) {
                                     const int cmax = per.empty() ? remote_rows_max : per[std::min(bx, per.size() - 1)];
                                     remote_single_cap_max.push_back(cmax);
-                                    remote_single_cap.push_back(remote_adapt ? 1 : cmax); // adaptive: start at one row and climb
+                                    remote_single_cap.push_back(remote_adapt ? 1 : cmax); // adaptive: start at one row
                                     remote_single_good.push_back(0);
                                     caps += (bx ? "," : "") + std::to_string(cmax);
                                 }
@@ -5461,7 +5463,9 @@ struct llama_moe_cache::impl {
                     // per-box caps: store reads first (best score first), then resident experts while the late matmul
                     // keeps a free row for each one's fallback; an expert in two sets takes the alternate box when the
                     // first is full
-                    auto pick = [&](int32_t x) -> int {
+                    // a box under its cap (the first one holding x, then the alternate); a store read with both boxes
+                    // full still goes to a usable box (hard = false): a late reply costs less than the read
+                    auto pick = [&](int32_t x, bool hard) -> int {
                         const size_t k = (size_t) il*store.n_expert + x;
                         const int b1 = (int) remote_box[k] - 1;
                         if (b1 >= 0 && remote_usable[b1] && remote_cnt[b1] < remote_single_cap[b1]) {
@@ -5472,9 +5476,10 @@ struct llama_moe_cache::impl {
                             n_rs_alt++;
                             return b2;
                         }
-                        if (b1 >= 0 || b2 >= 0) {
-                            n_rs_capped++;
+                        if (!hard) {
+                            return b1 >= 0 && remote_usable[b1] ? b1 : b2 >= 0 && remote_usable[b2] ? b2 : -1;
                         }
+                        n_rs_capped += b1 >= 0 || b2 >= 0;
                         return -1;
                     };
                     auto in_set = [&](int32_t x) {
@@ -5495,7 +5500,7 @@ struct llama_moe_cache::impl {
                     for (size_t i = 0; i < n_ids && taken < cap; ++i) {
                         const int32_t x = ids_data[i];
                         if (g.lru.slot_map[il][x] < 0 && in_set(x)) {
-                            const int bx = pick(x);
+                            const int bx = pick(x, false);
                             if (bx >= 0) {
                                 remote_box_pick[i] = bx;
                                 remote_cnt[bx]++;
@@ -5510,7 +5515,7 @@ struct llama_moe_cache::impl {
                         }
                         const int32_t sl = g.lru.slot_map[il][x];
                         if (sl >= 0 && in_set(x)) {
-                            const int bx = pick(x);
+                            const int bx = pick(x, true);
                             if (bx >= 0) {
                                 remote_box_pick[i] = bx;
                                 remote_cnt[bx]++;
@@ -6162,8 +6167,8 @@ struct llama_moe_cache::impl {
                         if (remote_adapt) {
                             int & cur = remote_single_cap[bx];
                             if (!ok || waited > remote_adapt_wait_us) {
-                                n_rs_shrink += cur > 1;
-                                cur = std::max(1, cur - 1);
+                                n_rs_shrink += cur > 0;
+                                cur = std::max(0, cur - 1);
                                 remote_single_good[bx] = 0;
                             } else if (early_done && ++remote_single_good[bx] >= remote_adapt_grow) {
                                 n_rs_grow += cur < remote_single_cap_max[bx];
