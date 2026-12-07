@@ -175,6 +175,7 @@ struct moe_cache_lru {
 
     // Volatile LFU state, independent of the snapshot's HBM use counts.
     bool lfu = false;
+    bool count = true; // false while the predictive prefetch plans: a guess is not a use (LFU frequencies)
     const int32_t * protected_layers = nullptr; // owner's four layers the GPU may still read
     const std::vector<int32_t> * protected_keys = nullptr; // selected keys in those layers
     const size_t * protected_lengths = nullptr;
@@ -359,7 +360,9 @@ struct moe_cache_lru {
             if (needed > 0) {
                 return false; // no partial reservations if all remaining slots are protected
             }
-            count_frequency(il);
+            if (count) {
+                count_frequency(il);
+            }
         }
         int32_t * slots = slot_map[il];
 
@@ -2469,6 +2472,7 @@ struct llama_moe_cache::impl {
     // LLAMA_EXPERT_STORE_PREFETCH_REMOTE=1: predicted misses a remote box holds are read here too (by default they are
     // left to the box); a correct one is complete in the bank at the next early lookup and never goes to the box
     bool     spec_remote = false;
+    std::vector<int32_t> pf_sel;     // the predicted misses an LFU prefetch plans
     bool     shared_early = false;   // LLAMA_EXPERT_STORE_SHARED_EARLY=1, see llama_moe_cache::shared_early
     // LLAMA_EXPERT_STORE_PREFETCH_EVAL=1: measure only. The prediction is posted and scored against the real selection,
     // but nothing is planned or read, so the bank evolves exactly as without the prefetch. The accuracy counters below
@@ -6396,6 +6400,22 @@ struct llama_moe_cache::impl {
             ids_data = remote_pf.data();
             n_ids = remote_pf.size();
         }
+        if (g.lru.lfu && !columns) {
+            // LFU: plan only the predicted misses that will be read, best first, so the guess neither raises the
+            // use counts of the experts it names nor touches the resident ones (the real fill counts real uses)
+            pf_sel.clear();
+            for (size_t i = 0; i < n_ids && pf_sel.size() < predict_cap; ++i) {
+                if (g.lru.slot_map[il][ids_data[i]] < 0) {
+                    pf_sel.push_back(ids_data[i]);
+                }
+            }
+            if (pf_sel.empty()) {
+                n_prefetch_calls++;
+                return;
+            }
+            ids_data = pf_sel.data();
+            n_ids = pf_sel.size();
+        }
         const int32_t previous_skip = g.lru.skip_layer;
         const int32_t executing_il = split_il >= 0 ? split_il : last_fill_il;
         if (g.lru.lfu) {
@@ -6425,7 +6445,9 @@ struct llama_moe_cache::impl {
             }
         }
         size_t n_hit = 0;
+        g.lru.count = false;
         const bool planned = g.lru.plan(il, ids_data, n_ids, fills, n_hit, true);
+        g.lru.count = true;
         g.lru.skip_layer = previous_skip;
         if (!planned) {
             return;
