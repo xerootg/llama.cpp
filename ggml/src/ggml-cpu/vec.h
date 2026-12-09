@@ -616,6 +616,94 @@ inline static void ggml_vec_mad_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, 
     }
 }
 
+// Several F16 rows against one shared F16 row x, for the heads of a GQA group in flash attention.
+// Each result is bit-identical to the single-row function (same vector ops in the same order per
+// row); the shared row is loaded and converted once per vector instead of once per row.
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+#define GGML_VEC_F16_MULTI 1
+#endif
+
+// s[k] = dot(x, y[k]), as ggml_vec_dot_f16(n, &s[k], 0, x, 0, y[k], 0, 1)
+inline static void ggml_vec_dot_f16_multi(const int n, const int nk, float * GGML_RESTRICT s, ggml_fp16_t * GGML_RESTRICT x, ggml_fp16_t * const * GGML_RESTRICT y) {
+    int k0 = 0;
+#if defined(GGML_VEC_F16_MULTI)
+    // three rows at a time keeps the accumulators in registers
+    const int np = (n & ~(GGML_F16_DOT_STEP - 1));
+
+    for (; k0 + 3 <= nk; k0 += 3) {
+        GGML_F16_DOT_VEC sum[3][GGML_F16_DOT_ARR];
+        for (int k = 0; k < 3; k++) {
+            for (int j = 0; j < GGML_F16_DOT_ARR; j++) {
+                sum[k][j] = GGML_F16_DOT_VEC_ZERO;
+            }
+        }
+
+        for (int i = 0; i < np; i += GGML_F16_DOT_STEP) {
+            for (int j = 0; j < GGML_F16_DOT_ARR; j++) {
+                const GGML_F16_DOT_VEC ax = GGML_F16_DOT_VEC_LOAD(x + i + j*GGML_F16_DOT_EPR, j);
+                for (int k = 0; k < 3; k++) {
+                    const GGML_F16_DOT_VEC ay = GGML_F16_DOT_VEC_LOAD(y[k0 + k] + i + j*GGML_F16_DOT_EPR, j);
+                    sum[k][j] = GGML_F16_DOT_VEC_FMA(sum[k][j], ax, ay);
+                }
+            }
+        }
+
+        for (int k = 0; k < 3; k++) {
+            ggml_float sumf = 0.0;
+
+            // reduce sum0..sum3 to sum0
+            GGML_F16_DOT_VEC_REDUCE(sumf, sum[k]);
+
+            // leftovers
+            for (int i = np; i < n; ++i) {
+                sumf += (ggml_float)(GGML_CPU_FP16_TO_FP32(x[i])*GGML_CPU_FP16_TO_FP32(y[k0 + k][i]));
+            }
+
+            s[k0 + k] = sumf;
+        }
+    }
+#endif
+    for (; k0 < nk; k0++) {
+        ggml_vec_dot_f16(n, &s[k0], 0, x, 0, y[k0], 0, 1);
+    }
+}
+
+// y[k] += x*v[k], as ggml_vec_mad_f16(n, y[k], x, v[k])
+inline static void ggml_vec_mad_f16_multi(const int n, const int nk, ggml_fp16_t * const * GGML_RESTRICT y, const ggml_fp16_t * GGML_RESTRICT x, const float * GGML_RESTRICT v) {
+#if defined(GGML_VEC_F16_MULTI)
+    const int np = (n & ~(GGML_F16_STEP - 1));
+
+    for (int i = 0; i < np; i += GGML_F16_STEP) {
+        GGML_F16_VEC ax[GGML_F16_ARR];
+        for (int j = 0; j < GGML_F16_ARR; j++) {
+            ax[j] = GGML_F16_VEC_LOAD(x + i + j*GGML_F16_EPR, j);
+        }
+        for (int k = 0; k < nk; k++) {
+            const GGML_F16_VEC vx = GGML_F16_VEC_SET1(v[k]);
+
+            GGML_F16_VEC ay[GGML_F16_ARR];
+            for (int j = 0; j < GGML_F16_ARR; j++) {
+                ay[j] = GGML_F16_VEC_LOAD(y[k] + i + j*GGML_F16_EPR, j);
+                ay[j] = GGML_F16_VEC_FMA(ay[j], ax[j], vx);
+
+                GGML_F16_VEC_STORE(y[k] + i + j*GGML_F16_EPR, ay, j);
+            }
+        }
+    }
+
+    // leftovers
+    for (int k = 0; k < nk; k++) {
+        for (int i = np; i < n; ++i) {
+            y[k][i] = GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(y[k][i]) + GGML_CPU_FP16_TO_FP32(x[i])*v[k]);
+        }
+    }
+#else
+    for (int k = 0; k < nk; k++) {
+        ggml_vec_mad_f16(n, y[k], x, v[k]);
+    }
+#endif
+}
+
 // xs and vs are byte strides of x and v
 inline static void ggml_vec_mad_f32_unroll(const int n, const int xs, const int vs, float * GGML_RESTRICT y, const float * GGML_RESTRICT xv, const float * GGML_RESTRICT vv) {
 
