@@ -1193,6 +1193,48 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+// GGML_CPU_VEC_DOT_NC=0 disables the multi-column kernels; read once in ggml_cpu_init()
+static bool ggml_cpu_vec_dot_nc = true;
+
+// Few src1 columns (speculative verification, small batches): decode each src0 row once and dot it into up to
+// GGML_VEC_DOT_NC_MAX columns at a time. The results are bit-identical to the per-column vec_dot loop below.
+static void ggml_compute_forward_mul_mat_one_chunk_nc(
+    const struct ggml_tensor * src0,
+    struct ggml_tensor * dst,
+    ggml_vec_dot_t const vec_dot,
+    ggml_vec_dot_nc_t const vec_dot_nc,
+    const void * wdata,
+    const size_t row_size,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end) {
+
+    const int64_t ne00 = src0->ne[0];
+    const size_t  nb01 = src0->nb[1];
+    const size_t  nb1  = dst->nb[1];
+
+    const int64_t blck_0 = 16;
+
+    for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += GGML_VEC_DOT_NC_MAX) {
+        const int64_t nc = MIN(GGML_VEC_DOT_NC_MAX, ir1_end - iir1);
+
+        const char * src1_col = (const char *) wdata + iir1*row_size;
+        float      * dst_col  = (float *) ((char *) dst->data + iir1*nb1);
+
+        for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+            for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
+                const char * src0_row = (const char *) src0->data + ir0*nb01;
+                if (nc == 1) {
+                    vec_dot(ne00, &dst_col[ir0], 0, src0_row, 0, src1_col, 0, 1);
+                } else {
+                    vec_dot_nc(ne00, nc, &dst_col[ir0], nb1/sizeof(float), src0_row, src1_col, row_size);
+                }
+            }
+        }
+    }
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1229,6 +1271,17 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     assert(ne12 % ne02 == 0);
     assert(ne13 % ne03 == 0);
+
+    // several src1 columns of one 2D matrix: use the multi-column kernel if the type has one
+    if (ggml_cpu_vec_dot_nc && !params->use_ref && num_rows_per_vec_dot == 1 && ir1_end - ir1_start > 1 &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && (src1_cont || src1->type != vec_dot_type)) {
+        ggml_vec_dot_nc_t const vec_dot_nc = ggml_get_vec_dot_nc(type);
+        if (vec_dot_nc != NULL) {
+            ggml_compute_forward_mul_mat_one_chunk_nc(src0, dst, vec_dot, vec_dot_nc, wdata, row_size,
+                    ir0_start, ir0_end, ir1_start, ir1_end);
+            return;
+        }
+    }
 
     // block-tiling attempt
     const int64_t blck_0 = 16;
@@ -4253,6 +4306,11 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_CPU_VEC_DOT_NC");
+            ggml_cpu_vec_dot_nc = (env == NULL || atoi(env) != 0);
         }
 
         is_first_call = false;

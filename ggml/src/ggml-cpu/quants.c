@@ -1376,3 +1376,8 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
+
+ggml_vec_dot_nc_t ggml_get_vec_dot_nc_generic(enum ggml_type type) {
+    GGML_UNUSED(type);
+    return NULL;
+}
