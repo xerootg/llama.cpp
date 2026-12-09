@@ -101,6 +101,17 @@ void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+// Multi-column dot product: s[c*bs] = dot(vx, vy + c*by) for 0 <= c < nc, nc <= GGML_VEC_DOT_NC_MAX.
+// The weight row vx is decoded once for all nc columns. Every column is bit-identical to a call of the
+// type's vec_dot, so the kernel can replace a per-column vec_dot loop without changing results.
+#define GGML_VEC_DOT_NC_MAX 8
+typedef void (*ggml_vec_dot_nc_t)(int n, int nc, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+                                  const void * GGML_RESTRICT vy, size_t by);
+
+// returns NULL if there is no multi-column kernel for this type and CPU
+ggml_vec_dot_nc_t ggml_get_vec_dot_nc(enum ggml_type type);
+ggml_vec_dot_nc_t ggml_get_vec_dot_nc_generic(enum ggml_type type);
+
 #ifdef __cplusplus
 }
 #endif
