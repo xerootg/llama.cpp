@@ -8917,6 +8917,284 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// Online-softmax attention of ng query heads (iq2 .. iq2 + ng - 1) of query row (iq1, iq3) over
+// keys [ic_start, ic_end). The heads must share their K and V heads (GQA group): the key loop is
+// outermost, so each K/V row is read (and V converted to F32) once for all ng heads. The per-head
+// arithmetic is the same sequence of operations for any ng, so the result does not depend on ng.
+static void ggml_compute_forward_flash_attn_ext_f16_heads(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        int64_t iq1, int64_t iq2, int64_t iq3, int64_t ng,
+        int64_t ic_start, int64_t ic_end,
+        float * partials, int64_t partial_stride) {
+
+    const bool write_partials = (partials != nullptr);
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
+    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+
+    const int64_t DK = nek0;
+    const int64_t DV = nev0;
+
+    GGML_ASSERT(ng >= 1 && ng <= GGML_FA_GQA_MAX);
+
+    // broadcast factors
+    const int64_t rk2 = neq2/nek2;
+    const int64_t rk3 = neq3/nek3;
+
+    const int64_t rv2 = neq2/nev2;
+    const int64_t rv3 = neq3/nev3;
+
+    // k indices
+    const int64_t ik3 = iq3 / rk3;
+    const int64_t ik2 = iq2 / rk2;
+
+    // v indices
+    const int64_t iv3 = iq3 / rv3;
+    const int64_t iv2 = iq2 / rv2;
+
+    GGML_ASSERT((iq2 + ng - 1) / rk2 == ik2);
+    GGML_ASSERT((iq2 + ng - 1) / rv2 == iv2);
+
+    float scale         = 1.0f;
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+
+    memcpy(&scale,         (float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias,      (float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (float *) dst->op_params + 2, sizeof(float));
+
+    if (logit_softcap != 0) {
+        scale /= logit_softcap;
+    }
+
+    const uint32_t n_head      = neq2;
+    const uint32_t n_head_log2 = 1u << (uint32_t) floor(log2(n_head));
+
+    const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
+    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+
+    ggml_type         const k_vec_dot_type = ggml_get_type_traits_cpu(k->type)->vec_dot_type;
+    ggml_from_float_t const q_to_vec_dot   = ggml_get_type_traits_cpu(k_vec_dot_type)->from_float;
+    ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
+    ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
+
+    GGML_ASSERT((                            q_to_vec_dot) && "fattn: unsupported K-type");
+    GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
+
+    // per-thread scratch, after the per-thread buffers and the split-KV partials:
+    // [V32 (DV)] then per head [VKQ32 (DV)][VKQ16 (DV)][Q_q (DK)]
+    float * scratch = (float *) params->wdata
+        + params->nth*(DK + 2*DV + CACHE_LINE_SIZE_F32)
+        + neq2*params->nth*(2 + DV)
+        + params->ith*GGML_FA_GQA_SCRATCH(DK, DV);
+
+    float * V32 = scratch;
+
+    float               slope[GGML_FA_GQA_MAX];
+    float               S    [GGML_FA_GQA_MAX]; // sum
+    float               M    [GGML_FA_GQA_MAX]; // maximum KQ value
+    float             * VKQ32[GGML_FA_GQA_MAX]; // FP32 VKQ accumulator
+    ggml_fp16_t       * VKQ16[GGML_FA_GQA_MAX]; // FP16 VKQ accumulator
+    ggml_fp16_t       * Q_q  [GGML_FA_GQA_MAX]; // Q converted to quantized/FP16
+    const ggml_fp16_t * mp   [GGML_FA_GQA_MAX];
+
+    for (int64_t g = 0; g < ng; ++g) {
+        const uint32_t h = iq2 + g; // head index
+
+        slope[g] = (max_bias > 0.0f) ? h < n_head_log2 ? powf(m0, h + 1) : powf(m1, 2*(h - n_head_log2) + 1) : 1.0f;
+        S[g]     = 0.0f;
+        M[g]     = -INFINITY;
+        VKQ32[g] = scratch + DV + g*(2*DV + DK);
+        VKQ16[g] = (ggml_fp16_t *) (VKQ32[g] + 1*DV);
+        Q_q[g]   = (ggml_fp16_t *) (VKQ32[g] + 2*DV);
+
+        if (v->type == GGML_TYPE_F16) {
+            memset(VKQ16[g], 0, DV*sizeof(ggml_fp16_t));
+        } else {
+            memset(VKQ32[g], 0, DV*sizeof(float));
+        }
+
+        mp[g] = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + ((iq2 + g)%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+
+        const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + (iq2 + g)*nbq2 + iq3*nbq3));
+        q_to_vec_dot(pq, Q_q[g], DK);
+    }
+
+    // online softmax / attention
+    // loop over n_kv and n_head_kv
+    // ref: https://arxiv.org/pdf/2112.05682.pdf
+
+    const bool k_is_f16 = k->type == GGML_TYPE_F16;
+    const bool v_is_f16 = v->type == GGML_TYPE_F16;
+
+    for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
+        const char * v_data = (const char *) v->data + ( ic*nbv1 + iv2*nbv2 + iv3*nbv3);
+
+        // heads that see this key, with their mask values
+        int64_t       na = 0;
+        int64_t       act[GGML_FA_GQA_MAX];
+        float         mva[GGML_FA_GQA_MAX];
+        ggml_fp16_t * qa [GGML_FA_GQA_MAX];
+        ggml_fp16_t * va [GGML_FA_GQA_MAX];
+        float         sa [GGML_FA_GQA_MAX]; // KQ values
+        float         vsa[GGML_FA_GQA_MAX]; // post-softmax KQ values, expf(s - M)
+
+        for (int64_t g = 0; g < ng; ++g) {
+            const float mv = mp[g] ? slope[g]*GGML_CPU_FP16_TO_FP32(mp[g][ic]) : 0.0f;
+            if (mv == -INFINITY) {
+                continue;
+            }
+            act[na] = g;
+            mva[na] = mv;
+            qa [na] = Q_q[g];
+            va [na] = VKQ16[g];
+            na++;
+        }
+
+        if (na == 0) {
+            continue;
+        }
+
+        if (k_is_f16) {
+            ggml_vec_dot_f16_multi(DK, na, sa, (ggml_fp16_t *) ((char *) k->data + (ic*nbk1 + ik2*nbk2 + ik3*nbk3)), qa);
+        } else {
+            for (int64_t a = 0; a < na; ++a) {
+                kq_vec_dot(DK, &sa[a], 0, k_data, 0, qa[a], 0, 1);
+            }
+        }
+
+        if (!v_is_f16 && v_to_float) {
+            // convert the V row once for all heads of the group
+            v_to_float(v_data, V32, DV);
+        }
+
+        for (int64_t a = 0; a < na; ++a) {
+            const int64_t g = act[a];
+
+            float s = sa[a]; // KQ value
+
+            s = s*scale; // scale KQ value
+
+            if (logit_softcap != 0.0f) {
+                s = logit_softcap*tanhf(s);
+            }
+
+            s += mva[a]; // apply mask
+
+            const float Mold = M[g];
+
+            float ms = 1.0f; // upon new higher max val, scale VKQ and KQ sum with this value
+            float vs = 1.0f; // post-softmax KQ value, expf(s - M)
+
+            if (v_is_f16) {
+                if (s > M[g]) {
+                    // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
+                    M[g] = s;
+                    ms = expf(Mold - M[g]);
+
+                    // V = V*expf(Mold - M)
+                    ggml_vec_scale_f16(DV, VKQ16[g], ms);
+                } else {
+                    // no new maximum, ms == 1.0f, vs != 1.0f
+                    vs = expf(s - M[g]);
+                }
+            } else {
+                if (s > M[g]) {
+                    // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
+                    M[g] = s;
+                    ms = expf(Mold - M[g]);
+
+                    // V = V*expf(Mold - M)
+                    ggml_vec_scale_f32(DV, VKQ32[g], ms);
+                } else {
+                    // no new maximum, ms == 1.0f, vs != 1.0f
+                    vs = expf(s - M[g]);
+                }
+
+                // V += v*expf(s - M)
+                if (v_to_float) {
+                    ggml_vec_mad_f32(DV, VKQ32[g], V32, vs);
+                } else {
+                    // V is F32
+                    ggml_vec_mad_f32(DV, VKQ32[g], (const float *) v_data, vs);
+                }
+            }
+
+            vsa[a] = vs;
+
+            S[g] = S[g]*ms + vs; // scale and increment sum with partial sum
+        }
+
+        if (v_is_f16) {
+            // V += v*expf(s - M), after each head's rescale above
+            ggml_vec_mad_f16_multi(DV, na, va, (const ggml_fp16_t *) v_data, vsa);
+        }
+    }
+
+    for (int64_t g = 0; g < ng; ++g) {
+        const uint32_t h = iq2 + g; // head index
+
+        if (v->type == GGML_TYPE_F16) {
+            for (int64_t d = 0; d < DV; ++d) {
+                VKQ32[g][d] = GGML_CPU_FP16_TO_FP32(VKQ16[g][d]);
+            }
+        }
+
+        // sinks - apply only on the first kv-chunk
+        if (sinks && ic_start == 0) {
+            const float s = ((float *)((char *) sinks->data))[h];
+
+            float ms = 1.0f;
+            float vs = 1.0f;
+
+            if (s > M[g]) {
+                ms = expf(M[g] - s);
+                M[g] = s;
+                ggml_vec_scale_f32(DV, VKQ32[g], ms);
+            } else {
+                vs = expf(s - M[g]);
+            }
+
+            S[g] = S[g]*ms + vs;
+        }
+
+        if (write_partials) {
+            // Write M, S, VKQ to partials for later reduction
+            // partials layout: [M, S, VKQ[DV]] per query head
+            const int64_t ir = iq3*neq2*neq1 + (iq2 + g)*neq1 + iq1;
+            float * partial = partials + ir * partial_stride;
+            partial[0] = M[g];
+            partial[1] = S[g];
+            memcpy(partial + 2, VKQ32[g], DV * sizeof(float));
+        } else {
+            // V /= S
+            const float S_inv = S[g] == 0.0f ? 0.0f : 1.0f/S[g];
+            ggml_vec_scale_f32(DV, VKQ32[g], S_inv);
+
+            // dst indices
+            const int64_t i1 = iq1;
+            const int64_t i2 = iq2 + g;
+            const int64_t i3 = iq3;
+
+            // permute(0, 2, 1, 3)
+            memcpy((char *) dst->data + (i3*ne2*ne1 + i2 + i1*ne1)*nb1, VKQ32[g], nb1);
+        }
+    }
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9515,6 +9793,13 @@ static void ggml_flash_attn_ext_reduce_partials(
     }
 }
 
+// GGML_CPU_FA_GQA=0 disables the GQA-grouped flash attention path (read per call so it can be
+// toggled at runtime, e.g. by tests comparing both paths)
+static bool ggml_fa_gqa_enabled(void) {
+    const char * env = getenv("GGML_CPU_FA_GQA");
+    return env == nullptr || env[0] == '\0' || atoi(env) != 0;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -9564,6 +9849,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_ref = params->use_ref;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+
+    // GQA: query heads that share a K/V head are processed together, so each K/V row is read
+    // (and converted) once per group instead of once per query head; results are bit-identical
+    const int64_t n_grp = (!use_ref && neq2/nek2 == neq2/nev2 && ggml_fa_gqa_enabled()) ? neq2/nek2 : 1;
+
     const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
@@ -9579,7 +9869,17 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t partial_stride = nth * partial_size;
         float *       chunk_partials = partials_base + ith * partial_size;
 
-        if (ic_start < nek1) {
+        if (ic_start < nek1 && n_grp > 1) {
+            // the heads of a GQA group walk the chunk together
+            for (int64_t q_head = 0; q_head < neq2; q_head += n_grp) {
+                for (int64_t h = q_head; h < q_head + n_grp; h += GGML_FA_GQA_MAX) {
+                    const int64_t ng = std::min<int64_t>(GGML_FA_GQA_MAX, q_head + n_grp - h);
+                    ggml_compute_forward_flash_attn_ext_f16_heads(
+                        params, dst, 0, h, 0, ng, ic_start, ic_end,
+                        chunk_partials, partial_stride);
+                }
+            }
+        } else if (ic_start < nek1) {
             for (int64_t q_head = 0; q_head < neq2; q_head++) {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     params, dst, q_head, q_head + 1, ic_start, ic_end,
@@ -9634,6 +9934,31 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 #endif
         use_tiled &= (DV % f32_epr == 0);
 #endif
+        if (!use_tiled && n_grp > 1) {
+            // work units: (iq3, iq1, K/V head, subgroup of its query heads); split the groups only
+            // as far as needed to give every thread a unit
+            const int64_t n_base = neq3*neq1*nek2;
+            const int64_t n_min  = (n_grp + GGML_FA_GQA_MAX - 1)/GGML_FA_GQA_MAX;
+            const int64_t n_want = (nth + n_base - 1)/n_base;
+            const int64_t n_sub0 = std::min(n_grp, std::max(n_min, n_want));
+            const int64_t gs     = (n_grp + n_sub0 - 1)/n_sub0;
+            const int64_t n_sub  = (n_grp + gs - 1)/gs;
+            const int64_t nunits = n_base*n_sub;
+
+            for (int64_t iu = ith; iu < nunits; iu = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                const int64_t isub = iu % n_sub;
+                const int64_t ik2  = (iu / n_sub) % nek2;
+                const int64_t iq1  = (iu / (n_sub*nek2)) % neq1;
+                const int64_t iq3  =  iu / (n_sub*nek2*neq1);
+
+                const int64_t h  = ik2*n_grp + isub*gs;
+                const int64_t ng = std::min(gs, (ik2 + 1)*n_grp - h);
+
+                ggml_compute_forward_flash_attn_ext_f16_heads(params, dst, iq1, h, iq3, ng, 0, nek1, nullptr, 0);
+            }
+            return;
+        }
+
         int current_chunk = ith;
 
         while (current_chunk < nchunk) {
