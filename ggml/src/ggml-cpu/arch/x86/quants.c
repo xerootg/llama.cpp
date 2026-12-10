@@ -4260,8 +4260,8 @@ static GGML_NC_INLINE void ggml_vec_dot_q3_K_q8_K_nc_impl(const int n, const int
         for (int j = 0; j < QK_K/128; ++j) {
             const __m256i q3bits = _mm256_loadu_si256((const __m256i*)q3); q3 += 32;
 
-            // q3 = low 2 bits - 4*(high bit not set), in [-4, 3]. vec_dot multiplies the two parts separately and
-            // subtracts the 16-bit products; neither of those saturates, so |q3| * sign(q8, q3) gives the same sums
+            // q3 = low 2 bits - 4*(high bit not set). Like vec_dot, multiply the two parts separately and subtract:
+            // |q3| * sign(q8, q3) would differ for q8 = -128, whose negation wraps
             const __m256i q3l_0 = _mm256_and_si256(q3bits, m3);
             const __m256i q3h_0 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_andnot_si256(hbits, _mm256_slli_epi16(mone, bit)), bit), 2);
             ++bit;
@@ -4274,15 +4274,6 @@ static GGML_NC_INLINE void ggml_vec_dot_q3_K_q8_K_nc_impl(const int n, const int
             const __m256i q3l_3 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 6), m3);
             const __m256i q3h_3 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_andnot_si256(hbits, _mm256_slli_epi16(mone, bit)), bit), 2);
             ++bit;
-
-            const __m256i w0 = _mm256_sub_epi8(q3l_0, q3h_0);
-            const __m256i w1 = _mm256_sub_epi8(q3l_1, q3h_1);
-            const __m256i w2 = _mm256_sub_epi8(q3l_2, q3h_2);
-            const __m256i w3 = _mm256_sub_epi8(q3l_3, q3h_3);
-            const __m256i a0 = _mm256_sign_epi8(w0, w0);
-            const __m256i a1 = _mm256_sign_epi8(w1, w1);
-            const __m256i a2 = _mm256_sign_epi8(w2, w2);
-            const __m256i a3 = _mm256_sign_epi8(w3, w3);
 
             const __m256i sc_0 = _mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(0));
             const __m256i sc_1 = _mm256_shuffle_epi8(scales[j], get_scale_shuffle_q3k(1));
@@ -4297,10 +4288,14 @@ static GGML_NC_INLINE void ggml_vec_dot_q3_K_q8_K_nc_impl(const int n, const int
                 const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)(q8 + 64));
                 const __m256i q8_3 = _mm256_loadu_si256((const __m256i*)(q8 + 96));
 
-                const __m256i p0 = _mm256_madd_epi16(sc_0, _mm256_maddubs_epi16(a0, _mm256_sign_epi8(q8_0, w0)));
-                const __m256i p1 = _mm256_madd_epi16(sc_1, _mm256_maddubs_epi16(a1, _mm256_sign_epi8(q8_1, w1)));
-                const __m256i p2 = _mm256_madd_epi16(sc_2, _mm256_maddubs_epi16(a2, _mm256_sign_epi8(q8_2, w2)));
-                const __m256i p3 = _mm256_madd_epi16(sc_3, _mm256_maddubs_epi16(a3, _mm256_sign_epi8(q8_3, w3)));
+                const __m256i p0 = _mm256_madd_epi16(sc_0,
+                        _mm256_sub_epi16(_mm256_maddubs_epi16(q3l_0, q8_0), _mm256_maddubs_epi16(q3h_0, q8_0)));
+                const __m256i p1 = _mm256_madd_epi16(sc_1,
+                        _mm256_sub_epi16(_mm256_maddubs_epi16(q3l_1, q8_1), _mm256_maddubs_epi16(q3h_1, q8_1)));
+                const __m256i p2 = _mm256_madd_epi16(sc_2,
+                        _mm256_sub_epi16(_mm256_maddubs_epi16(q3l_2, q8_2), _mm256_maddubs_epi16(q3h_2, q8_2)));
+                const __m256i p3 = _mm256_madd_epi16(sc_3,
+                        _mm256_sub_epi16(_mm256_maddubs_epi16(q3l_3, q8_3), _mm256_maddubs_epi16(q3h_3, q8_3)));
 
                 sumi[c] = _mm256_add_epi32(sumi[c], _mm256_add_epi32(_mm256_add_epi32(p0, p1), _mm256_add_epi32(p2, p3)));
             }

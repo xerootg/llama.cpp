@@ -5425,8 +5425,37 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
 // MUL_MAT with a few src1 columns: the CPU backend's multi-column kernels must match its reference
 // (one vec_dot per column) bit for bit; other backends use the usual MUL_MAT tolerance
 struct test_mul_mat_exact : public test_mul_mat {
-    test_mul_mat_exact(ggml_type type_a, int64_t m, int64_t n, int64_t k)
-        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+    test_mul_mat_exact(ggml_type type_a, int64_t m, int64_t n, int64_t k, ggml_type type_b = GGML_TYPE_F32)
+        : test_mul_mat(type_a, type_b, m, n, k, {1, 1}, {1, 1}) {}
+    // a prequantized Q8_K src1 gets raw values over the whole int8 range, -128 included, which ggml's own Q8_K
+    // quantizer never produces (it stops at -127)
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        std::uniform_int_distribution<int> dist(-128, 127);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_Q8_K) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            // block_q8_K: float d, int8_t qs[256], int16_t bsums[16]
+            const size_t bsize = ggml_type_size(GGML_TYPE_Q8_K);
+            GGML_ASSERT(bsize == sizeof(float) + 256 + 16*sizeof(int16_t) && ggml_is_contiguous(t));
+            std::vector<uint8_t> buf(ggml_nbytes(t));
+            for (size_t off = 0; off < buf.size(); off += bsize) {
+                const float d = 1.0f/127;
+                int8_t qs[256];
+                int16_t bsums[16] = {};
+                for (int j = 0; j < 256; ++j) {
+                    qs[j] = (int8_t) (j % 8 == 0 ? -128 : dist(rng));
+                    bsums[j/16] += qs[j];
+                }
+                memcpy(&buf[off], &d, sizeof(d));
+                memcpy(&buf[off + sizeof(d)], qs, sizeof(qs));
+                memcpy(&buf[off + sizeof(d) + sizeof(qs)], bsums, sizeof(bsums));
+            }
+            ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+        }
+    }
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_EXACT";
@@ -10743,6 +10772,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                              GGML_TYPE_IQ4_XS}) {
         for (int n = 1; n <= 7; ++n) {
             test_cases.emplace_back(new test_mul_mat_exact(type_a, 67, n, 4*256));
+            test_cases.emplace_back(new test_mul_mat_exact(type_a, 67, n, 4*256, GGML_TYPE_Q8_K));
         }
     }
 
