@@ -596,12 +596,7 @@ inline static void ggml_vec_dot_f16_multi(const int n, const int nk, float * GGM
     const int np = (n & ~(GGML_F16_DOT_STEP - 1));
 
     for (; k0 + 3 <= nk; k0 += 3) {
-        GGML_F16_DOT_VEC sum[3][GGML_F16_DOT_ARR];
-        for (int k = 0; k < 3; k++) {
-            for (int j = 0; j < GGML_F16_DOT_ARR; j++) {
-                sum[k][j] = GGML_F16_DOT_VEC_ZERO;
-            }
-        }
+        GGML_F16_DOT_VEC sum[3][GGML_F16_DOT_ARR] = { { GGML_F16_DOT_VEC_ZERO } };
 
         for (int i = 0; i < np; i += GGML_F16_DOT_STEP) {
             for (int j = 0; j < GGML_F16_DOT_ARR; j++) {

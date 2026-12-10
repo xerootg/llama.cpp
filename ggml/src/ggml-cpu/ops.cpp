@@ -9945,7 +9945,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             const int64_t n_sub  = (n_grp + gs - 1)/gs;
             const int64_t nunits = n_base*n_sub;
 
-            for (int64_t iu = ith; iu < nunits; iu = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            auto run_unit = [&](int64_t iu) {
                 const int64_t isub = iu % n_sub;
                 const int64_t ik2  = (iu / n_sub) % nek2;
                 const int64_t iq1  = (iu / (n_sub*nek2)) % neq1;
@@ -9955,6 +9955,18 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                 const int64_t ng = std::min(gs, (ik2 + 1)*n_grp - h);
 
                 ggml_compute_forward_flash_attn_ext_f16_heads(params, dst, iq1, h, iq3, ng, 0, nek1, nullptr, 0);
+            };
+
+            if (disable_chunking) {
+                // NUMA: one fixed contiguous range of units per thread, as the per-head path does
+                const int64_t per = (nunits + nth - 1)/nth;
+                for (int64_t iu = ith*per; iu < std::min(nunits, (ith + 1)*per); ++iu) {
+                    run_unit(iu);
+                }
+            } else {
+                for (int64_t iu = ith; iu < nunits; iu = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                    run_unit(iu);
+                }
             }
             return;
         }
