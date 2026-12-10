@@ -1,7 +1,7 @@
 // Checks that the CPU flash attention GQA-grouped path (query heads that share a K/V head walk the
 // keys together) gives bit-identical results to the one-head-at-a-time path (GGML_CPU_FA_GQA=0),
-// for the split-KV decode path and the row-parallel path, with and without mask, sinks, ALiBi and
-// logit softcapping, for several K/V types and thread counts.
+// for the split-KV decode path and the row-parallel path, with and without mask (shared or per query
+// head), sinks, ALiBi and logit softcapping, for several K/V types and thread counts.
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -30,7 +30,7 @@ struct fa_case {
     int64_t   ne3;
     ggml_type type_k;
     ggml_type type_v;
-    bool      mask;
+    int       mask;      // 0: none, 1: one mask for all heads, 2: one mask per query head
     bool      sinks;
     float     max_bias;
     float     softcap;
@@ -56,14 +56,28 @@ static void fill_rand(ggml_tensor * t, std::mt19937 & rng) {
     ggml_backend_tensor_set(t, q.data(), 0, q.size());
 }
 
-static void fill_mask(ggml_tensor * t, std::mt19937 & rng) {
+// About a quarter of the keys masked out, the rest with a small bias. With one mask per query head, fixed
+// stripes also make the heads of a group disagree: keys masked for every head, keys seen only by the later
+// heads of the group, and keys seen only by every other head.
+static void fill_mask(ggml_tensor * t, std::mt19937 & rng, int64_t n_grp) {
     const int64_t n = ggml_nelements(t);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     std::vector<ggml_fp16_t> m(n);
     for (int64_t i = 0; i < n; ++i) {
-        // about a quarter of the keys masked out, the rest with a small bias
-        const float r = dist(rng);
-        m[i] = ggml_fp32_to_fp16(r < -0.5f ? -INFINITY : 0.25f*r);
+        const float   r  = dist(rng);
+        const int64_t ic = i % t->ne[0];
+        const int64_t g  = (i / (t->ne[0]*t->ne[1])) % t->ne[2] % n_grp;
+        bool masked = r < -0.5f;
+        if (t->ne[2] > 1) {
+            if (ic % 11 == 0) {
+                masked = true;
+            } else if (ic % 7 == 0) {
+                masked = g < n_grp/2;
+            } else if (ic % 5 == 0) {
+                masked = g % 2 == 1;
+            }
+        }
+        m[i] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.25f*r);
     }
     ggml_backend_tensor_set(t, m.data(), 0, ggml_nbytes(t));
 }
@@ -90,7 +104,8 @@ static bool run_case(ggml_backend_t backend, const fa_case & c, int n_threads) {
     ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.D_k, c.n_q,  n_head,      c.ne3);
     ggml_tensor * k = ggml_new_tensor_4d(ctx, c.type_k,      c.D_k, c.n_kv, c.n_head_kv, c.ne3);
     ggml_tensor * v = ggml_new_tensor_4d(ctx, c.type_v,      c.D_v, c.n_kv, c.n_head_kv, c.ne3);
-    ggml_tensor * m = c.mask  ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, c.n_kv, c.n_q, 1, c.ne3) : nullptr;
+    const int64_t n_mask_heads = c.mask == 2 ? n_head : 1;
+    ggml_tensor * m = c.mask  ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, c.n_kv, c.n_q, n_mask_heads, c.ne3) : nullptr;
     ggml_tensor * s = c.sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_head) : nullptr;
 
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) c.D_k), c.max_bias, c.softcap);
@@ -105,7 +120,7 @@ static bool run_case(ggml_backend_t backend, const fa_case & c, int n_threads) {
     fill_rand(k, rng);
     fill_rand(v, rng);
     if (m) {
-        fill_mask(m, rng);
+        fill_mask(m, rng, c.n_grp);
     }
     if (s) {
         fill_rand(s, rng);
@@ -184,6 +199,16 @@ int main(void) {
         cases.push_back({ 128, 128, 4, 6, 1, 700,  1, t[0], t[1], true,  false, 0.0f, 30.0f });
         cases.push_back({ 128, 128, 2, 4, 3, 200,  2, t[0], t[1], true,  false, 0.0f, 0.0f });
         cases.push_back({ 192, 128, 4, 6, 1, 700,  1, t[0], t[1], true,  false, 0.0f, 0.0f });
+        // one mask per query head, so the heads of a group see different keys
+        for (const auto & h : heads) {
+            for (int64_t n_q : { 1, 3 }) {
+                for (int64_t n_kv : { 96, 640 }) {
+                    cases.push_back({ 128, 128, h[0], h[1], n_q, n_kv, 1, t[0], t[1], 2, false, 0.0f, 0.0f });
+                }
+            }
+        }
+        cases.push_back({ 256, 256, 4, 6, 1, 1536, 1, t[0], t[1], 2,     false, 0.0f, 0.0f });
+        cases.push_back({ 128, 128, 4, 6, 2, 300,  1, t[0], t[1], 2,     true,  8.0f, 0.0f });
     }
     // prefill-sized query block with quantized K/V (row-parallel path, not the tiled one)
     cases.push_back({ 128, 128, 4, 6, 70, 300, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true, false, 0.0f, 0.0f });
