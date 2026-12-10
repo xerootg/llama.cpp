@@ -19,6 +19,11 @@
 
 static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 
+// GQA-grouped flash attention: at most this many query heads share one pass over the keys,
+// and the per-thread scratch (in floats) that pass needs
+#define GGML_FA_GQA_MAX 8
+#define GGML_FA_GQA_SCRATCH(DK, DV) ((DV) + GGML_FA_GQA_MAX*((DK) + 2*(DV)) + CACHE_LINE_SIZE_F32)
+
 // Work buffer size for im2col operations in CONV2D
 #define GGML_IM2COL_WORK_SIZE (16 * 1024 * 1024)
 
