@@ -2236,8 +2236,10 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         }
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        // the context cache describes one request; draft_one() rebuilds it from this request's prompt
+        sinfos[seq_id].ngram_cache_context.clear();
+        sinfos[seq_id].cache_size = 0;
     }
 
     void draft_one(
