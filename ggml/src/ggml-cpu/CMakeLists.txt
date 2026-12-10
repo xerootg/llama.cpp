@@ -714,6 +714,13 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             )
     endif()
 
+    if (GGML_CPU_FWE_HOOK)
+        # FPGA row split for decode matmuls, sources from fpga-weight-engine host/llama-hook
+        list(APPEND GGML_CPU_SOURCES ${GGML_CPU_FWE_HOOK}/fwe_hook.cpp ${GGML_CPU_FWE_HOOK}/fwe_hook.h)
+        target_include_directories(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_FWE_HOOK})
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_FWE_HOOK)
+    endif()
+
     message(STATUS "Adding CPU backend variant ${GGML_CPU_NAME}: ${ARCH_FLAGS} ${ARCH_DEFINITIONS}")
     target_sources(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_SOURCES})
     target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})

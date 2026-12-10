@@ -43,6 +43,10 @@
 #include <omp.h>
 #endif
 
+#ifdef GGML_USE_FWE_HOOK
+#include "fwe_hook.h"
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
@@ -1461,7 +1465,20 @@ UseGgmlGemm2:;
 #endif
 
     // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
+#ifdef GGML_USE_FWE_HOOK
+    // FPGA row split (fpga-weight-engine host/llama-hook): for a single-column product with an IQ4_XS weight that has
+    // a slice on the card, the FPGA computes rows [nr0, ne0) from the Q8_K activation in wdata while the threads
+    // compute rows [0, nr0); thread 0 starts the job here, collects its rows between its chunks once it is done
+    // and waits for whatever is left after the chunk loop
+    const struct fwe_slice * fwe = (ne11 == 1 && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 && !params->use_ref)
+                                       ? fwe_hook_find(src0) : NULL;
+    if (fwe != NULL && ith == 0) {
+        fwe_hook_start(fwe, params->wdata, (float *) dst->data);
+    }
+    const int64_t nr0 = fwe != NULL ? fwe_hook_cpu_rows(fwe) : ne0;
+#else
     const int64_t nr0 = ne0;
+#endif
 
     // This is the size of the rest of the dimensions of the result
     const int64_t nr1 = ne1 * ne2 * ne3;
@@ -1516,12 +1533,24 @@ UseGgmlGemm2:;
         }
         ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
+#ifdef GGML_USE_FWE_HOOK
+        if (fwe != NULL && ith == 0) {
+            fwe_hook_poll(fwe);
+        }
+#endif
+
         if (nth >= nchunk0 * nchunk1) {
             break;
         }
 
         current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
     }
+
+#ifdef GGML_USE_FWE_HOOK
+    if (fwe != NULL && ith == 0) {
+        fwe_hook_finish(fwe);
+    }
+#endif
 }
 
 // ggml_compute_forward_mul_mat_id
@@ -3611,6 +3640,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (g_graph_hook != NULL) {
         g_graph_hook(cgraph, g_graph_hook_ud);
     }
+#ifdef GGML_USE_FWE_HOOK
+    fwe_hook_graph_begin(cgraph);
+#endif
     ggml_graph_prefetch_mul_mat_id(cgraph);
 
     int n_threads                               = cplan->n_threads;
