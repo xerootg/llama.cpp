@@ -2864,6 +2864,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        // the context cache describes one request; draft_one() rebuilds it from this request's prompt
+        // (what it learned goes to the dynamic cache first, which the destructor saves)
+        if (!params.lookup_cache_dynamic.empty() && !sinfos.empty()) {
+            common_ngram_cache_merge(sinfos.front().ngram_cache_dynamic, sinfos[seq_id].ngram_cache_context);
+        }
+        sinfos[seq_id].ngram_cache_context.clear();
         sinfos[seq_id].cache_size = 0;
     }
 
