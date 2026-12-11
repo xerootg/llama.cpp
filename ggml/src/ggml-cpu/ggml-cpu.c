@@ -3796,8 +3796,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         g_graph_hook(cgraph, g_graph_hook_ud);
     }
 #ifdef GGML_USE_FWE_HOOK
-    // takes the hook's mutex (concurrent CPU graphs serialize), registers new weights, re-uploads changed ones
-    fwe_hook_graph_begin(cgraph);
+    // takes the hook's mutex (concurrent CPU graphs serialize), registers new weights, re-uploads changed ones;
+    // a reference-only graph never runs FPGA jobs, so it must not register or upload weights either
+    if (!cplan->use_ref) {
+        fwe_hook_graph_begin(cgraph);
+    }
 #endif
     ggml_graph_prefetch_mul_mat_id(cgraph);
 
@@ -3870,7 +3873,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_FWE_HOOK
     // every thread has passed the last barrier: release the hook's one-graph-at-a-time mutex
-    fwe_hook_graph_end(cgraph);
+    if (!cplan->use_ref) {
+        fwe_hook_graph_end(cgraph);
+    }
 #endif
 
     return ret;
