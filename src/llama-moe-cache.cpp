@@ -36,6 +36,20 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <cerrno>
+
+// mlock2 through the syscall: not every libc declares it
+static int llama_mlock2(const void * addr, size_t len, int flags) {
+#ifdef SYS_mlock2
+    return (int) syscall(SYS_mlock2, addr, len, flags);
+#else
+    (void) addr; (void) len; (void) flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -691,6 +705,7 @@ struct io_pool {
     }
 
     bool run_direct(int fd, const std::vector<job> & in, bool bank = false, const piece_fn * on_piece = nullptr) {
+        GGML_UNUSED(on_piece); // only the io_uring path reports pieces
         if (in.empty()) {
             return true;
         }
@@ -2191,7 +2206,7 @@ static bool lock_process_memory(size_t & locked_bytes, size_t & n_locked, size_t
     }
     for (const auto & r : onfault) {
 #ifdef MLOCK_ONFAULT
-        const int rc = mlock2((void *) r.first, r.second - r.first, MLOCK_ONFAULT);
+        const int rc = llama_mlock2((void *) r.first, r.second - r.first, MLOCK_ONFAULT);
 #else
         const int rc = mlock((void *) r.first, r.second - r.first);
 #endif
@@ -3207,7 +3222,7 @@ struct llama_moe_cache::impl {
         if (madvise(p, len, MADV_DONTNEED) != 0) {
             LLAMA_LOG_WARN("%s: expert store: memory valve: MADV_DONTNEED of slots %d-%d failed: %s\n", __func__, first, last, strerror(errno));
 #ifdef MLOCK_ONFAULT
-            if (mlock_ok) { mlock2(p, len, MLOCK_ONFAULT); }
+            if (mlock_ok) { llama_mlock2(p, len, MLOCK_ONFAULT); }
 #endif
             return 0;
         }
@@ -3224,7 +3239,7 @@ struct llama_moe_cache::impl {
         if (thp_bank) { store_thp_populate(p, len, true); }
         if (!mlock_ok) { return; }
 #ifdef MLOCK_ONFAULT
-        mlock2(p, len, MLOCK_ONFAULT);
+        llama_mlock2(p, len, MLOCK_ONFAULT);
 #endif
     }
 
@@ -3616,8 +3631,12 @@ struct llama_moe_cache::impl {
                 if (store.find((int32_t) il) == nullptr) {
                     continue;
                 }
-                if (model.layers[il].ffn_gate_up_exps != nullptr || experts.size() != 3) {
-                    LLAMA_LOG_WARN("%s: layer %zu has %zu expert tensors, the expert store needs gate, up, down; not cached\n", __func__, il, experts.size());
+                // gate, up, down; or up, down for gateless experts (e.g. Ergo), whose records have an empty gate part
+                const bool gateless = experts.size() == 2 && model.layers[il].ffn_gate_exps == nullptr &&
+                    model.layers[il].ffn_up_exps != nullptr && model.layers[il].ffn_down_exps != nullptr &&
+                    store.find((int32_t) il)->sizes[0] == 0;
+                if (model.layers[il].ffn_gate_up_exps != nullptr || (experts.size() != 3 && !gateless)) {
+                    LLAMA_LOG_WARN("%s: layer %zu has %zu expert tensors, the expert store needs gate, up, down (or up, down with an empty gate part); not cached\n", __func__, il, experts.size());
                     continue;
                 }
                 id = 0;
@@ -3653,13 +3672,17 @@ struct llama_moe_cache::impl {
                 GGML_ASSERT(e0 != nullptr);
                 g.record_size = e0->record_size;
                 size_t off = 0;
+                // gateless experts (up, down): the record's gate part is empty, the tensors are its parts 1 and 2
+                const size_t p0 = 3 - g.ref.size();
+                GGML_ASSERT(p0 == 0 || (p0 == 1 && e0->sizes[0] == 0));
                 for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                    if (e0->sizes[ip] != g.ref[ip]->nb[2] || e0->types[ip] != (int32_t) g.ref[ip]->type) {
+                    const size_t sp = ip + p0;
+                    if (e0->sizes[sp] != g.ref[ip]->nb[2] || e0->types[sp] != (int32_t) g.ref[ip]->type) {
                         throw std::runtime_error(format("expert store: layer %d tensor %s does not match its record (%zu vs %zu bytes per expert, type %d vs %d)",
-                            g.layers[0], g.ref[ip]->name, (size_t) g.ref[ip]->nb[2], e0->sizes[ip], (int) g.ref[ip]->type, e0->types[ip]));
+                            g.layers[0], g.ref[ip]->name, (size_t) g.ref[ip]->nb[2], e0->sizes[sp], (int) g.ref[ip]->type, e0->types[sp]));
                     }
                     g.part_off.push_back(off);
-                    off += e0->sizes[ip];
+                    off += e0->sizes[sp];
                 }
                 // Opt in until CUDA compilation and decode hash validation have passed on the target.
                 const char * env_byte = getenv("LLAMA_EXPERT_STORE_BYTE_STRIDE");
@@ -3762,6 +3785,12 @@ struct llama_moe_cache::impl {
         // remote experts: the sets are read here (one file per box), the connections start once the maps exist
         std::vector<std::string> remote_hosts;
         if (getenv("LLAMA_EXPERT_STORE_REMOTE") != nullptr && getenv("LLAMA_EXPERT_STORE_REMOTE")[0] != 0) {
+            // the remote boxes compute gate/up/down SwiGLU experts from their own records
+            for (const group & g : groups) {
+                if (g.ref.size() != 3) {
+                    throw std::runtime_error("expert store: the remote tier needs gate, up and down experts; this model has gateless experts");
+                }
+            }
             auto split_list = [](const char * v) {
                 std::vector<std::string> out;
                 std::string cur;
@@ -3958,7 +3987,7 @@ struct llama_moe_cache::impl {
                 // one region of records; each expert tensor's bank is a view with the record as its expert stride
                 const size_t landing_off = alloc_size(g, g.n_slots);
                 g.region_size = landing_off + (prefill_bank ? landing_bytes : 0);
-                if (!model.hparams.no_alloc && device_bank) {
+                if (!model.no_alloc() && device_bank) {
                     // patch 0078: the whole region (slots, zero record, prefill landing) in device memory
                     if (g.lru.n_hbm > 0) {
                         throw std::runtime_error("expert store: device bank: no HBM tier");
@@ -3972,7 +4001,7 @@ struct llama_moe_cache::impl {
                     ggml_backend_buffer_set_usage(g.region_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                     bank_on_gpu = true;
                     pool->add_device_region(g.region, g.region_size);
-                } else if (!model.hparams.no_alloc) {
+                } else if (!model.no_alloc()) {
                     std::string err;
                     g.region = store_region_alloc(g.region_size, err, (size_t) g.lru.n_hbm*g.slot_stride, landing.fd, landing_off, thp_bank);
                     if (g.region == nullptr) {
@@ -4176,7 +4205,7 @@ struct llama_moe_cache::impl {
             }
         }
 
-        if (model.hparams.no_alloc) {
+        if (model.no_alloc()) {
             // only used to measure the memory use, see llama_context::memory_breakdown
             for (device & d : devices) {
                 if (!d.ctx || use_store) {
@@ -4300,6 +4329,8 @@ struct llama_moe_cache::impl {
                 if (getenv("LLAMA_EXPERT_STORE_SPLIT_LATE") != nullptr) {
                     split_late_max = std::min(std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_SPLIT_LATE"))), n_expert_used);
                 }
+                // the late and merge maps are read through split_iota, n_expert_used entries
+                split_late_max = std::min(split_late_max, n_expert_used);
                 if (pr.rows != nullptr && gpu_reg != nullptr) {
                     // the box reproduces the MMQ tile kernels: a build that forces cuBLAS for the prompt matmuls
                     // (GGML_CUDA_FORCE_CUBLAS) computes other bits locally, so remote prefill stays off there
@@ -4529,7 +4560,7 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-        if (use_store && !model.hparams.no_alloc) {
+        if (use_store && !model.no_alloc()) {
             // the slot maps are read by the CPU graph, so nothing is ever copied: the fills happen in the CPU graph hook
             ggml_backend_dev_t cpu_dev = ggml_backend_get_device(devices[0].backend);
             auto * reg = ggml_backend_dev_backend_reg(cpu_dev);
