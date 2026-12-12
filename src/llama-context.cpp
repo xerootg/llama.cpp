@@ -2850,11 +2850,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    const auto & vocab   = model.vocab;
-    const auto & hparams = model.hparams;
-
-    const int64_t n_vocab = vocab.n_tokens();
-
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
     // non-causal attention needs the whole sequence in one ubatch
@@ -2891,7 +2886,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    if (!balloc->init(batch_inp, vocab, output_all)) {
+    if (!balloc->init(batch_inp, model.vocab, output_all)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }

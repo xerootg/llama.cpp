@@ -9047,7 +9047,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
 
     // per-thread scratch, after the per-thread buffers and the split-KV partials:
-    // [V32 (DV)] then per head [VKQ32 (DV)][VKQ16 (DV)][Q_q (DK)]
+    // [V32 (DV)] then per head [VKQ32 (DV)][unused (DV)][Q_q (DK)]
     float * scratch = (float *) params->wdata
         + params->nth*(DK + 2*DV + CACHE_LINE_SIZE_F32)
         + neq2*params->nth*(2 + DV)
@@ -9059,7 +9059,6 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
     float               S    [GGML_FA_GQA_MAX]; // sum
     float               M    [GGML_FA_GQA_MAX]; // maximum KQ value
     float             * VKQ32[GGML_FA_GQA_MAX]; // FP32 VKQ accumulator
-    ggml_fp16_t       * VKQ16[GGML_FA_GQA_MAX]; // FP16 VKQ accumulator
     ggml_fp16_t       * Q_q  [GGML_FA_GQA_MAX]; // Q converted to quantized/FP16
     const ggml_fp16_t * mp   [GGML_FA_GQA_MAX];
 
@@ -9070,7 +9069,6 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
         S[g]     = 0.0f;
         M[g]     = -INFINITY;
         VKQ32[g] = scratch + DV + g*(2*DV + DK);
-        VKQ16[g] = (ggml_fp16_t *) (VKQ32[g] + 1*DV);
         Q_q[g]   = (ggml_fp16_t *) (VKQ32[g] + 2*DV);
 
         // the V accumulator is F32 for every V type, as in the one-head path (upstream #29810)
@@ -9099,9 +9097,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
         int64_t       act[GGML_FA_GQA_MAX];
         float         mva[GGML_FA_GQA_MAX];
         ggml_fp16_t * qa [GGML_FA_GQA_MAX];
-        ggml_fp16_t * va [GGML_FA_GQA_MAX];
         float         sa [GGML_FA_GQA_MAX]; // KQ values
-        float         vsa[GGML_FA_GQA_MAX]; // post-softmax KQ values, expf(s - M)
 
         for (int64_t g = 0; g < ng; ++g) {
             const float mv = mp[g] ? slope[g]*GGML_CPU_FP16_TO_FP32(mp[g][ic]) : 0.0f;
@@ -9111,7 +9107,6 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
             act[na] = g;
             mva[na] = mv;
             qa [na] = Q_q[g];
-            va [na] = VKQ16[g];
             na++;
         }
 
@@ -9173,8 +9168,6 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
                     ggml_vec_mad_f32(DV, VKQ32[g], (const float *) v_data, vs);
                 }
             }
-
-            vsa[a] = vs;
 
             S[g] = S[g]*ms + vs; // scale and increment sum with partial sum
         }

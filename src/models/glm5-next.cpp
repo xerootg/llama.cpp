@@ -287,8 +287,8 @@ public:
         const bool holes = ns != (uint32_t) offs.size();
         res &= holes == (stream_pad != nullptr);
         if (holes && stream_pad != nullptr) {
-            res &= stream_pad->ne[0]   == (int64_t) ns*(params.ubatch.n_tokens/offs.size());
-            res &= stream_unpad->ne[0] == params.ubatch.n_tokens;
+            res &= stream_pad->ne[0]   == (int64_t) ns*(int64_t) (params.ubatch.n_tokens/offs.size());
+            res &= stream_unpad->ne[0] == (int64_t) params.ubatch.n_tokens;
         }
 
         return res;
