@@ -4314,6 +4314,8 @@ struct llama_moe_cache::impl {
                 if (getenv("LLAMA_EXPERT_STORE_SPLIT_LATE") != nullptr) {
                     split_late_max = std::min(std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_SPLIT_LATE"))), n_expert_used);
                 }
+                // the late and merge maps are read through split_iota, n_expert_used entries
+                split_late_max = std::min(split_late_max, n_expert_used);
                 if (pr.rows != nullptr && gpu_reg != nullptr) {
                     // the box reproduces the MMQ tile kernels: a build that forces cuBLAS for the prompt matmuls
                     // (GGML_CUDA_FORCE_CUBLAS) computes other bits locally, so remote prefill stays off there
