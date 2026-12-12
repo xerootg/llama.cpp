@@ -4796,7 +4796,13 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
     CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes));
     for (size_t i = 0; i < n_nodes; ++i) {
         cudaGraphNodeType type;
-        CUDA_CHECK(cudaGraphNodeGetType(nodes[i], &type));
+        // kimi-k3-spark: the expert store's host-bank hook captures stream memory operations
+        // (cuStreamWaitValue32/cuStreamWriteValue32), batch mem-op nodes the runtime API cannot name: it returns
+        // an error for them. They are not kernels, so skip them.
+        if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
         if (type != cudaGraphNodeTypeKernel) {
             continue;
         }
