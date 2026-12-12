@@ -13,7 +13,7 @@ static bool sum_rows_exact_cols() {
 void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, cudaStream_t stream) {
     const int  id  = ggml_cuda_get_device();
     const int  nsm = ggml_cuda_info().devices[id].nsm;
-    if (ncols <= CUDA_REDUCE_ROWS_SHORT_NCOLS) {
+    if (ncols <= CUDA_REDUCE_ROWS_SHORT_NCOLS && ggml_cuda_short_rows_enabled()) {
         const dim3 block_dims(256, 1, 1);
         const dim3 block_nums((nrows + 255) / 256, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);

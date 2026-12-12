@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ggml.h"
 #include "softmax.cuh"
+#include "reduce_rows.cuh"
 
 #ifdef GGML_USE_HIP
 #include <hip/hip_cooperative_groups.h>
@@ -451,7 +452,7 @@ static void soft_max_f32_cuda(const float *                                x,
     int nth = WARP_SIZE;
     const int64_t ncols_x = params.ncols;
 
-    if (ncols_x <= CUDA_SOFT_MAX_SHORT_NCOLS && params.nrows_x <= INT_MAX) {
+    if (ncols_x <= CUDA_SOFT_MAX_SHORT_NCOLS && params.nrows_x <= INT_MAX && ggml_cuda_short_rows_enabled()) {
         const uint3 ne01_fdv = init_fastdiv_values(params.ne01);
         const uint3 ne02_fdv = init_fastdiv_values(params.ne02);
         const uint3 ne12_fdv = init_fastdiv_values(params.ne12);
