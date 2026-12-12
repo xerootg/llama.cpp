@@ -227,8 +227,11 @@ static __global__ void dsv4_hc_weights_f32(
     const int64_t ih = i % hc;
     const int64_t it = i / hc;
 
-    const float v = x[ih + it*sx1] * scale_in[0] + base[ih];
-    dst[ih + it*sd1] = scale_out / (1.0f + expf(-v)) + bias_out;
+    // kimi-k3-spark: the bytes of the unfused MUL (FMUL), ADD (FADD), SIGMOID (op_sigmoid) and SCALE (FFMA) kernels:
+    // a contracted x*s + b or scale/(1 + e) + bias rounds differently
+    const float v  = __fadd_rn(__fmul_rn(x[ih + it*sx1], scale_in[0]), base[ih]);
+    const float sg = 1.0f / (1.0f + expf(-v));
+    dst[ih + it*sd1] = __fmaf_rn(scale_out, sg, bias_out);
 }
 
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
