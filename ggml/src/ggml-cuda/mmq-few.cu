@@ -1651,7 +1651,26 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     }
 }
 
+// kimi-k3-spark: few-row MMQ (upstream, new since the fork's base) is opt-in with GGML_CUDA_MMQ_FEW=1 (exact value,
+// read once). It takes 2-24 columns from MMVQ/MMVF/MMQ, other arithmetic: small prompt pieces and batched decode
+// would change bytes, and the batch-invariant (GGML_CUDA_BATCH_INVARIANT) and exact-columns paths rely on MMVQ
+// computing every column alone. It stays off under those switches even when asked for.
+static bool ggml_cuda_mmq_few_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_FEW");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    static const bool exact = [] {
+        const char * e = getenv("GGML_CUDA_EXACT_COLS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on && !exact && !ggml_cuda_batch_invariant();
+}
+
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
+    if (!ggml_cuda_mmq_few_enabled()) {
+        return false;
+    }
     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type)) {
         return false;
     }
