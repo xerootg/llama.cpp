@@ -334,6 +334,17 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    // kimi-k3-spark: the fused gate/up/GLU MMQ always tiles (no stream-k split), so its outputs are summed in
+    // another order than the fork's legacy MMQ launch (see ggml_cuda_mmq_legacy_order in mmq.cu): it runs only with
+    // GGML_CUDA_MMQ_UPSTREAM_ORDER=1
+    static const bool upstream_order = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_UPSTREAM_ORDER");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    if (!upstream_order) {
+        return false;
+    }
+
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
         return false;
