@@ -36,6 +36,20 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <cerrno>
+
+// mlock2 through the syscall: not every libc declares it
+static int llama_mlock2(const void * addr, size_t len, int flags) {
+#ifdef SYS_mlock2
+    return (int) syscall(SYS_mlock2, addr, len, flags);
+#else
+    (void) addr; (void) len; (void) flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -691,6 +705,7 @@ struct io_pool {
     }
 
     bool run_direct(int fd, const std::vector<job> & in, bool bank = false, const piece_fn * on_piece = nullptr) {
+        GGML_UNUSED(on_piece); // only the io_uring path reports pieces
         if (in.empty()) {
             return true;
         }
@@ -2191,7 +2206,7 @@ static bool lock_process_memory(size_t & locked_bytes, size_t & n_locked, size_t
     }
     for (const auto & r : onfault) {
 #ifdef MLOCK_ONFAULT
-        const int rc = mlock2((void *) r.first, r.second - r.first, MLOCK_ONFAULT);
+        const int rc = llama_mlock2((void *) r.first, r.second - r.first, MLOCK_ONFAULT);
 #else
         const int rc = mlock((void *) r.first, r.second - r.first);
 #endif
@@ -3207,7 +3222,7 @@ struct llama_moe_cache::impl {
         if (madvise(p, len, MADV_DONTNEED) != 0) {
             LLAMA_LOG_WARN("%s: expert store: memory valve: MADV_DONTNEED of slots %d-%d failed: %s\n", __func__, first, last, strerror(errno));
 #ifdef MLOCK_ONFAULT
-            if (mlock_ok) { mlock2(p, len, MLOCK_ONFAULT); }
+            if (mlock_ok) { llama_mlock2(p, len, MLOCK_ONFAULT); }
 #endif
             return 0;
         }
@@ -3224,7 +3239,7 @@ struct llama_moe_cache::impl {
         if (thp_bank) { store_thp_populate(p, len, true); }
         if (!mlock_ok) { return; }
 #ifdef MLOCK_ONFAULT
-        mlock2(p, len, MLOCK_ONFAULT);
+        llama_mlock2(p, len, MLOCK_ONFAULT);
 #endif
     }
 
