@@ -3616,8 +3616,12 @@ struct llama_moe_cache::impl {
                 if (store.find((int32_t) il) == nullptr) {
                     continue;
                 }
-                if (model.layers[il].ffn_gate_up_exps != nullptr || experts.size() != 3) {
-                    LLAMA_LOG_WARN("%s: layer %zu has %zu expert tensors, the expert store needs gate, up, down; not cached\n", __func__, il, experts.size());
+                // gate, up, down; or up, down for gateless experts (e.g. Ergo), whose records have an empty gate part
+                const bool gateless = experts.size() == 2 && model.layers[il].ffn_gate_exps == nullptr &&
+                    model.layers[il].ffn_up_exps != nullptr && model.layers[il].ffn_down_exps != nullptr &&
+                    store.find((int32_t) il)->sizes[0] == 0;
+                if (model.layers[il].ffn_gate_up_exps != nullptr || (experts.size() != 3 && !gateless)) {
+                    LLAMA_LOG_WARN("%s: layer %zu has %zu expert tensors, the expert store needs gate, up, down (or up, down with an empty gate part); not cached\n", __func__, il, experts.size());
                     continue;
                 }
                 id = 0;
@@ -3653,13 +3657,17 @@ struct llama_moe_cache::impl {
                 GGML_ASSERT(e0 != nullptr);
                 g.record_size = e0->record_size;
                 size_t off = 0;
+                // gateless experts (up, down): the record's gate part is empty, the tensors are its parts 1 and 2
+                const size_t p0 = 3 - g.ref.size();
+                GGML_ASSERT(p0 == 0 || (p0 == 1 && e0->sizes[0] == 0));
                 for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                    if (e0->sizes[ip] != g.ref[ip]->nb[2] || e0->types[ip] != (int32_t) g.ref[ip]->type) {
+                    const size_t sp = ip + p0;
+                    if (e0->sizes[sp] != g.ref[ip]->nb[2] || e0->types[sp] != (int32_t) g.ref[ip]->type) {
                         throw std::runtime_error(format("expert store: layer %d tensor %s does not match its record (%zu vs %zu bytes per expert, type %d vs %d)",
-                            g.layers[0], g.ref[ip]->name, (size_t) g.ref[ip]->nb[2], e0->sizes[ip], (int) g.ref[ip]->type, e0->types[ip]));
+                            g.layers[0], g.ref[ip]->name, (size_t) g.ref[ip]->nb[2], e0->sizes[sp], (int) g.ref[ip]->type, e0->types[sp]));
                     }
                     g.part_off.push_back(off);
-                    off += e0->sizes[ip];
+                    off += e0->sizes[sp];
                 }
                 // Opt in until CUDA compilation and decode hash validation have passed on the target.
                 const char * env_byte = getenv("LLAMA_EXPERT_STORE_BYTE_STRIDE");
@@ -3762,6 +3770,12 @@ struct llama_moe_cache::impl {
         // remote experts: the sets are read here (one file per box), the connections start once the maps exist
         std::vector<std::string> remote_hosts;
         if (getenv("LLAMA_EXPERT_STORE_REMOTE") != nullptr && getenv("LLAMA_EXPERT_STORE_REMOTE")[0] != 0) {
+            // the remote boxes compute gate/up/down SwiGLU experts from their own records
+            for (const group & g : groups) {
+                if (g.ref.size() != 3) {
+                    throw std::runtime_error("expert store: the remote tier needs gate, up and down experts; this model has gateless experts");
+                }
+            }
             auto split_list = [](const char * v) {
                 std::vector<std::string> out;
                 std::string cur;
