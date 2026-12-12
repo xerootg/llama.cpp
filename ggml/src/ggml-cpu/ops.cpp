@@ -9073,11 +9073,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
         VKQ16[g] = (ggml_fp16_t *) (VKQ32[g] + 1*DV);
         Q_q[g]   = (ggml_fp16_t *) (VKQ32[g] + 2*DV);
 
-        if (v->type == GGML_TYPE_F16) {
-            memset(VKQ16[g], 0, DV*sizeof(ggml_fp16_t));
-        } else {
-            memset(VKQ32[g], 0, DV*sizeof(float));
-        }
+        // the V accumulator is F32 for every V type, as in the one-head path (upstream #29810)
+        memset(VKQ32[g], 0, DV*sizeof(float));
 
         mp[g] = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + ((iq2 + g)%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
@@ -9089,7 +9086,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
     // loop over n_kv and n_head_kv
     // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-    const bool k_is_f16 = k->type == GGML_TYPE_F16;
+    // the multi-head F16 dot needs Q in F16; upstream #31854 made F32 the vec_dot type of F16 K (ggml_vec_dot_f16_f32)
+    const bool k_is_f16 = k->type == GGML_TYPE_F16 && k_vec_dot_type == GGML_TYPE_F16;
     const bool v_is_f16 = v->type == GGML_TYPE_F16;
 
     for (int64_t ic = ic_start; ic < ic_end; ++ic) {
@@ -9152,19 +9150,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
             float ms = 1.0f; // upon new higher max val, scale VKQ and KQ sum with this value
             float vs = 1.0f; // post-softmax KQ value, expf(s - M)
 
-            if (v_is_f16) {
-                if (s > M[g]) {
-                    // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
-                    M[g] = s;
-                    ms = expf(Mold - M[g]);
-
-                    // V = V*expf(Mold - M)
-                    ggml_vec_scale_f16(DV, VKQ16[g], ms);
-                } else {
-                    // no new maximum, ms == 1.0f, vs != 1.0f
-                    vs = expf(s - M[g]);
-                }
-            } else {
+            {
                 if (s > M[g]) {
                     // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
                     M[g] = s;
@@ -9178,7 +9164,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
                 }
 
                 // V += v*expf(s - M)
-                if (v_to_float) {
+                if (v_is_f16) {
+                    ggml_vec_mad_f16_f32(DV, VKQ32[g], (const ggml_fp16_t *) v_data, vs);
+                } else if (v_to_float) {
                     ggml_vec_mad_f32(DV, VKQ32[g], V32, vs);
                 } else {
                     // V is F32
@@ -9191,20 +9179,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_heads(
             S[g] = S[g]*ms + vs; // scale and increment sum with partial sum
         }
 
-        if (v_is_f16) {
-            // V += v*expf(s - M), after each head's rescale above
-            ggml_vec_mad_f16_multi(DV, na, va, (const ggml_fp16_t *) v_data, vsa);
-        }
     }
 
     for (int64_t g = 0; g < ng; ++g) {
         const uint32_t h = iq2 + g; // head index
-
-        if (v->type == GGML_TYPE_F16) {
-            for (int64_t d = 0; d < DV; ++d) {
-                VKQ32[g][d] = GGML_CPU_FP16_TO_FP32(VKQ16[g][d]);
-            }
-        }
 
         // sinks - apply only on the first kv-chunk
         if (sinks && ic_start == 0) {
