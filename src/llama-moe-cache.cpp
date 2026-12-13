@@ -2088,7 +2088,6 @@ static void store_thp_populate(void * p, size_t size, bool regrow = false) {
     }
 #else
     GGML_UNUSED(p); GGML_UNUSED(size); GGML_UNUSED(regrow);
-    GGML_ABORT("expert store: THP bank needs Linux");
 #endif
 }
 

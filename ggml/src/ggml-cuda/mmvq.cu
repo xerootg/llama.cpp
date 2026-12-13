@@ -1743,6 +1743,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             GGML_ABORT("fatal error");
     }
 }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 template <int R, bool has_fusion>
 static void mul_mat_vec_q6_K_tma_launch(
         const ggml_cuda_kernel_launch_params & launch_params, const void * vx, const void * vy,
@@ -1761,6 +1762,7 @@ static void mul_mat_vec_q6_K_tma_launch(
     ggml_cuda_kernel_launch(mul_mat_vec_q6_K_tma<R, has_fusion>, launch_params,
         vx, vy, fusion, dst, (uint32_t) ncols_x, (uint32_t) nrows_x);
 }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 // Returns true if the Hopper Q6_K streaming kernel handled the multiplication.
 static bool mul_mat_vec_q6_K_tma_try(

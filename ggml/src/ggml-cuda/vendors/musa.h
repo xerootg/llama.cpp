@@ -132,6 +132,8 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaDevAttrCooperativeLaunch musaDevAttrCooperativeLaunch
 #define cudaFuncAttributeMaxDynamicSharedMemorySize musaFuncAttributeMaxDynamicSharedMemorySize
 #define cudaFuncSetAttribute musaFuncSetAttribute
+#define cudaFuncAttributes musaFuncAttributes
+#define cudaFuncGetAttributes musaFuncGetAttributes
 #define cudaMemcpy3DPeerParms musaMemcpy3DPeerParms
 #define make_cudaExtent make_musaExtent
 #define make_cudaPitchedPtr make_musaPitchedPtr
