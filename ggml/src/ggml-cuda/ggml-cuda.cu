@@ -1793,7 +1793,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_kv_buffer_alloc(int device, 
         fclose(f);
     }
     ggml_cuda_set_device(device);
-    cudaError_t err = cudaHostRegister(p, map_size, cudaHostRegisterPortable | cudaHostRegisterMapped);
+#if defined(GGML_USE_MUSA)
+    const unsigned int reg_flags = cudaHostRegisterPortable;
+#else
+    const unsigned int reg_flags = cudaHostRegisterPortable | cudaHostRegisterMapped;
+#endif
+    cudaError_t err = cudaHostRegister(p, map_size, reg_flags);
     if (err != cudaSuccess) {
         (void) cudaGetLastError();
         GGML_LOG_ERROR("%s: cudaHostRegister of %.2f MiB failed: %s\n", __func__, map_size/1024.0/1024.0, cudaGetErrorString(err));
@@ -2843,6 +2848,7 @@ static bool ggml_cuda_host_bank_check_enabled() {
     return enabled;
 }
 
+#if !defined(GGML_USE_MUSA)
 static __global__ void k_bank_check(const int32_t * __restrict__ s, const int64_t n, const uint64_t node, ggml_cuda_bank_check * out) {
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
         const int32_t v = s[i];
@@ -2857,8 +2863,10 @@ static __global__ void k_bank_check(const int32_t * __restrict__ s, const int64_
         }
     }
 }
+#endif
 
 static void ggml_cuda_host_bank_check_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+#if !defined(GGML_USE_MUSA)
     if (node->type != GGML_TYPE_I32 || strncmp(node->name, "moe_prefetch", 12) == 0) {
         return; // a prediction post: its lookup output is unused and may hold -1
     }
@@ -2874,6 +2882,10 @@ static void ggml_cuda_host_bank_check_node(ggml_backend_cuda_context & ctx, cons
     }
     k_bank_check<<<1, 256, 0, ctx.stream()>>>((const int32_t *) node->data, ggml_nelements(node), (uint64_t) (uintptr_t) node, g_bank_check_d);
     CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(node);
+#endif
 }
 
 static void ggml_cuda_host_bank_check_report(ggml_backend_cuda_context & ctx) {

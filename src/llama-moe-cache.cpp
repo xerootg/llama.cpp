@@ -62,9 +62,8 @@ static int llama_mlock2(const void * addr, size_t len, int flags) {
 #include <liburing.h>
 #endif
 
-#include <sched.h>
-
 #if defined(__linux__)
+#include <sched.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -84,6 +83,7 @@ static bool store_hook_lean() {
 // run on these CPUs. The GB10 has 10 X925 and 10 A725 cores and the scheduler is free to put a reader on a little
 // core; the Spark's `--threads 8 > 16` result says that costs decode time. Unset: no pinning. Each thread pins
 // itself on entry; the set is parsed once and announced by the cache's constructor (store_cpus_log).
+#if defined(__linux__)
 static const cpu_set_t * store_cpu_set(int * n_cpus = nullptr) {
     static int n_set = 0;
     static const cpu_set_t * set = [] () -> const cpu_set_t * {
@@ -143,6 +143,10 @@ static void store_pin_thread() {
         }
     }
 }
+#else
+static void store_cpus_log() {}
+static void store_pin_thread() {}
+#endif
 
 // Stable union preserves the first column's prediction priority.
 static size_t store_split_union(const int32_t * ids, size_t n, int32_t * out, size_t cap, int32_t n_expert) {
@@ -476,8 +480,10 @@ struct expert_store_entry {
     size_t offset(size_t expert) const { return base_offset + expert*stride; }
 };
 
+#if defined(__linux__)
 static uint32_t store_rd_u32(const uint8_t * p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t store_rd_u64(const uint8_t * p) { uint64_t v; memcpy(&v, p, 8); return v; }
+#endif
 
 struct expert_store {
     int      fd = -1;
@@ -571,15 +577,15 @@ struct expert_store {
     }
 };
 
-using store_landed_fn = void (*)(void *, const void *, size_t, off_t);
+using store_landed_fn = void (*)(void *, const void *, size_t, int64_t);
 
 // a few threads issuing O_DIRECT preads, enough in flight to keep the NVMe queue full
 struct io_pool {
     struct job {
-        void * dst;
-        size_t len;
-        off_t  off;
-        void * swap_with = nullptr; // not a read: exchange len bytes of dst and swap_with (off unused)
+        void *  dst;
+        size_t  len;
+        int64_t off;
+        void *  swap_with = nullptr; // not a read: exchange len bytes of dst and swap_with (off unused)
     };
 
     // chunk: a record is read as pieces of this many bytes by different threads (0 = whole records). One
@@ -762,16 +768,16 @@ struct io_pool {
                     jobs.push_back(j);
                     continue;
                 }
-                char * dst = (char *) j.dst;
-                char * sw  = (char *) j.swap_with;
-                size_t len = j.len;
-                off_t  off = j.off;
+                char *  dst = (char *) j.dst;
+                char *  sw  = (char *) j.swap_with;
+                size_t  len = j.len;
+                int64_t off = j.off;
                 while (len > 0) {
                     const size_t n = std::min(len, piece);
                     jobs.push_back({ dst, n, off, sw });
                     dst += n;
                     len -= n;
-                    off += (off_t) n;
+                    off += (int64_t) n;
                     if (sw != nullptr) {
                         sw += n;
                     }
@@ -860,11 +866,12 @@ private:
                 }
                 continue;
             }
-            char * dst = (char *) j.dst;
-            size_t len = j.len;
-            off_t  off = j.off;
+            char *  dst = (char *) j.dst;
+            size_t  len = j.len;
+            int64_t off = j.off;
+#if defined(__linux__)
             while (len > 0) {
-                const ssize_t n = pread(cur_fd, dst, len, off);
+                const ssize_t n = pread(cur_fd, dst, len, (off_t) off);
                 if (n <= 0) {
                     failed.store(true);
                     break;
@@ -873,6 +880,10 @@ private:
                 len -= (size_t) n;
                 off += n;
             }
+#else
+            (void) dst; (void) len; (void) off;
+            failed.store(true);
+#endif
             if (remaining.fetch_sub(1) == 1) {
                 std::lock_guard<std::mutex> lock(mutex);
                 done_cv.notify_all();
@@ -928,7 +939,7 @@ public:
             }
         }
 
-        struct pending { char * dst; size_t len; off_t off; char * dst0; size_t len0; }; // dst0/len0: the piece as submitted
+        struct pending { char * dst; size_t len; int64_t off; char * dst0; size_t len0; }; // dst0/len0: the piece as submitted
         std::vector<pending> bank_todo;
         std::vector<size_t> bank_retry;
 
@@ -947,7 +958,7 @@ public:
                 const size_t step = piece == 0 ? j.len : piece;
                 for (size_t o = 0; o < j.len; o += step) {
                     GGML_ASSERT(!fixed || todo.size() < todo.capacity());
-                    todo.push_back({ (char *) j.dst + o, std::min(step, j.len - o), j.off + (off_t) o, (char *) j.dst + o, std::min(step, j.len - o) });
+                    todo.push_back({ (char *) j.dst + o, std::min(step, j.len - o), j.off + (int64_t) o, (char *) j.dst + o, std::min(step, j.len - o) });
                 }
             }
             size_t next = 0, in_flight = 0;
@@ -1055,12 +1066,18 @@ private:
 // (the server ignores ids past k), so a k3x K3X_TRACE dump can be joined request by request
 // (tools/bitexact/sycl/trace_report.py).
 static inline uint64_t remote_ns() {
+#if defined(__linux__)
     timespec t;
     clock_gettime(CLOCK_MONOTONIC_RAW, &t);
     return (uint64_t) t.tv_sec*1000000000ull + (uint64_t) t.tv_nsec;
+#else
+    return 0;
+#endif
 }
+#if defined(__linux__)
 static std::atomic<int> remote_trace_sig{0};
 static void remote_trace_on_sigusr1(int) { remote_trace_sig.store(1); }
+#endif
 struct remote_trace_rec {
     int64_t  seq;
     int32_t  il, k, n_ok, flags;       // flags: 1 done by the deadline, 2 abandoned, 4 slot freed by a broken link
@@ -1093,7 +1110,9 @@ struct remote_client {
     // ncols_dst=1 kernel (GGML_CUDA_MMVQ_EXACT_COLS=1), ND_MAGIC_MOE = the one-warp-per-token MoE kernel that
     // GGML_CUDA_BATCH_INVARIANT=1 runs at every width. A box that does not know a magic drops the connection.
     static constexpr int KND   = 32;
+#if defined(__linux__)
     static constexpr int TND   = 8;
+#endif
     static constexpr uint32_t ND_MAGIC = 0x4E440000u;
     static constexpr uint32_t ND_MAGIC_MOE = 0x4E450000u;
     // remote prefill: the prompt-batch request in the order of the MMQ tile kernels a prompt batch's MUL_MAT_ID runs,
@@ -1158,6 +1177,7 @@ struct remote_client {
     std::string trace_path;
     int64_t  trace_seq = 0;                // poller only
     remote_trace_rec * tr(int64_t seq) { return trace.empty() || seq < 0 ? nullptr : &trace[(size_t) seq % trace.size()]; }
+#if defined(__linux__)
     void trace_dump() {
         if (trace.empty()) {
             return;
@@ -1543,6 +1563,18 @@ struct remote_client {
         }
         return true;
     }
+#else
+    bool start(const std::string & hp, int box, int nin, int nout) {
+        GGML_UNUSED(hp); GGML_UNUSED(box); GGML_UNUSED(nin); GGML_UNUSED(nout);
+        return false;
+    }
+    void shutdown() {}
+    ~remote_client() { shutdown(); }
+    slot * next_free() { return nullptr; }
+    void post(slot * s) { GGML_UNUSED(s); }
+    void ring() {}
+    bool abandon(slot * s) { GGML_UNUSED(s); return false; }
+#endif
 };
 
 // kimi-k3-spark patch 0003: the speculative reader of the predictive prefetch. The predicted misses of the next layer
@@ -1560,7 +1592,7 @@ struct spec_reader {
         int32_t key;   // il*n_expert + expert
         char *  dst;
         size_t  len;
-        off_t   off;
+        int64_t off;
         std::atomic<int8_t> * state; // 0 none or done, 1 queued, 2 in flight
     };
 
@@ -1616,11 +1648,11 @@ struct spec_reader {
 
 private:
     struct piece_t {
-        int    act;
-        char * dst;
-        size_t len;
-        off_t  off;
-        int    n_zero = 0;
+        int     act;
+        char *  dst;
+        size_t  len;
+        int64_t off;
+        int     n_zero = 0;
         char * buf  = nullptr; // where the read lands: dst, or the piece's staging with a device bank (patch 0078)
         char * dst0 = nullptr; // the whole piece, for the upload
         char * buf0 = nullptr;
@@ -1655,8 +1687,9 @@ private:
             const piece_t & pc = pieces[p];
             size_t got = 0;
             int    res = 0;
+#if defined(__linux__)
             while (got < pc.len) {
-                const ssize_t n = pread(fd, pc.buf + got, pc.len - got, pc.off + (off_t) got);
+                const ssize_t n = pread(fd, pc.buf + got, pc.len - got, (off_t) (pc.off + (int64_t) got));
                 if (n < 0) {
                     if (errno == EINTR) {
                         continue;
@@ -1669,6 +1702,11 @@ private:
                 }
                 got += (size_t) n;
             }
+#else
+            (void) pc;
+            (void) got;
+            res = -1;
+#endif
             if (res == 0) {
                 res = (int) got;
             }
@@ -1771,7 +1809,7 @@ private:
                     p = free_pieces.back();
                     free_pieces.pop_back();
                     const size_t len = std::min(piece, a.r.len - a.next_off);
-                    pieces[p] = { cur, a.r.dst + a.next_off, len, a.r.off + (off_t) a.next_off, 0 };
+                    pieces[p] = { cur, a.r.dst + a.next_off, len, a.r.off + (int64_t) a.next_off, 0 };
                     pieces[p].buf  = staging != nullptr ? staging + (size_t) p*piece : pieces[p].dst;
                     pieces[p].dst0 = pieces[p].dst;
                     pieces[p].buf0 = pieces[p].buf;
@@ -1840,8 +1878,13 @@ private:
                     // first speculative read, with the same read served in full by pread right after; nothing was
                     // written, so the piece is simply submitted again (bounded)
                     if (res == 0 && ++pc.n_zero > 16) {
+#if defined(__linux__)
                         GGML_ABORT("expert store: speculative read of %zu bytes at offset %lld returned 0 bytes 16 times (fd %d, file size %lld)",
                             pc.len, (long long) pc.off, fd, (long long) lseek(fd, 0, SEEK_END));
+#else
+                        GGML_ABORT("expert store: speculative read of %zu bytes at offset %lld returned 0 bytes 16 times (fd %d)",
+                            pc.len, (long long) pc.off, fd);
+#endif
                     }
                     if (res == 0 && !warned_zero) {
                         warned_zero = true;
@@ -1969,6 +2012,7 @@ static unsigned long store_gpu_node_mask() {
 // speed through the same registered mapping; the allocation fails if that node cannot hold them.
 static constexpr size_t store_thp_size = 2*1024*1024;
 
+#if defined(__linux__)
 static size_t store_anon_huge(const void * base = nullptr, size_t size = 0) {
     FILE * f = fopen(base ? "/proc/self/smaps" : "/proc/self/smaps_rollup", "r");
     if (!f) {
@@ -1990,6 +2034,7 @@ static size_t store_anon_huge(const void * base = nullptr, size_t size = 0) {
     fclose(f);
     return total;
 }
+#endif
 
 static void store_thp_populate(void * p, size_t size, bool regrow = false) {
 #if defined(__linux__)
@@ -2281,10 +2326,15 @@ struct llama_moe_cache::impl {
         std::mutex mutex;
         uint64_t landed = 0, checks = 0;
         char expected[128];
-        ~record_checker() { if (fd >= 0) { close(fd); } }
+        ~record_checker() {
+#if defined(__linux__)
+            if (fd >= 0) { close(fd); }
+#endif
+        }
     } record_check;
 
-    static void check_record(void * ctx, const void * dst, size_t len, off_t off) {
+    static void check_record(void * ctx, const void * dst, size_t len, int64_t off) {
+#if defined(__linux__)
         impl & self = *(impl *) ctx;
         auto & c = self.record_check;
         std::lock_guard<std::mutex> lock(c.mutex);
@@ -2311,7 +2361,7 @@ struct llama_moe_cache::impl {
             const size_t at = part ? len - n : 0;
             size_t got = 0;
             while (got < n) {
-                const ssize_t rc = pread(c.fd, c.expected + part*64 + got, n - got, off + at + got);
+                const ssize_t rc = pread(c.fd, c.expected + part*64 + got, n - got, (off_t) (off + (int64_t) at + (int64_t) got));
                 if (rc < 0 && errno == EINTR) { continue; }
                 if (rc <= 0) { ok = false; break; }
                 got += (size_t) rc;
@@ -2320,6 +2370,9 @@ struct llama_moe_cache::impl {
         }
         if (!ok) { GGML_ABORT("expert store: record check mismatch layer=%d expert=%d slot=%d offset=%lld len=%zu", il, ex, slot, (long long) off, len); }
         ++c.checks;
+#else
+        GGML_UNUSED(ctx); GGML_UNUSED(dst); GGML_UNUSED(len); GGML_UNUSED(off);
+#endif
     }
 
     // a GPU with its own budget and banks, it caches the layers assigned to it
@@ -2421,7 +2474,11 @@ struct llama_moe_cache::impl {
     // expert store state
     struct landing_file {
         int fd = -1;
-        ~landing_file() { if (fd >= 0) { close(fd); } }
+        ~landing_file() {
+#if defined(__linux__)
+            if (fd >= 0) { close(fd); }
+#endif
+        }
     } landing;
     bool prefill_bank = false;
     bool prefill_timing = false;
@@ -3000,11 +3057,16 @@ struct llama_moe_cache::impl {
         for (const group & g : groups) {
             hbm = hbm || g.lru.n_hbm > 0;
         }
+#if defined(__linux__)
         valve_hbm_mask = hbm ? store_gpu_node_mask() : 0;
+#else
+        GGML_UNUSED(hbm);
+#endif
         if (host_available() == SIZE_MAX) {
             LLAMA_LOG_WARN("%s: expert store: memory valve: /proc/meminfo unreadable, off\n", __func__);
             return;
         }
+#if defined(__linux__)
         // PSI trigger: wakes the sampler when tasks have stalled on memory for 150 ms within 2 s
         valve_psi_fd = open("/proc/pressure/memory", O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (valve_psi_fd >= 0) {
@@ -3014,6 +3076,7 @@ struct llama_moe_cache::impl {
                 valve_psi_fd = -1;
             }
         }
+#endif
         valve_stop.store(false);
         valve_thread = std::thread([this] { valve_loop(); });
         {
@@ -3082,15 +3145,18 @@ struct llama_moe_cache::impl {
             valve_stop.store(true);
             valve_thread.join();
         }
+#if defined(__linux__)
         if (valve_psi_fd >= 0) {
             close(valve_psi_fd);
             valve_psi_fd = -1;
         }
+#endif
     }
 
     void valve_loop() {
         while (!valve_stop.load()) {
             bool psi = false;
+#if defined(__linux__)
             if (valve_psi_fd >= 0) {
                 struct pollfd pfd = { valve_psi_fd, POLLPRI, 0 };
                 const int rc = poll(&pfd, 1, valve_interval_ms);
@@ -3101,7 +3167,9 @@ struct llama_moe_cache::impl {
                     psi = true;
                     valve_n_psi++;
                 }
-            } else {
+            } else
+#endif
+            {
                 std::this_thread::sleep_for(std::chrono::milliseconds(valve_interval_ms));
             }
             if (valve_stop.load()) {
@@ -3190,6 +3258,7 @@ struct llama_moe_cache::impl {
     // the first or last bytes of a neighbouring slot that is still resident (on the GH200's 64 KiB pages a slot
     // boundary is almost never page aligned). The partial pages at the two ends stay resident.
     bool slots_page_range(const group & g, int32_t first, int32_t last, char *& p, size_t & len) const {
+#if defined(__linux__)
         const uintptr_t page = thp_bank ? store_thp_size : (uintptr_t) sysconf(_SC_PAGESIZE);
         const uintptr_t lo = (uintptr_t) g.region + (size_t) first*g.slot_stride;
         const uintptr_t hi = (uintptr_t) g.region + (size_t) (last + 1)*g.slot_stride;
@@ -3201,10 +3270,15 @@ struct llama_moe_cache::impl {
         p = (char *) a;
         len = b - a;
         return true;
+#else
+        GGML_UNUSED(g); GGML_UNUSED(first); GGML_UNUSED(last); GGML_UNUSED(p); GGML_UNUSED(len);
+        return false;
+#endif
     }
 
     // give the pages of a run of slots back to the kernel; returns the bytes given back
     size_t slots_drop_pages(group & g, int32_t first, int32_t last) {
+#if defined(__linux__)
         char * p = nullptr;
         size_t len = 0;
         if (!slots_page_range(g, first, last, p, len)) {
@@ -3228,6 +3302,10 @@ struct llama_moe_cache::impl {
         }
         if (thp_bank) { LLAMA_LOG_INFO("expert store: THP valve returned %zu bytes (2 MiB pages)\n", len); }
         return len;
+#else
+        GGML_UNUSED(g); GGML_UNUSED(first); GGML_UNUSED(last);
+        return 0;
+#endif
     }
 
     void slots_take_pages(group & g, int32_t first, int32_t last) {
@@ -3462,8 +3540,12 @@ struct llama_moe_cache::impl {
                 throw std::runtime_error(std::string("expert store ") + store_path + ": " + err);
             }
             if (filler.hook_stats) {
+#if defined(__linux__)
                 record_check.fd = ::open(store_path, O_RDONLY | O_CLOEXEC);
                 if (record_check.fd < 0) { throw std::runtime_error("expert store: buffered record check fd open failed"); }
+#else
+                throw std::runtime_error("expert store: buffered record check needs Linux");
+#endif
             }
             for (size_t i = 0; i < backends.size(); ++i) {
                 const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -4401,6 +4483,7 @@ struct llama_moe_cache::impl {
                         rc->trip_ms     = std::max(0, env_int("LLAMA_EXPERT_STORE_REMOTE_TRIP_MS", 2000));
                         rc->n_boxes     = (int) remote_hosts.size();
                         rc->spin_us     = std::max(0, env_int("LLAMA_EXPERT_STORE_REMOTE_SPIN_US", 300));
+#if defined(__linux__)
                         if (const char * v = getenv("LLAMA_EXPERT_STORE_REMOTE_CPUS")) {
                             // one cpu per box, in box order (the last one repeats); empty or negative: no pinning
                             std::vector<int> cpus;
@@ -4426,6 +4509,7 @@ struct llama_moe_cache::impl {
                             LLAMA_LOG_INFO("%s: expert store: remote box %zu: tracing every request (SIGUSR1 or exit writes %s.%zu)\n", __func__,
                                 bx, rc->trace_path.c_str(), bx);
                         }
+#endif
                         // LLAMA_EXPERT_STORE_REMOTE_WIRE=old: the 17-int single-token header (k3x/g53x servers) even for the
                         // single-token offload; those servers answer in the four-warp ncols_dst=1 order only
                         const bool wire_old = getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE"), "old") == 0;
@@ -4459,6 +4543,7 @@ struct llama_moe_cache::impl {
                         // sleep in a deep state (~430 us exit) between requests. Hold /dev/cpu_dma_latency while the
                         // remote experts are on (PM QoS: released when the fd closes, i.e. at exit).
                         // LLAMA_EXPERT_STORE_REMOTE_DMA_LATENCY=<us> (default 0), -1 leaves the idle states alone.
+#if defined(__linux__)
                         const int dma_us = getenv("LLAMA_EXPERT_STORE_REMOTE_DMA_LATENCY") != nullptr ? atoi(getenv("LLAMA_EXPERT_STORE_REMOTE_DMA_LATENCY")) : 0;
                         if (dma_us >= 0) {
                             remote_dma_fd = open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
@@ -4475,6 +4560,7 @@ struct llama_moe_cache::impl {
                                 LLAMA_LOG_INFO("%s: expert store: remote experts: holding /dev/cpu_dma_latency = %d us\n", __func__, dma_us);
                             }
                         }
+#endif
                         remote_off.assign(remotes.size(), 0);
                         remote_cnt.assign(remotes.size(), 0);
                         remote_slot.assign(remotes.size(), nullptr);
@@ -4748,9 +4834,11 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("expert store: remote BATCHED: %zu placed rows with their inputs written to %s\n", n, rc_dump_path.c_str());
             }
         }
+#if defined(__linux__)
         if (remote_dma_fd >= 0) {
             close(remote_dma_fd);
         }
+#endif
         valve_stop_thread(); // no release runs from here on
         if (use_store && !devices.empty()) {
             ggml_backend_dev_t cpu_dev = ggml_backend_get_device(devices[0].backend);
@@ -4952,7 +5040,7 @@ struct llama_moe_cache::impl {
         protect_layer(nl, la_all.data(), la_all.size()); // the memory valve leaves the slots in flight alone
         jobs.clear();
         for (const auto & f : fills) {
-            jobs.push_back({ (char *) g.region + (size_t) f.slot*g.slot_stride, g.record_size, (off_t) (e->offset((size_t) f.expert)) });
+            jobs.push_back({ (char *) g.region + (size_t) f.slot*g.slot_stride, g.record_size, (int64_t) (e->offset((size_t) f.expert)) });
         }
         filler.submit(store.fd, jobs);
         la_il = nl;
@@ -5008,7 +5096,7 @@ struct llama_moe_cache::impl {
                 // The zero record at n_slots stays untouched for split decode.
                 map[x] = g.n_slots + 1 + x;
                 GGML_ASSERT(bank_jobs.size() < bank_jobs.capacity());
-                bank_jobs.push_back({ (char *) g.region + (size_t) map[x]*g.slot_stride, g.record_size, (off_t) e->offset(x) });
+                bank_jobs.push_back({ (char *) g.region + (size_t) map[x]*g.slot_stride, g.record_size, (int64_t) e->offset(x) });
             }
         }
         const double plan = elapsed_ms(t0);
@@ -5021,7 +5109,7 @@ struct llama_moe_cache::impl {
             pr.late_jobs.clear();
             for (const int32_t x : pr.late) {
                 GGML_ASSERT(map[x] == g.n_slots + 1 + x);
-                pr.late_jobs.push_back({ (char *) g.region + (size_t) map[x]*g.slot_stride, g.record_size, (off_t) e->offset(x) });
+                pr.late_jobs.push_back({ (char *) g.region + (size_t) map[x]*g.slot_stride, g.record_size, (int64_t) e->offset(x) });
             }
             if (!pr.late_jobs.empty() && !pool->run(store.fd, pr.late_jobs, true)) {
                 GGML_ABORT("expert store: remote prefill: bank read of the late experts failed: %s", strerror(errno));
@@ -5283,7 +5371,7 @@ struct llama_moe_cache::impl {
         }
         jobs.clear();
         for (const auto & f : fills) {
-            jobs.push_back({ (char *) g.region + (size_t) f.slot*g.slot_stride, g.record_size, (off_t) (e->offset((size_t) f.expert)) });
+            jobs.push_back({ (char *) g.region + (size_t) f.slot*g.slot_stride, g.record_size, (int64_t) (e->offset((size_t) f.expert)) });
         }
     }
 
@@ -6565,7 +6653,7 @@ struct llama_moe_cache::impl {
         for (const auto & f : fills) {
             const int32_t key = il*store.n_expert + f.expert;
             spec_recs.push_back({ l.ig, f.slot, key, (char *) g.region + (size_t) f.slot*g.slot_stride, g.record_size,
-                (off_t) (e->offset((size_t) f.expert)), &g.spec_state[f.slot] });
+                (int64_t) (e->offset((size_t) f.expert)), &g.spec_state[f.slot] });
             prefetched[key] = 1;
             sid.push_back(f.expert);
         }
@@ -6583,6 +6671,7 @@ struct llama_moe_cache::impl {
     // Keys are logical (layer, expert) pairs; restore resolves offsets using the current store layout.
 
     void snapshot_save(const char * why) {
+#if defined(__linux__)
         if (snapshot_path.empty() || !use_store || groups.empty() || groups[0].region == nullptr) {
             return;
         }
@@ -6631,9 +6720,13 @@ struct llama_moe_cache::impl {
             return;
         }
         LLAMA_LOG_INFO("%s: expert store: cache snapshot (%s): %zu resident experts, %.1f KB to %s\n", __func__, why, n_total, buf.size()/1e3, snapshot_path.c_str());
+#else
+        GGML_UNUSED(why);
+#endif
     }
 
     void snapshot_restore() {
+#if defined(__linux__)
         std::vector<uint8_t> buf;
         {
             FILE * f = fopen(snapshot_path.c_str(), "rb");
@@ -6743,7 +6836,7 @@ struct llama_moe_cache::impl {
                     order.push_back(s);
                     const expert_store_entry * se = store.find(il);
                     GGML_ASSERT(se != nullptr);
-                    jobs.push_back({ (char *) g.region + (size_t) s*g.slot_stride, g.record_size, (off_t) (se->offset((size_t) ex)) });
+                    jobs.push_back({ (char *) g.region + (size_t) s*g.slot_stride, g.record_size, (int64_t) (se->offset((size_t) ex)) });
                 }
                 lru.n_filled = (int32_t) ent.size();
                 lru.relink(order);
@@ -6788,6 +6881,7 @@ struct llama_moe_cache::impl {
                 g.hbm_min_slot = -1;
             }
         }
+#endif
     }
 
     void log_decode_timing(const char * func) const {
@@ -7232,7 +7326,7 @@ struct llama_moe_cache::impl {
             for (int64_t x = 0; x < n_expert; ++x) {
                 if (used[x] && !(remote && pr.is_remote[x])) {
                     GGML_ASSERT(!prefill_bank || jobs.size() < jobs.capacity());
-                    jobs.push_back({ (char *) staging + (size_t) x*rec, rec, (off_t) (e->offset((size_t) x)) });
+                    jobs.push_back({ (char *) staging + (size_t) x*rec, rec, (int64_t) (e->offset((size_t) x)) });
                 }
             }
             const double plan = elapsed_ms(tp);
@@ -7244,7 +7338,7 @@ struct llama_moe_cache::impl {
             if (remote) {
                 prefill_remote_resolve(b.il, rec);
                 for (const int32_t x : pr.late) {
-                    pr.late_jobs.push_back({ (char *) staging + (size_t) x*rec, rec, (off_t) (e->offset((size_t) x)) });
+                    pr.late_jobs.push_back({ (char *) staging + (size_t) x*rec, rec, (int64_t) (e->offset((size_t) x)) });
                 }
                 if (!pr.late_jobs.empty() && !pool->run(store.fd, pr.late_jobs, false)) {
                     GGML_ABORT("expert store: remote prefill: read of the late experts failed for layer %d: %s", b.il, strerror(errno));

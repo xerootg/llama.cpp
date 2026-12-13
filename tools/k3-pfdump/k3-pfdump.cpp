@@ -155,15 +155,14 @@ int main(int argc, char ** argv) try {
     st.step = -1;
     for (size_t offset = 0; offset < tokens.size();) {
         const size_t count = prompt_chunk_size(tokens.size() - offset, llama_n_batch(ctx));
-        std::vector<llama_pos> positions(count);
-        std::vector<int8_t> logits(count, 0);
-        for (size_t j = 0; j < count; ++j) positions[j] = llama_pos(offset + j);
         // Only the final prompt token feeds the first sample. All prefill callbacks
         // remain disabled, including those in the final chunk.
-        if (offset + count == tokens.size()) logits.back() = 1;
-        llama_batch batch = {int32_t(count), tokens.data() + offset, nullptr,
-                             positions.data(), nullptr, nullptr, logits.data()};
-        if (llama_decode(ctx, batch)) {
+        common_batch batch(ctx);
+        for (size_t j = 0; j < count; ++j) {
+            const bool want_logits = (offset + count == tokens.size()) && (j + 1 == count);
+            batch.add(tokens[offset + j], llama_pos(offset + j), 0, want_logits);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             LOG_ERR("prefill failed at token %zu\n", offset);
             return 1;
         }

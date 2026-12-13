@@ -3673,31 +3673,38 @@ static int ggml_mmid_env_flag(const char * name, int def) {
 }
 
 static bool ggml_mmid_prefetch_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        enabled = ggml_mmid_env_flag("GGML_CPU_MMID_PREFETCH", 1);
+    static atomic_int enabled = -1;
+    int v = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (v < 0) {
+        v = ggml_mmid_env_flag("GGML_CPU_MMID_PREFETCH", 1);
+        atomic_store_explicit(&enabled, v, memory_order_relaxed);
     }
-    return enabled != 0;
+    return v != 0;
 }
 
 static bool ggml_mmid_cold_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        enabled = ggml_mmid_env_flag("GGML_CPU_MMID_COLD", 0);
+    static atomic_int enabled = -1;
+    int v = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (v < 0) {
+        v = ggml_mmid_env_flag("GGML_CPU_MMID_COLD", 0);
+        atomic_store_explicit(&enabled, v, memory_order_relaxed);
     }
-    return enabled != 0;
+    return v != 0;
 }
 
 static void ggml_mmid_madvise(const void * addr, size_t size, int advice) {
 #ifdef GGML_MMID_MADVISE
-    static long page_size = 0;
-    if (page_size <= 0) {
-        page_size = sysconf(_SC_PAGESIZE);
-        if (page_size <= 0) {
+    static atomic_int page_size_cached = 0;
+    int ps = atomic_load_explicit(&page_size_cached, memory_order_relaxed);
+    if (ps <= 0) {
+        const long sc = sysconf(_SC_PAGESIZE);
+        if (sc <= 0) {
             return;
         }
+        ps = (int) sc;
+        atomic_store_explicit(&page_size_cached, ps, memory_order_relaxed);
     }
-    const uintptr_t page  = (uintptr_t) page_size;
+    const uintptr_t page  = (uintptr_t) ps;
     const uintptr_t first = (uintptr_t) addr & ~(page - 1);
     const uintptr_t last  = ((uintptr_t) addr + size + page - 1) & ~(page - 1);
     if (last <= first) {
