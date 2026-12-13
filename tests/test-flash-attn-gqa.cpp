@@ -109,7 +109,7 @@ static bool run_case(ggml_backend_t backend, const fa_case & c, int n_threads) {
     ggml_tensor * s = c.sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_head) : nullptr;
 
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) c.D_k), c.max_bias, c.softcap);
-    ggml_flash_attn_ext_add_sinks(out, s);
+    ggml_flash_attn_ext_set_sinks(out, s);
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);

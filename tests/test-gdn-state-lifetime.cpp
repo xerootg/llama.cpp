@@ -198,7 +198,7 @@ static run_result run(ggml_backend_dev_t dev, bool fused, const std::vector<floa
     ggml_tensor * kn = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps / S_V), 0.25f);
     ggml_set_name(qn, "q_l2");
     ggml_set_name(kn, "k_l2");
-    ggml_tensor * gdn = ggml_gated_delta_net(ctx, qn, kn, v, g, beta, st, 1);
+    ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, qn, kn, v, g, beta, st, nullptr, nullptr, nullptr, nullptr, false);
     ggml_set_name(gdn, "gdn");
 
     // the new state (the snapshot tail after the S_v*H attention scores) back into the cache row

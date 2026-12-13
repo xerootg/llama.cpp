@@ -33,6 +33,38 @@ static __device__ __forceinline__ float reduce_row_f32(const float * x, const in
     return sum;
 }
 
+#define CUDA_REDUCE_ROWS_SHORT_NCOLS 8
+
+// kimi-k3-spark: the one-thread-per-row kernels for short rows (upstream #33187, sum_rows and soft_max) sum in
+// another order than the block reduction, so they change bytes (the MoE weight sums of every prompt ubatch of
+// GLM-5.3-Flash). Opt-in with GGML_CUDA_SHORT_ROWS=1 (exact value, read once).
+[[maybe_unused]] static bool ggml_cuda_short_rows_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_SHORT_ROWS");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+
+template <bool norm>
+static __global__ void reduce_rows_f32_short(const float * x_ptr, float * dst_ptr, const int ncols, const int64_t nrows) {
+    const int64_t row = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (row >= nrows) {
+        return;
+    }
+
+    const float * GGML_CUDA_RESTRICT x = x_ptr + row*ncols;
+
+    float sum = 0.0f;
+    for (int i = 0; i < ncols; ++i) {
+        sum += x[i];
+    }
+
+    dst_ptr[row] = norm ? sum / ncols : sum;
+}
+
 // Row reduction kernel template - compute sum (norm=false) or mean (norm=true)
 template <bool norm>
 static __global__ void reduce_rows_f32(const float * x_ptr, float * dst_ptr, const int ncols) {
