@@ -25,7 +25,8 @@ static __global__ void k_mmq_compact_experts(const int32_t * __restrict__ expert
     for (int e0 = 0; e0 < n_experts; e0 += blockDim.x) {
         const int e = e0 + threadIdx.x;
         const bool used = e < n_experts && expert_bounds[e + 1] > expert_bounds[e];
-        const unsigned mask = __ballot_sync(0xffffffff, used);
+        const int subwarp_shift = (ggml_cuda_get_physical_warp_size() == 64) ? (threadIdx.x & 32) : 0;
+        const uint32_t mask = (uint32_t) (uint64_t(ggml_cuda_ballot(used)) >> subwarp_shift);
         if (lane == 0) {
             warp_counts[warp] = __popc(mask);
         }

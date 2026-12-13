@@ -380,13 +380,13 @@ static __global__ void k_top_k_bi_exact(const float * __restrict__ x, int * __re
             uint32_t incl = sum;
 #pragma unroll
             for (int off = 1; off < WARP_SIZE; off <<= 1) {
-                const uint32_t t = __shfl_up_sync(0xFFFFFFFF, incl, off);
+                const uint32_t t = ggml_cuda_shfl_up(incl, off, WARP_SIZE);
                 if (lane >= off) {
                     incl += t;
                 }
             }
             const uint32_t excl  = incl - sum;
-            const uint32_t found = __ballot_sync(0xFFFFFFFF, incl >= need);
+            const uint32_t found = (uint32_t) ggml_cuda_ballot(incl >= need);
             const int      owner = __ffs(found) - 1; // found != 0: the matching keys number at least need
             if (lane == owner) {
                 uint32_t acc = excl;
@@ -422,7 +422,8 @@ static __global__ void k_top_k_bi_exact(const float * __restrict__ x, int * __re
         }
         const bool     gt  = i < ncols && u >  kth;
         const bool     eq  = i < ncols && u == kth;
-        const uint32_t bal = __ballot_sync(0xFFFFFFFF, eq);
+        const int      subwarp_shift = (ggml_cuda_get_physical_warp_size() == 64) ? (tid & 32) : 0;
+        const uint32_t bal = (uint32_t) (uint64_t(ggml_cuda_ballot(eq)) >> subwarp_shift);
         if (lane == 0) {
             warp_cnt[warp] = __popc(bal);
         }
