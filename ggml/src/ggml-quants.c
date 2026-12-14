@@ -2667,7 +2667,7 @@ void dequantize_row_iq3_kt(const void * GGML_RESTRICT x, float * GGML_RESTRICT y
     if (k == 0) {
         return;
     }
-    kt_dequant_row_ref(KT_IQ3, (const uint8_t *) x, (int) k, y);
+    kt_dequant_row_ref(KT_IQ3, (const uint8_t *) x, (size_t) k, y);
 }
 
 void dequantize_row_iq4_kt(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -2675,7 +2675,7 @@ void dequantize_row_iq4_kt(const void * GGML_RESTRICT x, float * GGML_RESTRICT y
     if (k == 0) {
         return;
     }
-    kt_dequant_row_ref(KT_IQ4, (const uint8_t *) x, (int) k, y);
+    kt_dequant_row_ref(KT_IQ4, (const uint8_t *) x, (size_t) k, y);
 }
 
 // ====================== 1.5625 bpw (de)-quantization

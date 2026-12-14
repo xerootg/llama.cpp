@@ -4345,7 +4345,10 @@ struct llama_moe_cache::impl {
         std::vector<size_t> n_tensors(devices.size(), 0);
         split_req = use_store && getenv("LLAMA_EXPERT_STORE_SPLIT") != nullptr && getenv("LLAMA_EXPERT_STORE_SPLIT")[0] == '1';
         // remote experts: the sets are read here (one file per box), the connections start once the maps exist
+        // embedded .k3lnk worker endpoints are ignored unless explicitly opted into via LLAMA_EXPERT_STORE_K3LNK_WORKERS=1
         std::vector<std::string> remote_hosts;
+        const char * env_k3lnk_workers = getenv("LLAMA_EXPERT_STORE_K3LNK_WORKERS");
+        const bool allow_k3lnk_workers = env_k3lnk_workers != nullptr && strcmp(env_k3lnk_workers, "1") == 0;
         if (use_store && store.is_k3lnk && split_req && !store.k3lnk_workers.empty() &&
             (getenv("LLAMA_EXPERT_STORE_REMOTE") == nullptr || getenv("LLAMA_EXPERT_STORE_REMOTE")[0] == 0) &&
             std::all_of(groups.begin(), groups.end(), [](const group & g) { return g.ref.size() == 3; }) &&
@@ -4357,7 +4360,9 @@ struct llama_moe_cache::impl {
                 }
                 if (any_remote) { break; }
             }
-            if (any_remote) {
+            if (any_remote && !allow_k3lnk_workers) {
+                LLAMA_LOG_WARN("%s: expert store: .k3lnk contains embedded remote worker endpoints; ignoring them without LLAMA_EXPERT_STORE_K3LNK_WORKERS=1 (serving locally from store)\n", __func__);
+            } else if (any_remote) {
                 for (const auto & w : store.k3lnk_workers) {
                     remote_hosts.push_back(w.endpoint);
                 }

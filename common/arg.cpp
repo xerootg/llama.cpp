@@ -992,6 +992,19 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.default_template_kwargs["preserve_reasoning"] = "true";
     }
 
+    if (!params.usage && !params.completion) {
+        const char * env_store  = getenv("LLAMA_EXPERT_STORE");
+        const bool   has_store  = env_store != nullptr && env_store[0] != '\0';
+        const char * env_verify = getenv("LLAMA_EXPERT_STORE_VERIFY");
+        const bool   has_verify = env_verify != nullptr && env_verify[0] != '\0' && strcmp(env_verify, "0") != 0;
+        if (has_verify && !has_store) {
+            throw std::invalid_argument("error: --verify-store requires --k3lnk (or LLAMA_EXPERT_STORE)\n");
+        }
+        if (has_store && params.moe_cache_size == 0) {
+            throw std::invalid_argument("error: --k3lnk (LLAMA_EXPERT_STORE) requires --moe-cache-mib > 0\n");
+        }
+    }
+
     return true;
 }
 
@@ -3051,7 +3064,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
     add_opt(common_arg(
         {"--k3lnk"}, "FNAME",
-        "path to linked Pass B expert store (.k3lnk) to load and verify on startup",
+        "path to linked Pass B expert store (.k3lnk) to load and verify on startup (requires --moe-cache-mib > 0)",
         [](common_params &, const std::string & value) {
 #ifdef _WIN32
             _putenv_s("LLAMA_EXPERT_STORE", value.c_str());
@@ -3062,7 +3075,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_COMMON}).set_env("LLAMA_EXPERT_STORE"));
     add_opt(common_arg(
         {"--verify-store"},
-        "enable full-sweep hash verification of all resident records in a .k3lnk expert store",
+        "enable full-sweep hash verification of all resident records in a .k3lnk expert store (requires --k3lnk and --moe-cache-mib > 0)",
         [](common_params &) {
 #ifdef _WIN32
             _putenv_s("LLAMA_EXPERT_STORE_VERIFY", "1");

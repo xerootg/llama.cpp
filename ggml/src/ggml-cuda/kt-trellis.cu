@@ -355,8 +355,7 @@ struct KtMmqPlan {
     int k1[17];
 };
 
-__host__ __device__ static inline KtMmqPlan kt_mmq_make_plan(
-        int T, int nch, int z, int it, int col, int nrows, int bpn, int nsm) {
+__host__ __device__ static inline int kt_mmq_best_J(int T) {
     constexpr int Js[11] = { 8, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128 };
     int best = 8;
     int nb_tiles = 0x7fffffff;
@@ -371,6 +370,12 @@ __host__ __device__ static inline KtMmqPlan kt_mmq_make_plan(
             best = J;
         }
     }
+    return best;
+}
+
+__host__ __device__ static inline KtMmqPlan kt_mmq_make_plan(
+        int T, int nch, int z, int it, int col, int nrows, int bpn, int nsm) {
+    const int best = kt_mmq_best_J(T);
 
     KtMmqPlan P{};
     const int64_t ntx    = (T + best - 1) / best;
@@ -503,8 +508,15 @@ __global__ void kt_cuda_mmq_dense_kernel(
             const int64_t sample_x    = sample_dst / sample_ratio;
             const int64_t sample_y    = sample_dst % nsamples_y;
 
-            const KtMmqPlan plan = kt_mmq_make_plan(
-                (int) ncols_dst, (int) nchannels_x, (int) channel_x, (int) (row / 128), (int) col, (int) nrows_x, bpn, nsm);
+            KtMmqPlan plan{};
+            if (nsm > 0) {
+                plan = kt_mmq_make_plan(
+                    (int) ncols_dst, (int) nchannels_x, (int) channel_x, (int) (row / 128), (int) col, (int) nrows_x, bpn, nsm);
+            } else {
+                plan.n = 1;
+                plan.k0[0] = 0;
+                plan.k1[0] = bpn;
+            }
 
             const size_t x_off =
                 (size_t) sample_x * (size_t) stride_sample_x_bytes +
@@ -521,6 +533,151 @@ __global__ void kt_cuda_mmq_dense_kernel(
             if constexpr (has_fusion) {
                 if (fusion.gate != nullptr) {
                     const float gate_val = kt_mmq_eval_row_plan(ty, (const uint8_t *) fusion.gate + x_off, bb, y_col, plan);
+                    val = kt_apply_glu_dev(fusion.glu_op, gate_val, val, fusion.glu_limit);
+                }
+            }
+
+            const size_t dst_idx =
+                (size_t) sample_dst * (size_t) stride_sample_dst +
+                (size_t) channel_dst * (size_t) stride_channel_dst +
+                (size_t) col * (size_t) stride_col_dst +
+                (size_t) row;
+            dst[dst_idx] = val;
+        }
+    }
+}
+
+template <bool has_fusion>
+__global__ void kt_cuda_mmq_streamk_partials_kernel(
+        int ty,
+        const void * __restrict__ vx,
+        const void * __restrict__ vy,
+        const ggml_cuda_mm_fusion_args_device fusion,
+        float * __restrict__ partials,
+        int max_pieces,
+        size_t gate_partials_offset,
+        int ncols_x,
+        int64_t nrows_x,
+        int64_t ncols_dst,
+        int64_t stride_row_x_bytes,
+        int64_t stride_col_y,
+        int64_t channel_ratio,
+        int64_t nchannels_x,
+        int64_t nchannels_y,
+        int64_t nchannels_dst,
+        int64_t stride_channel_x_bytes,
+        int64_t stride_channel_y,
+        int64_t sample_ratio,
+        int64_t nsamples_y,
+        int64_t nsamples_dst,
+        int64_t stride_sample_x_bytes,
+        int64_t stride_sample_y,
+        int nsm) {
+    const int64_t row = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    if (row >= nrows_x) {
+        return;
+    }
+    const int bpn = ncols_x / KT_QK;
+    const size_t bb = kt_block_bytes(ty);
+    const int64_t total_cp = ncols_dst * (int64_t) max_pieces;
+    const int64_t z_total  = nchannels_dst * nsamples_dst;
+
+    for (int64_t cp = (int64_t) blockIdx.y; cp < total_cp; cp += (int64_t) gridDim.y) {
+        const int64_t col = cp / max_pieces;
+        const int p       = (int) (cp % max_pieces);
+        for (int64_t z = (int64_t) blockIdx.z; z < z_total; z += (int64_t) gridDim.z) {
+            const int64_t sample_dst  = z / nchannels_dst;
+            const int64_t channel_dst = z % nchannels_dst;
+            const int64_t channel_x   = channel_dst / channel_ratio;
+            const int64_t channel_y   = channel_dst % nchannels_y;
+            const int64_t sample_x    = sample_dst / sample_ratio;
+            const int64_t sample_y    = sample_dst % nsamples_y;
+
+            const KtMmqPlan plan = kt_mmq_make_plan(
+                (int) ncols_dst, (int) nchannels_x, (int) channel_x, (int) (row / 128), (int) col, (int) nrows_x, bpn, nsm);
+            if (p >= plan.n) {
+                continue;
+            }
+
+            const size_t x_off =
+                (size_t) sample_x * (size_t) stride_sample_x_bytes +
+                (size_t) channel_x * (size_t) stride_channel_x_bytes +
+                (size_t) row * (size_t) stride_row_x_bytes;
+
+            const block_q8_1 * y_col =
+                (const block_q8_1 *) vy +
+                (size_t) sample_y * (size_t) stride_sample_y +
+                (size_t) channel_y * (size_t) stride_channel_y +
+                (size_t) col * (size_t) stride_col_y;
+
+            const size_t out_idx =
+                (((size_t) z * (size_t) ncols_dst + (size_t) col) * (size_t) nrows_x + (size_t) row) * (size_t) max_pieces + (size_t) p;
+            partials[out_idx] = kt_mmq_piece_dev(ty, (const uint8_t *) vx + x_off, bb, y_col, plan.k0[p], plan.k1[p]);
+            if constexpr (has_fusion) {
+                if (fusion.gate != nullptr) {
+                    partials[gate_partials_offset + out_idx] = kt_mmq_piece_dev(
+                        ty, (const uint8_t *) fusion.gate + x_off, bb, y_col, plan.k0[p], plan.k1[p]);
+                }
+            }
+        }
+    }
+}
+
+template <bool has_fusion>
+__global__ void kt_cuda_mmq_streamk_reduce_kernel(
+        const ggml_cuda_mm_fusion_args_device fusion,
+        const float * __restrict__ partials,
+        float * __restrict__ dst,
+        int max_pieces,
+        size_t gate_partials_offset,
+        int ncols_x,
+        int64_t nrows_x,
+        int64_t ncols_dst,
+        int64_t stride_col_dst,
+        int64_t channel_ratio,
+        int64_t nchannels_x,
+        int64_t nchannels_dst,
+        int64_t stride_channel_dst,
+        int64_t nsamples_dst,
+        int64_t stride_sample_dst,
+        int nsm) {
+    const int64_t row = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    if (row >= nrows_x) {
+        return;
+    }
+    const int bpn = ncols_x / KT_QK;
+    const int64_t z_total = nchannels_dst * nsamples_dst;
+
+    for (int64_t col = (int64_t) blockIdx.y; col < ncols_dst; col += (int64_t) gridDim.y) {
+        for (int64_t z = (int64_t) blockIdx.z; z < z_total; z += (int64_t) gridDim.z) {
+            const int64_t sample_dst  = z / nchannels_dst;
+            const int64_t channel_dst = z % nchannels_dst;
+            const int64_t channel_x   = channel_dst / channel_ratio;
+
+            const KtMmqPlan plan = kt_mmq_make_plan(
+                (int) ncols_dst, (int) nchannels_x, (int) channel_x, (int) (row / 128), (int) col, (int) nrows_x, bpn, nsm);
+
+            const size_t base = (((size_t) z * (size_t) ncols_dst + (size_t) col) * (size_t) nrows_x + (size_t) row) * (size_t) max_pieces;
+            float val = partials[base];
+            if (plan.n > 1) {
+                float fix = 0.0f;
+                for (int i = 1; i < plan.n; ++i) {
+                    fix = kt_add_dev(fix, partials[base + (size_t) i]);
+                }
+                val = kt_add_dev(val, fix);
+            }
+
+            if constexpr (has_fusion) {
+                if (fusion.gate != nullptr) {
+                    const size_t gbase = gate_partials_offset + base;
+                    float gate_val = partials[gbase];
+                    if (plan.n > 1) {
+                        float gfix = 0.0f;
+                        for (int i = 1; i < plan.n; ++i) {
+                            gfix = kt_add_dev(gfix, partials[gbase + (size_t) i]);
+                        }
+                        gate_val = kt_add_dev(gate_val, gfix);
+                    }
                     val = kt_apply_glu_dev(fusion.glu_op, gate_val, val, fusion.glu_limit);
                 }
             }
@@ -851,23 +1008,71 @@ void kt_cuda_mul_mat_q(
             }
         }
         const dim3 block_dims(128, 1, 1);
-        const dim3 block_nums((unsigned int) ((ne01 + 127) / 128), (unsigned int) MIN(ne1, (int64_t) 65535), (unsigned int) MIN(ne2 * ne3, (int64_t) 65535));
         const int64_t channel_ratio = ne2 / ne02;
         const int64_t sample_ratio  = ne3 / ne03;
+        const int     bpn           = (int) (ne00 / KT_QK);
+        const int     best          = kt_mmq_best_J((int) ne1);
+        const int64_t ntx           = (ne1 + best - 1) / best;
+        const int64_t ntr           = (ne01 + 127) / 128;
+        const int64_t ntiles        = ntx * ntr * ne02;
+        const int64_t waves         = nsm > 0 ? (ntiles + nsm - 1) / nsm : 0;
+        const bool    need_streamk  = bpn > 1 && waves > 0 && (100 * ntiles) / ((int64_t) nsm * waves) < 90;
+        const int     max_pieces    = need_streamk
+            ? (int) MIN((int64_t) MIN(17, bpn), (nsm + MAX((int64_t) 1, ntiles) - 1) / MAX((int64_t) 1, ntiles) + 2)
+            : 1;
+        const size_t  n_outputs     = (size_t) ne01 * (size_t) ne1 * (size_t) (ne2 * ne3);
+        const size_t  part_elems    = n_outputs * (size_t) max_pieces;
+        const size_t  total_partials = part_elems * (has_fusion ? (size_t) 2 : (size_t) 1);
+
+        if (need_streamk && max_pieces > 1 && total_partials <= (32ULL << 20)) {
+            ggml_cuda_pool_alloc<float> partials(ctx.pool(), total_partials);
+            const dim3 part_blocks((unsigned int) ntr, (unsigned int) MIN(ne1 * (int64_t) max_pieces, (int64_t) 65535), (unsigned int) MIN(ne2 * ne3, (int64_t) 65535));
+            const dim3 red_blocks((unsigned int) ntr, (unsigned int) MIN(ne1, (int64_t) 65535), (unsigned int) MIN(ne2 * ne3, (int64_t) 65535));
+            if (has_fusion) {
+                kt_cuda_mmq_streamk_partials_kernel<true><<<part_blocks, block_dims, 0, stream>>>(
+                    ty, src0->data, src1_q8_1.get(), fusion_local, partials.get(), max_pieces, part_elems,
+                    (int) ne00, ne01, ne1,
+                    src0->nb[1], stride_col_y,
+                    channel_ratio, ne02, ne12, ne2, src0->nb[2], stride_channel_y,
+                    sample_ratio, ne13, ne3, src0->nb[3], stride_sample_y, nsm);
+                CUDA_CHECK(cudaGetLastError());
+                kt_cuda_mmq_streamk_reduce_kernel<true><<<red_blocks, block_dims, 0, stream>>>(
+                    fusion_local, partials.get(), (float *) dst->data, max_pieces, part_elems,
+                    (int) ne00, ne01, ne1, s1,
+                    channel_ratio, ne02, ne2, s2, ne3, s3, nsm);
+            } else {
+                kt_cuda_mmq_streamk_partials_kernel<false><<<part_blocks, block_dims, 0, stream>>>(
+                    ty, src0->data, src1_q8_1.get(), fusion_local, partials.get(), max_pieces, part_elems,
+                    (int) ne00, ne01, ne1,
+                    src0->nb[1], stride_col_y,
+                    channel_ratio, ne02, ne12, ne2, src0->nb[2], stride_channel_y,
+                    sample_ratio, ne13, ne3, src0->nb[3], stride_sample_y, nsm);
+                CUDA_CHECK(cudaGetLastError());
+                kt_cuda_mmq_streamk_reduce_kernel<false><<<red_blocks, block_dims, 0, stream>>>(
+                    fusion_local, partials.get(), (float *) dst->data, max_pieces, part_elems,
+                    (int) ne00, ne01, ne1, s1,
+                    channel_ratio, ne02, ne2, s2, ne3, s3, nsm);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+
+        const dim3 block_nums((unsigned int) ntr, (unsigned int) MIN(ne1, (int64_t) 65535), (unsigned int) MIN(ne2 * ne3, (int64_t) 65535));
+        const int  dense_nsm = need_streamk ? nsm : 0;
         if (has_fusion) {
             kt_cuda_mmq_dense_kernel<true><<<block_nums, block_dims, 0, stream>>>(
                 ty, src0->data, src1_q8_1.get(), fusion_local, (float *) dst->data,
                 (int) ne00, ne01, ne1,
                 src0->nb[1], stride_col_y, s1,
                 channel_ratio, ne02, ne12, ne2, src0->nb[2], stride_channel_y, s2,
-                sample_ratio, ne13, ne3, src0->nb[3], stride_sample_y, s3, nsm);
+                sample_ratio, ne13, ne3, src0->nb[3], stride_sample_y, s3, dense_nsm);
         } else {
             kt_cuda_mmq_dense_kernel<false><<<block_nums, block_dims, 0, stream>>>(
                 ty, src0->data, src1_q8_1.get(), fusion_local, (float *) dst->data,
                 (int) ne00, ne01, ne1,
                 src0->nb[1], stride_col_y, s1,
                 channel_ratio, ne02, ne12, ne2, src0->nb[2], stride_channel_y, s2,
-                sample_ratio, ne13, ne3, src0->nb[3], stride_sample_y, s3, nsm);
+                sample_ratio, ne13, ne3, src0->nb[3], stride_sample_y, s3, dense_nsm);
         }
         CUDA_CHECK(cudaGetLastError());
         return;

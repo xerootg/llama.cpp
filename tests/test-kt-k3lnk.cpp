@@ -28,6 +28,13 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#endif
+
 static void set_env_var(const char * k, const char * v) {
 #ifdef _WIN32
     _putenv_s(k, v);
@@ -310,12 +317,21 @@ static void test_type_traits_and_validation() {
     put_u32_le(bad3.data(), 0x7f800000u); // +Inf
     GGML_ASSERT(!ggml_validate_row_data(GGML_TYPE_IQ3_KT, bad3.data(), bad3.size()));
 
-    ggml_init_params gp = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_init_params gp = { 16 * ggml_tensor_overhead(), nullptr, true };
     ggml_context_ptr ctx(ggml_init(gp));
     ggml_tensor * t3 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_IQ3_KT, 512, 7);
     ggml_tensor * t4 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_IQ4_KT, 512, 5);
     GGML_ASSERT(t3->nb[1] == 204 && ggml_nbytes(t3) == 204 * 7);
     GGML_ASSERT(t4->nb[1] == 260 && ggml_nbytes(t4) == 260 * 5);
+    GGML_ASSERT(ggml_is_contiguously_allocated(t3));
+    ggml_tensor * t3_view = ggml_view_2d(ctx.get(), t3, 512, 3, t3->nb[1] * 2, 0);
+    GGML_ASSERT(!ggml_is_contiguously_allocated(t3_view));
+
+    // Non-KT quantized transposed views (ne[0] not a multiple of blck_size) must return false, not assert.
+    ggml_tensor * q4 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, 32, 7);
+    GGML_ASSERT(ggml_is_contiguously_allocated(q4));
+    ggml_tensor * q4_tr = ggml_transpose(ctx.get(), q4);
+    GGML_ASSERT(q4_tr->ne[0] == 7 && !ggml_is_contiguously_allocated(q4_tr));
 }
 
 static void test_gguf_wire_roundtrip(const std::filesystem::path & dir) {
@@ -599,6 +615,8 @@ struct K3LnkBuildOpts {
     int corrupt_expert = -1;
     bool corrupt_anchor = false;
     uint32_t store_n_expert = 0;
+    bool include_remote_worker = false;
+    std::string worker_endpoint = "127.0.0.1:1";
 };
 
 static std::vector<uint8_t> hash_kt_matrix_meta(int wire_ty, const uint8_t * data, uint32_t ncols, uint32_t nrows,
@@ -721,24 +739,32 @@ static void create_minimal_moe_gguf_and_k3lnk(
     const size_t d_bytes = kt_row_bytes(KT_IQ4, n_ff) * n_embd;
     const size_t rec_len = g_bytes + u_bytes + d_bytes;
 
+    const uint32_t n_workers = opts.include_remote_worker ? 1u : 0u;
     const size_t total_records = (size_t) n_layer * eff_n_expert;
-    const size_t meta_bytes = 192 + (size_t) n_layer * 80 + total_records * (32 + 48);
+    const size_t meta_bytes = 192 + (size_t) n_layer * 80 + (size_t) n_workers * 128 + total_records * (32 + 48);
     const uint64_t dev_off  = align_up_u64(meta_bytes, 64);
 
-    // Put even experts in DeviceBank (0), expert 1 in HostBank (1), expert 3 in LocalNvme (3)
+    // Put even experts in DeviceBank (0) (or tier 2 if include_remote_worker && ex == 2), expert 1 in HostBank (1), expert 3 in LocalNvme (3)
     std::vector<uint64_t> rec_offs(total_records, 0);
     std::vector<uint8_t>  rec_tiers(total_records, 0);
-    uint64_t dev_sz = 0, host_sz = 0, nvme_sz = 0;
+    uint64_t dev_sz = 0, host_sz = 0, rem_sz = 0, nvme_sz = 0;
+    uint32_t rem_count = 0;
     for (size_t flat = 0; flat < total_records; ++flat) {
         const uint32_t ex = (uint32_t) (flat % eff_n_expert);
-        rec_tiers[flat] = (ex != 1 && ex != 3) ? 0 : (ex == 1 ? 1 : 3);
-        if (rec_tiers[flat] == 0) dev_sz += rec_len;
-        else if (rec_tiers[flat] == 1) host_sz += rec_len;
-        else nvme_sz += rec_len;
+        if (opts.include_remote_worker && ex == 2) {
+            rec_tiers[flat] = 2;
+            rem_sz += rec_len;
+            rem_count++;
+        } else {
+            rec_tiers[flat] = (ex != 1 && ex != 3) ? 0 : (ex == 1 ? 1 : 3);
+            if (rec_tiers[flat] == 0) dev_sz += rec_len;
+            else if (rec_tiers[flat] == 1) host_sz += rec_len;
+            else nvme_sz += rec_len;
+        }
     }
     const uint64_t host_off   = align_up_u64(dev_off + dev_sz, 4096);
     const uint64_t remote_off = align_up_u64(host_off + host_sz, 4096);
-    const uint64_t nvme_off   = align_up_u64(remote_off, 4096);
+    const uint64_t nvme_off   = align_up_u64(remote_off + rem_sz, 4096);
     const uint64_t total_sz   = nvme_off + nvme_sz;
 
     uint64_t cursors[4] = { dev_off, host_off, remote_off, nvme_off };
@@ -754,7 +780,7 @@ static void create_minimal_moe_gguf_and_k3lnk(
     memcpy(lnk.data() + 72, "llama", 5);
     put_u32_le(lnk.data() + 104, n_layer);
     put_u32_le(lnk.data() + 108, eff_n_expert);
-    put_u32_le(lnk.data() + 112, 0); // n_workers
+    put_u32_le(lnk.data() + 112, n_workers);
     lnk[116] = opts.kernel_layout;
     lnk[117] = 0;
     put_u64_le(lnk.data() + 128, dev_off);
@@ -779,6 +805,18 @@ static void create_minimal_moe_gguf_and_k3lnk(
             (uint64_t) (4 + n_embd / 32 + n_embd) * n_ff * 2 +
             (uint64_t) (4 + n_ff   / 32 + n_ff)   * n_embd;
         put_u64_le(lp + 56, widened_rec);
+    }
+
+    if (opts.include_remote_worker) {
+        uint8_t * wp = lp;
+        memcpy(wp + 0, "worker0", 7);
+        const size_t ep_len = std::min<size_t>(opts.worker_endpoint.size(), 63);
+        memcpy(wp + 32, opts.worker_endpoint.data(), ep_len);
+        put_u64_le(wp + 96, 64ULL << 20);
+        put_u64_le(wp + 104, 100ULL);
+        put_u32_le(wp + 112, rem_count);
+        put_u64_le(wp + 120, remote_off);
+        lp += 128;
     }
 
     uint8_t * rp = lp;
@@ -877,6 +915,19 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
     const std::string dummy_lnk  = (dir / "cli_check.k3lnk").string();
     const std::string dummy_gguf = (dir / "cli_check.gguf").string();
     {
+        // --verify-store without --k3lnk must fail.
+        common_params params;
+        std::string a0 = "test-kt-k3lnk";
+        std::string a1 = "-m";
+        std::string a2 = dummy_gguf;
+        std::string a3 = "--verify-store";
+        char * argv[] = { a0.data(), a1.data(), a2.data(), a3.data() };
+        GGML_ASSERT(!common_params_parse(4, argv, params, LLAMA_EXAMPLE_COMMON));
+        unset_env_var("LLAMA_EXPERT_STORE_VERIFY");
+        unset_env_var("LLAMA_EXPERT_STORE");
+    }
+    {
+        // --k3lnk with default --moe-cache-mib 0 must fail loudly rather than ignoring the store.
         common_params params;
         std::string a0 = "test-kt-k3lnk";
         std::string a1 = "-m";
@@ -885,9 +936,26 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
         std::string a4 = dummy_lnk;
         std::string a5 = "--verify-store";
         char * argv[] = { a0.data(), a1.data(), a2.data(), a3.data(), a4.data(), a5.data() };
-        GGML_ASSERT(common_params_parse(6, argv, params, LLAMA_EXAMPLE_COMMON));
+        GGML_ASSERT(!common_params_parse(6, argv, params, LLAMA_EXAMPLE_COMMON));
+        unset_env_var("LLAMA_EXPERT_STORE_VERIFY");
+        unset_env_var("LLAMA_EXPERT_STORE");
+    }
+    {
+        // --k3lnk + --verify-store + --moe-cache-mib 64 must succeed.
+        common_params params;
+        std::string a0 = "test-kt-k3lnk";
+        std::string a1 = "-m";
+        std::string a2 = dummy_gguf;
+        std::string a3 = "--k3lnk";
+        std::string a4 = dummy_lnk;
+        std::string a5 = "--verify-store";
+        std::string a6 = "--moe-cache-mib";
+        std::string a7 = "64";
+        char * argv[] = { a0.data(), a1.data(), a2.data(), a3.data(), a4.data(), a5.data(), a6.data(), a7.data() };
+        GGML_ASSERT(common_params_parse(8, argv, params, LLAMA_EXAMPLE_COMMON));
         const char * es = getenv("LLAMA_EXPERT_STORE");
         const char * ev = getenv("LLAMA_EXPERT_STORE_VERIFY");
+        GGML_ASSERT(params.moe_cache_size == (64ULL << 20));
         GGML_ASSERT(es != nullptr && dummy_lnk == es);
         GGML_ASSERT(ev != nullptr && strcmp(ev, "1") == 0);
         unset_env_var("LLAMA_EXPERT_STORE_VERIFY");
@@ -971,6 +1039,35 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
         put_u64_le(buf.data() + 192 + 48, UINT64_MAX); // layer 0 record_size overflow
     });
     expect_load_fail(bad_ovf, false);
+
+    // Embedded remote worker endpoints in .k3lnk must be ignored without LLAMA_EXPERT_STORE_K3LNK_WORKERS=1.
+    {
+        int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
+        GGML_ASSERT(srv_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        GGML_ASSERT(bind(srv_fd, (const sockaddr *) &addr, sizeof(addr)) == 0);
+        GGML_ASSERT(listen(srv_fd, 4) == 0);
+        socklen_t alen = sizeof(addr);
+        GGML_ASSERT(getsockname(srv_fd, (sockaddr *) &addr, &alen) == 0);
+        const uint16_t port = ntohs(addr.sin_port);
+
+        const std::string worker_lnk = (dir / "embedded_workers.k3lnk").string();
+        create_minimal_moe_gguf_and_k3lnk(
+            dir, gguf_path, worker_lnk,
+            {0, 0, -1, -1, false, 0, true, "127.0.0.1:" + std::to_string(port)});
+
+        set_env_var("LLAMA_EXPERT_STORE_SPLIT", "1");
+        unset_env_var("LLAMA_EXPERT_STORE_K3LNK_WORKERS");
+        verify_k3lnk_model_loads_and_decodes(gguf_path, worker_lnk, false);
+        unset_env_var("LLAMA_EXPERT_STORE_SPLIT");
+
+        pollfd pfd{ srv_fd, POLLIN, 0 };
+        GGML_ASSERT(poll(&pfd, 1, 50) == 0);
+        close(srv_fd);
+    }
 #else
     printf("  (skipping Linux-only expert_store .k3lnk runtime checks on this platform)\n");
 #endif
@@ -1183,6 +1280,36 @@ static void run_cuda_exact_for_type(ggml_backend_t cuda, ggml_type gtype, int wi
         }
         GGML_ASSERT(saw_split);
         GGML_ASSERT(check_exact_bytes("cuda_mmq_streamk", got.data(), ref.data(), (int) got.size()) == 0);
+
+        // Fused dense SwiGLU clamp over parallel stream-K partitions.
+        {
+            ggml_init_params gpf = { 12 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context_ptr ctxf(ggml_init(gpf));
+            ggml_tensor * wu   = ggml_new_tensor_2d(ctxf.get(), gtype, ncols, nrows);
+            ggml_tensor * wg   = ggml_new_tensor_2d(ctxf.get(), gtype, ncols, nrows);
+            ggml_tensor * yf   = ggml_new_tensor_2d(ctxf.get(), GGML_TYPE_F32, ncols, ne11);
+            ggml_tensor * m_u  = ggml_mul_mat(ctxf.get(), wu, yf);
+            ggml_tensor * m_g  = ggml_mul_mat(ctxf.get(), wg, yf);
+            ggml_tensor * glu  = ggml_swiglu_clamp(ctxf.get(), m_g, m_u, 7.0f);
+            ggml_backend_buffer_ptr buff(ggml_backend_alloc_ctx_tensors(ctxf.get(), cuda));
+            ggml_backend_tensor_set(wu, w_all.data(), 0, (size_t) nrows * rb);
+            ggml_backend_tensor_set(wg, w_all.data(), 0, (size_t) nrows * rb);
+            ggml_backend_tensor_set(yf, y_f32.data(), 0, y_f32.size() * sizeof(float));
+
+            ggml_cgraph * gff = ggml_new_graph(ctxf.get());
+            ggml_build_forward_expand(gff, glu);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gff) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> got_glu((size_t) nrows * ne11);
+            ggml_backend_tensor_get(glu, got_glu.data(), 0, got_glu.size() * sizeof(float));
+            for (size_t i = 0; i < got_glu.size(); ++i) {
+                const float v = ref[i];
+                const float gv = std::fmin(v, 7.0f);
+                const float uv = std::fmax(std::fmin(v, 7.0f), -7.0f);
+                const float exp_val = (gv / (1.0f + std::exp(-gv))) * uv;
+                GGML_ASSERT(std::fabs(got_glu[i] - exp_val) <= 1e-4f * std::max(1.0f, std::fabs(exp_val)));
+            }
+        }
         unset_env_var("GGML_CUDA_KT_MMQ_NSM");
     }
 

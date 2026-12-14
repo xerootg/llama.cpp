@@ -1581,7 +1581,14 @@ bool ggml_is_contiguous_to_3(const struct ggml_tensor * tensor) {
 }
 
 bool ggml_is_contiguously_allocated(const struct ggml_tensor * tensor) {
-    return ggml_nbytes(tensor) == (size_t) ggml_nrows(tensor) * ggml_row_size(tensor->type, tensor->ne[0]);
+    if (type_traits[tensor->type].row_meta_size > 0) {
+        const int64_t blck_size = ggml_blck_size(tensor->type);
+        if (blck_size <= 0 || tensor->ne[0] % blck_size != 0) {
+            return false;
+        }
+        return ggml_nbytes(tensor) == (size_t) ggml_nrows(tensor) * ggml_row_size(tensor->type, tensor->ne[0]);
+    }
+    return ggml_nbytes(tensor) == ggml_nelements(tensor) * ggml_type_size(tensor->type)/ggml_blck_size(tensor->type);
 }
 
 bool ggml_is_permuted(const struct ggml_tensor * tensor) {
