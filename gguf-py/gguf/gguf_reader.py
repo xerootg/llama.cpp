@@ -13,7 +13,7 @@ from typing import Any, Literal, NamedTuple, TypeVar, Union
 import numpy as np
 import numpy.typing as npt
 
-from .quants import quant_shape_to_byte_shape
+from .quants import quant_row_size, quant_shape_to_byte_shape
 
 if __name__ == "__main__":
     from pathlib import Path
@@ -24,6 +24,7 @@ if __name__ == "__main__":
 from gguf.constants import (
     GGML_MAX_DIMS,
     GGML_QUANT_SIZES,
+    GGML_ROW_META_SIZES,
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
     GGUF_VERSION,
@@ -358,12 +359,19 @@ class GGUFReader:
             tensor_names.add(tensor_name)
             ggml_type = GGMLQuantizationType(raw_dtype[0])
             # use Python ints: np.prod on uint64 wraps silently on overflow
+            dims_list = [int(d) for d in dims.tolist()]
             n_elems = 1
-            for dim in dims.tolist():
-                n_elems *= int(dim)
-            np_dims = tuple(reversed(dims.tolist()))
+            for dim in dims_list:
+                n_elems *= dim
+            np_dims = tuple(reversed(dims_list))
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
-            n_bytes = n_elems * type_size // block_size
+            if GGML_ROW_META_SIZES.get(ggml_type, 0) > 0 and len(dims_list) > 0:
+                n_rows = 1
+                for dim in dims_list[1:]:
+                    n_rows *= dim
+                n_bytes = n_rows * quant_row_size(dims_list[0], ggml_type)
+            else:
+                n_bytes = n_elems * type_size // block_size
             data_offs = start_offs + int(offset_tensor[0])
             if data_offs + n_bytes > self.data.nbytes:
                 raise ValueError(f'Tensor {tensor_name} data exceeds file size {self.data.nbytes}')

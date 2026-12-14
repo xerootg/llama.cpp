@@ -29,6 +29,25 @@ static void ggml_compute_forward_dup_same_cont(
     const int ith = params->ith; // thread index
     const int nth = params->nth; // number of threads
 
+    if (ggml_get_type_traits(src0->type)->row_meta_size > 0) {
+        GGML_ASSERT(src0->ne[0] == dst->ne[0]);
+        const size_t row_bytes = ggml_row_size(src0->type, src0->ne[0]);
+        if (row_bytes == 0) {
+            return;
+        }
+        const int64_t nr = ggml_nrows(src0);
+        const int64_t dr = (nr + nth - 1) / nth;
+        const int64_t r0 = dr * ith;
+        const int64_t r1 = MIN(r0 + dr, nr);
+        if (r0 < r1) {
+            memcpy(
+                ((char *)  dst->data + (size_t)r0 * row_bytes),
+                ((char *) src0->data + (size_t)r0 * row_bytes),
+                (size_t)(r1 - r0) * row_bytes);
+        }
+        return;
+    }
+
     // parallelize by blocks
     const int nk = ggml_nelements(src0)/ggml_blck_size(src0->type);
     const int dr = (nk + nth - 1) / nth;
@@ -372,7 +391,12 @@ static void ggml_compute_forward_dup_bytes(
     if (ggml_is_contiguous(dst)) {
         size_t id = 0;
         char * dst_ptr = (char *) dst->data;
-        const size_t rs = ne00 * type_size;
+        const bool has_row_meta = ggml_get_type_traits(src0->type)->row_meta_size > 0;
+        if (has_row_meta) {
+            GGML_ASSERT(ne0 == ne00);
+            GGML_ASSERT(nb00 == type_size && nb0 == type_size);
+        }
+        const size_t rs = has_row_meta ? ggml_row_size(src0->type, ne00) : ne00 * type_size;
 
         if (nb00 == type_size) {
             // src0 is contiguous on first dimension, copy by rows
@@ -414,6 +438,9 @@ static void ggml_compute_forward_dup_bytes(
     int64_t i11 = 0;
     int64_t i12 = 0;
     int64_t i13 = 0;
+
+    // block-by-block fallback below does not account for per-row metadata
+    GGML_ASSERT(ggml_get_type_traits(src0->type)->row_meta_size == 0);
 
     // number of blocks in a row
     const int64_t nk00 = ne00 / ggml_blck_size(src0->type);
@@ -483,6 +510,35 @@ static void ggml_compute_forward_dup_from_q(
 
     const ggml_type type = src0->type;
     ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+
+    if (ggml_get_type_traits(type)->row_meta_size > 0) {
+        GGML_ASSERT(nb00 == ggml_type_size(type));
+        GGML_ASSERT(nb10 == sizeof(float));
+        const bool same_shape = (ne00 == ne10 && ne01 == ne11 && ne02 == ne12 && ne03 == ne13);
+        GGML_ASSERT(same_shape || ggml_is_contiguous(dst));
+        if (ne00 == 0) {
+            return;
+        }
+        const int ith = params->ith;
+        const int nth = params->nth;
+        const int64_t nr = ne01 * ne02 * ne03;
+        const int64_t dr = (nr + nth - 1) / nth;
+        const int64_t ir0 = dr * ith;
+        const int64_t ir1 = MIN(ir0 + dr, nr);
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t i3 = ir / (ne02 * ne01);
+            const int64_t i2 = (ir - i3 * ne02 * ne01) / ne01;
+            const int64_t i1 = ir - i3 * ne02 * ne01 - i2 * ne01;
+            float * d_ptr = same_shape
+                ? (float *) ((char *) dst->data + i1 * nb11 + i2 * nb12 + i3 * nb13)
+                : (float *) dst->data + ir * ne00;
+            dequantize_row_q(
+                (const void *) ((const char *) src0->data + i1 * nb01 + i2 * nb02 + i3 * nb03),
+                d_ptr,
+                ne00);
+        }
+        return;
+    }
 
     size_t qk = ggml_blck_size(type);
     const int64_t nr = ggml_nelements(src1) / qk;
@@ -5029,6 +5085,8 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_KT:
+        case GGML_TYPE_IQ4_KT:
             {
                 ggml_compute_forward_out_prod_q_f32(params, dst);
             } break;
@@ -5586,6 +5644,8 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_KT:
+        case GGML_TYPE_IQ4_KT:
             {
                 ggml_compute_forward_get_rows_q(params, dst);
             } break;
@@ -6293,6 +6353,8 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_KT:
+        case GGML_TYPE_IQ4_KT:
         case GGML_TYPE_Q8_K:
         case GGML_TYPE_I8:
         case GGML_TYPE_I16:

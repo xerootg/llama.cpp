@@ -30,6 +30,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
+#include "ggml-cuda/kt-trellis.cuh"
 #include "ggml-cuda/exact-cols.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -3328,7 +3329,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
-        if (ggml_is_contiguously_allocated(src0)) {
+        if (src0->type == GGML_TYPE_IQ3_KT || src0->type == GGML_TYPE_IQ4_KT) {
+            kt_cuda_dequantize_rows<cuda_t>(
+                src0->data, src0->type, src0_alloc.get(), ne00, ne01, ne02, ne03, nb01, nb02, nb03, main_stream);
+            s01 = ne00;
+            s02 = ne01*s01;
+            s03 = ne02*s02;
+            is_src0_cont_2 = true;
+        } else if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
@@ -5961,6 +5969,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 }
 
 // TODO: move these functions here
+static bool ggml_cuda_is_kt_type(ggml_type t) {
+    return t == GGML_TYPE_IQ3_KT || t == GGML_TYPE_IQ4_KT;
+}
+
+static bool ggml_cuda_supports_kt_copy(const ggml_tensor * src0, const ggml_tensor * dst) {
+    return src0->type == dst->type &&
+           src0->ne[0] == dst->ne[0] &&
+           src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
+           src0->nb[0] == ggml_type_size(src0->type) &&
+           dst->nb[0] == ggml_type_size(dst->type);
+}
+
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
@@ -6097,6 +6117,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_BF16:
                         return true;
+                    case GGML_TYPE_IQ3_KT:
+                    case GGML_TYPE_IQ4_KT:
+                        return op->src[0]->ne[0] % QK_K == 0;
                     default:
                         return false;
                 }
@@ -6134,6 +6157,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
+                    case GGML_TYPE_IQ3_KT:
+                    case GGML_TYPE_IQ4_KT:
                         // 32-value sub-blocks, the row size does not guarantee
                         // the QK_K super-blocks the get_rows kernel iterates on
                         return op->src[0]->ne[0] % QK_K == 0;
@@ -6168,6 +6193,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 ggml_type src0_type = op->src[0]->type;
                 ggml_type src1_type = op->src[1]->type;
+                if (ggml_cuda_is_kt_type(src0_type) || ggml_cuda_is_kt_type(src1_type)) {
+                    return ggml_cuda_supports_kt_copy(op->src[0], op->src[1]);
+                }
                 if (src0_type == GGML_TYPE_F8_E4M3 && src1_type == GGML_TYPE_F8_E4M3) {
                     return true;
                 }
@@ -6231,7 +6259,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return false;
             }
         case GGML_OP_DUP:
-                return true;
+            if (ggml_cuda_is_kt_type(op->src[0]->type) || ggml_cuda_is_kt_type(op->type)) {
+                return ggml_cuda_supports_kt_copy(op->src[0], op);
+            }
+            return true;
         case GGML_OP_ARGMAX:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_COUNT_EQUAL:
@@ -6254,6 +6285,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                        (
                            (
                                ggml_is_quantized(src0_type) &&
+                               (!ggml_cuda_is_kt_type(src0_type) || dim > 0) &&
                                (
                                    (
                                        dim == 3 &&
@@ -6364,6 +6396,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
         }
         case GGML_OP_CONT:
+            if (ggml_cuda_is_kt_type(op->src[0]->type) || ggml_cuda_is_kt_type(op->type)) {
+                return ggml_cuda_supports_kt_copy(op->src[0], op);
+            }
             return true;
         case GGML_OP_SOFT_MAX:
             return op->src[0]->type == GGML_TYPE_F32;

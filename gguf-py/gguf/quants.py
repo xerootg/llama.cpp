@@ -5,24 +5,45 @@ from math import log2, ceil
 
 from numpy.typing import DTypeLike
 
-from .constants import GGML_QUANT_SIZES, GGMLQuantizationType, QK_K
+from .constants import GGML_QUANT_SIZES, GGML_ROW_META_SIZES, GGMLQuantizationType, QK_K
 from .lazy import LazyNumpyTensor
 
 import numpy as np
 
 
-def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
+def quant_row_size(ne0: int, quant_type: GGMLQuantizationType) -> int:
     block_size, type_size = GGML_QUANT_SIZES[quant_type]
-    if shape[-1] % block_size != 0:
-        raise ValueError(f"Quantized tensor row size ({shape[-1]}) is not a multiple of {quant_type.name} block size ({block_size})")
-    return (*shape[:-1], shape[-1] // block_size * type_size)
+    if ne0 % block_size != 0:
+        raise ValueError(f"Quantized tensor row size ({ne0}) is not a multiple of {quant_type.name} block size ({block_size})")
+    if ne0 == 0:
+        return 0
+    row_meta = GGML_ROW_META_SIZES.get(quant_type, 0)
+    return row_meta + (ne0 // block_size) * type_size
+
+
+def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
+    if not shape:
+        return ()
+    return (*shape[:-1], quant_row_size(shape[-1], quant_type))
 
 
 def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
+    if not shape:
+        return ()
     block_size, type_size = GGML_QUANT_SIZES[quant_type]
-    if shape[-1] % type_size != 0:
-        raise ValueError(f"Quantized tensor bytes per row ({shape[-1]}) is not a multiple of {quant_type.name} type size ({type_size})")
-    return (*shape[:-1], shape[-1] // type_size * block_size)
+    row_meta = GGML_ROW_META_SIZES.get(quant_type, 0)
+    row_bytes = shape[-1]
+    if row_bytes == 0:
+        return (*shape[:-1], 0)
+    if row_meta > 0:
+        if row_bytes <= row_meta or (row_bytes - row_meta) % type_size != 0:
+            raise ValueError(
+                f"Quantized tensor bytes per row ({row_bytes}) is not {row_meta} + a positive multiple of {quant_type.name} type size ({type_size})"
+            )
+        return (*shape[:-1], ((row_bytes - row_meta) // type_size) * block_size)
+    if row_bytes % type_size != 0:
+        raise ValueError(f"Quantized tensor bytes per row ({row_bytes}) is not a multiple of {quant_type.name} type size ({type_size})")
+    return (*shape[:-1], row_bytes // type_size * block_size)
 
 
 # This is faster than np.vectorize and np.apply_along_axis because it works on more than one row at a time

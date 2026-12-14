@@ -260,8 +260,13 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_IQ3_KT  = 44, // trellis-coded 3.125 bpw + 4B row_d (GGUF / K3LNK wire id 154)
+        GGML_TYPE_IQ4_KT  = 45, // trellis-coded 4.000 bpw + 4B row_d (GGUF / K3LNK wire id 155)
+        GGML_TYPE_COUNT   = 46,
     };
+
+#define GGML_GGUF_TYPE_IQ3_KT 154
+#define GGML_GGUF_TYPE_IQ4_KT 155
 
     // [TAG_GGML_PREC]
     // this enum is used to declare the allowed numerical precision/data-types types that can be used during the compute of an op
@@ -317,6 +322,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_KT  = 30, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ4_KT  = 31, // except 1d tensors
     };
 
     // available tensor operations:
@@ -2872,6 +2879,7 @@ extern "C" {
         //bool                     needs_scale; // add this flag in the next update [TAG_GGML_VERSION_MAJOR_UPDATE]
         ggml_to_float_t          to_float;
         ggml_from_float_t        from_float_ref;
+        size_t                   row_meta_size;
     };
 
     GGML_API const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type);

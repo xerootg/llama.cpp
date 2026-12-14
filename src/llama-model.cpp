@@ -4400,7 +4400,14 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     } else if (tensor->type == GGML_TYPE_BF16) {
         ggml_bf16_to_fp32_row((const ggml_bf16_t *) buf.data(), out, nelements);
     } else if (ggml_is_quantized(tensor->type) && traits->to_float != nullptr) {
-        traits->to_float(buf.data(), out, nelements);
+        if (traits->row_meta_size > 0) {
+            const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+            for (int64_t r = 0; r < n_rows; ++r) {
+                traits->to_float(buf.data() + (size_t) r * row_bytes, out + (size_t) r * tensor->ne[0], tensor->ne[0]);
+            }
+        } else {
+            traits->to_float(buf.data(), out, nelements);
+        }
     } else {
         GGML_ABORT("unsupported tensor type for dequantization: %s", ggml_type_name(tensor->type));
     }

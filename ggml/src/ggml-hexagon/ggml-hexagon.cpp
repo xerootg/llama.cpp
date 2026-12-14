@@ -3251,6 +3251,18 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_device_get_host_buffer_ty
 // Never check buffer usage, buffer properties, or repacking state (is_tiled) here.
 // Support must depend only on static tensor properties (shape, type, strides).
 static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    if (!ggml_op_is_empty(op->op)) {
+        if (op->type == GGML_TYPE_IQ3_KT || op->type == GGML_TYPE_IQ4_KT) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr &&
+                (op->src[i]->type == GGML_TYPE_IQ3_KT || op->src[i]->type == GGML_TYPE_IQ4_KT)) {
+                return false;
+            }
+        }
+    }
+
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     auto sess    = dev_ctx->session();
 

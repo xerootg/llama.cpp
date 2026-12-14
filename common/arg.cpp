@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdarg>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -989,6 +990,19 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // if the preserve_reasoning kwarg was not specified explicitly, enable it by default
     if (!params.default_template_kwargs.count("preserve_reasoning")) {
         params.default_template_kwargs["preserve_reasoning"] = "true";
+    }
+
+    if (!params.usage && !params.completion) {
+        const char * env_store  = getenv("LLAMA_EXPERT_STORE");
+        const bool   has_store  = env_store != nullptr && env_store[0] != '\0';
+        const char * env_verify = getenv("LLAMA_EXPERT_STORE_VERIFY");
+        const bool   has_verify = env_verify != nullptr && env_verify[0] != '\0' && strcmp(env_verify, "0") != 0;
+        if (has_verify && !has_store) {
+            throw std::invalid_argument("error: --verify-store requires --k3lnk (or LLAMA_EXPERT_STORE)\n");
+        }
+        if (has_store && params.moe_cache_size == 0) {
+            throw std::invalid_argument("error: --k3lnk (LLAMA_EXPERT_STORE) requires --moe-cache-mib > 0\n");
+        }
     }
 
     return true;
@@ -3048,6 +3062,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.model.path = value;
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
+    add_opt(common_arg(
+        {"--k3lnk"}, "FNAME",
+        "path to linked Pass B expert store (.k3lnk) to load and verify on startup (requires --moe-cache-mib > 0)",
+        [](common_params &, const std::string & value) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_EXPERT_STORE", value.c_str());
+#else
+            setenv("LLAMA_EXPERT_STORE", value.c_str(), 1);
+#endif
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}).set_env("LLAMA_EXPERT_STORE"));
+    add_opt(common_arg(
+        {"--verify-store"},
+        "enable full-sweep hash verification of all resident records in a .k3lnk expert store (requires --k3lnk and --moe-cache-mib > 0)",
+        [](common_params &) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_EXPERT_STORE_VERIFY", "1");
+#else
+            setenv("LLAMA_EXPERT_STORE_VERIFY", "1", 1);
+#endif
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}));
     add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"

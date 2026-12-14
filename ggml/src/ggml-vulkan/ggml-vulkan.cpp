@@ -17901,6 +17901,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         return false;
     }
 
+    if (!non_compute) {
+        if (op->type == GGML_TYPE_IQ3_KT || op->type == GGML_TYPE_IQ4_KT) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr &&
+                (op->src[i]->type == GGML_TYPE_IQ3_KT || op->src[i]->type == GGML_TYPE_IQ4_KT)) {
+                return false;
+            }
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {

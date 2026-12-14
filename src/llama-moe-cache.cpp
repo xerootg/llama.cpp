@@ -6,6 +6,7 @@
 
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
+#include "../ggml/src/ggml-kt-trellis.h"
 
 #include <algorithm>
 #include <atomic>
@@ -469,26 +470,136 @@ struct moe_cache_lru {
 
 // kimi-k3-spark patch 0003: the expert store, one record per (layer, expert) holding gate | up | down
 // back to back, 4 KiB aligned; format in kimi-k3-spark/tools/repack-experts.py
-struct expert_store_entry {
-    int32_t layer;
-    int32_t types[3];   // ggml types of gate, up, down
-    size_t  sizes[3];   // bytes per expert of gate, up, down
-    size_t  record_size;
-    size_t  base_offset; // record of expert 0
-    size_t  stride;      // file spacing; cache slots still use record_size
+static int32_t store_wire_to_ggml_type(uint32_t raw) {
+    if (raw == KT_IQ3) {
+        return (int32_t) GGML_TYPE_IQ3_KT;
+    }
+    if (raw == KT_IQ4) {
+        return (int32_t) GGML_TYPE_IQ4_KT;
+    }
+    return (int32_t) raw;
+}
 
-    size_t offset(size_t expert) const { return base_offset + expert*stride; }
+struct expert_store_entry {
+    int32_t  layer;
+    int32_t  types[3];      // ggml types of gate, up, down
+    uint32_t wire_types[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+    uint32_t hidden_cols   = 0;
+    uint32_t ffn_rows      = 0;
+    size_t   sizes[3];      // bytes per expert of gate, up, down
+    size_t   record_size;
+    size_t   base_offset;   // record of expert 0 (K3XS)
+    size_t   stride;        // file spacing (K3XS); cache slots still use record_size
+    std::vector<uint64_t> offsets;        // per-expert file offset (.k3lnk)
+    std::vector<uint8_t>  tiers;          // per-expert TierKind (.k3lnk)
+    std::vector<uint16_t> worker_indices; // per-expert remote worker index (.k3lnk)
+    std::vector<uint64_t> trace_counts;   // per-expert trace count (.k3lnk)
+
+    size_t offset(size_t expert) const {
+        return !offsets.empty() ? (size_t) offsets[expert] : base_offset + expert*stride;
+    }
 };
 
 #if defined(__linux__)
+static uint16_t store_rd_u16(const uint8_t * p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t store_rd_u32(const uint8_t * p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t store_rd_u64(const uint8_t * p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static bool store_pread_exact(int fd, void * buf, size_t n, uint64_t off) {
+    uint8_t * p = (uint8_t *) buf;
+    size_t got = 0;
+    while (got < n) {
+        const ssize_t rc = pread(fd, p + got, n - got, (off_t) (off + got));
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        if (rc <= 0) {
+            return false;
+        }
+        got += (size_t) rc;
+    }
+    return true;
+}
+
+static size_t k3lnk_wire_row_bytes(uint32_t wire_ty, uint32_t ncols) {
+    if (kt_is_trellis((int) wire_ty)) {
+        return ncols % KT_QK == 0 ? kt_row_bytes((int) wire_ty, ncols) : 0;
+    }
+    const int32_t g = store_wire_to_ggml_type(wire_ty);
+    if (g < 0 || g >= GGML_TYPE_COUNT) {
+        return 0;
+    }
+    const enum ggml_type gt = (enum ggml_type) g;
+    const size_t bs = (size_t) ggml_blck_size(gt);
+    if (bs == 0 || ncols % bs != 0) {
+        return 0;
+    }
+    return ggml_row_size(gt, ncols);
+}
+
+static uint64_t k3lnk_hash_canonical_row(uint32_t wire_ty, const uint8_t * row, size_t row_bytes, uint32_t ncols) {
+    if (kt_is_trellis((int) wire_ty)) {
+        return kt_fnv1a64_row((int) wire_ty, row, ncols);
+    }
+    uint64_t h = 14695981039346656037ULL;
+    const uint64_t p = 1099511628211ULL;
+    h = (h ^ (uint64_t) (uint8_t) wire_ty) * p;
+    for (size_t i = 0; i < row_bytes; ++i) {
+        h = (h ^ (uint64_t) row[i]) * p;
+    }
+    return h;
+}
+
+static uint32_t k3lnk_anchor_row(uint32_t layer_id, uint32_t expert, uint32_t nrows) {
+    return nrows == 0 ? 0 : (uint32_t) (((uint64_t) layer_id * 131ULL + (uint64_t) expert * 17ULL) % (uint64_t) nrows);
+}
+
+static std::vector<size_t> k3lnk_spot_check_indices(uint64_t seed, size_t total, size_t max_samples) {
+    const size_t target = std::min(total, max_samples);
+    std::vector<size_t> out;
+    if (target == 0) {
+        return out;
+    }
+    out.reserve(target);
+    if (target == total) {
+        for (size_t i = 0; i < total; ++i) {
+            out.push_back(i);
+        }
+        return out;
+    }
+    uint64_t state = seed ^ ((uint64_t) total * 0x9e3779b97f4a7c15ULL);
+    while (out.size() < target) {
+        state += 0x9e3779b97f4a7c15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= z >> 31;
+        const size_t idx = (size_t) (z % (uint64_t) total);
+        if (std::find(out.begin(), out.end(), idx) == out.end()) {
+            out.push_back(idx);
+        }
+    }
+    return out;
+}
 #endif
+
+struct k3lnk_worker_info {
+    std::string name;
+    std::string endpoint;
+    uint64_t    ram_bytes = 0;
+    uint64_t    us_per_pair_x100 = 0;
+    uint32_t    record_count = 0;
+    uint64_t    slab_offset = 0;
+    uint64_t    slab_bytes = 0;
+};
 
 struct expert_store {
     int      fd = -1;
     uint32_t n_expert = 0;
     size_t   max_record = 0;
+    bool     is_k3lnk = false;
+    bool     k3lnk_nvme_direct = false;
+    std::vector<k3lnk_worker_info> k3lnk_workers;
     std::vector<expert_store_entry> entries;
     std::unordered_map<int32_t, size_t> by_layer;
 
@@ -502,14 +613,364 @@ struct expert_store {
 
     bool open(const char * path, std::string & err) {
 #if defined(__linux__)
-        // the records are read with O_DIRECT, the header and index with a plain descriptor
+        // open header/index/verification descriptor buffered first
         const int hfd = ::open(path, O_RDONLY | O_CLOEXEC);
         if (hfd < 0) {
             err = std::string("open: ") + strerror(errno);
             return false;
         }
+        uint8_t magic[8] = {};
+        if (!store_pread_exact(hfd, magic, sizeof(magic), 0)) {
+            err = "short read of expert store header";
+            close(hfd);
+            return false;
+        }
+        if (memcmp(magic, "K3LNK\x00\x01\x00", 8) == 0) {
+            is_k3lnk = true;
+            uint8_t hdr[192];
+            if (!store_pread_exact(hfd, hdr, sizeof(hdr), 0)) {
+                err = "short read of .k3lnk header";
+                close(hfd);
+                return false;
+            }
+            struct stat st{};
+            if (fstat(hfd, &st) != 0) {
+                err = std::string("fstat: ") + strerror(errno);
+                close(hfd);
+                return false;
+            }
+            const uint64_t file_len         = (uint64_t) st.st_size;
+            const uint64_t spot_seed        = store_rd_u64(hdr + 8);
+            const uint32_t n_layers         = store_rd_u32(hdr + 104);
+            n_expert                        = store_rd_u32(hdr + 108);
+            const uint32_t n_workers        = store_rd_u32(hdr + 112);
+            const uint8_t  kernel_layout    = hdr[116];
+            const uint8_t  flags            = hdr[117];
+            k3lnk_nvme_direct               = (flags & 2) != 0;
+            const uint64_t device_arena_off = store_rd_u64(hdr + 128);
+            const uint64_t total_file_bytes = store_rd_u64(hdr + 160);
+            if (n_layers == 0 || n_expert == 0 || total_file_bytes != file_len) {
+                err = "invalid .k3lnk dimensions or file length";
+                close(hfd);
+                return false;
+            }
+            if (kernel_layout != 0) {
+                err = "unsupported non-canonical .k3lnk kernel_layout (only canonical layout 0 is supported)";
+                close(hfd);
+                return false;
+            }
+            if ((uint64_t) n_layers > SIZE_MAX / 80 || (uint64_t) n_workers > SIZE_MAX / 128) {
+                err = ".k3lnk metadata table overflow";
+                close(hfd);
+                return false;
+            }
+            if (total_file_bytes < 192ULL) {
+                err = "invalid .k3lnk dimensions or file length";
+                close(hfd);
+                return false;
+            }
+            const uint64_t total_records_u64 = (uint64_t) n_layers * (uint64_t) n_expert;
+            if (total_records_u64 > SIZE_MAX / 80) {
+                err = ".k3lnk resident count overflow";
+                close(hfd);
+                return false;
+            }
+            const size_t total_records   = (size_t) total_records_u64;
+            const size_t layers_bytes    = (size_t) n_layers * 80;
+            const size_t workers_bytes   = (size_t) n_workers * 128;
+            const size_t residents_bytes = total_records * 32;
+            const size_t digests_bytes   = total_records * 48;
+            const uint64_t layers_off    = 192ULL;
+            if ((uint64_t) layers_bytes > total_file_bytes - layers_off ||
+                (uint64_t) workers_bytes > total_file_bytes - layers_off - (uint64_t) layers_bytes ||
+                (uint64_t) residents_bytes > total_file_bytes - layers_off - (uint64_t) layers_bytes - (uint64_t) workers_bytes ||
+                (uint64_t) digests_bytes > total_file_bytes - layers_off - (uint64_t) layers_bytes - (uint64_t) workers_bytes - (uint64_t) residents_bytes) {
+                err = ".k3lnk metadata exceeds file or overlaps arenas";
+                close(hfd);
+                return false;
+            }
+            const uint64_t workers_off   = layers_off + layers_bytes;
+            const uint64_t residents_off = workers_off + workers_bytes;
+            const uint64_t digests_off   = residents_off + residents_bytes;
+            const uint64_t meta_end      = digests_off + digests_bytes;
+            if (meta_end > total_file_bytes || device_arena_off < meta_end || device_arena_off > total_file_bytes) {
+                err = ".k3lnk metadata exceeds file or overlaps arenas";
+                close(hfd);
+                return false;
+            }
+
+            std::vector<uint8_t> layers_buf(layers_bytes);
+            std::vector<uint8_t> workers_buf(workers_bytes);
+            std::vector<uint8_t> residents_buf(residents_bytes);
+            std::vector<uint8_t> digests_buf(digests_bytes);
+            if (!store_pread_exact(hfd, layers_buf.data(), layers_bytes, layers_off) ||
+                (!workers_buf.empty() && !store_pread_exact(hfd, workers_buf.data(), workers_bytes, workers_off)) ||
+                !store_pread_exact(hfd, residents_buf.data(), residents_bytes, residents_off) ||
+                !store_pread_exact(hfd, digests_buf.data(), digests_bytes, digests_off)) {
+                err = "short read of .k3lnk metadata tables";
+                close(hfd);
+                return false;
+            }
+
+            const auto mul_size_ok = [](size_t a, uint32_t b, size_t & out) -> bool {
+                if (a != 0 && (uint64_t) b > SIZE_MAX / a) {
+                    return false;
+                }
+                out = a * (size_t) b;
+                return true;
+            };
+            size_t max_row = 0;
+            entries.reserve(n_layers);
+            for (uint32_t i = 0; i < n_layers; ++i) {
+                const uint8_t * p = layers_buf.data() + (size_t) i * 80;
+                expert_store_entry e{};
+                e.layer         = (int32_t) store_rd_u32(p + 0);
+                e.wire_types[0] = store_rd_u32(p + 4);
+                e.wire_types[1] = store_rd_u32(p + 8);
+                e.wire_types[2] = store_rd_u32(p + 12);
+                e.hidden_cols   = store_rd_u32(p + 16);
+                e.ffn_rows      = store_rd_u32(p + 20);
+                const uint64_t sz0 = store_rd_u64(p + 24);
+                const uint64_t sz1 = store_rd_u64(p + 32);
+                const uint64_t sz2 = store_rd_u64(p + 40);
+                const uint64_t rsz = store_rd_u64(p + 48);
+                if (sz0 > SIZE_MAX || sz1 > SIZE_MAX || sz2 > SIZE_MAX || rsz > SIZE_MAX) {
+                    err = ".k3lnk layer record size overflow";
+                    close(hfd);
+                    return false;
+                }
+                e.sizes[0]      = (size_t) sz0;
+                e.sizes[1]      = (size_t) sz1;
+                e.sizes[2]      = (size_t) sz2;
+                e.record_size   = (size_t) rsz;
+                e.base_offset   = 0;
+                e.stride        = 0;
+                if (by_layer.count(e.layer) != 0) {
+                    err = "duplicate layer in .k3lnk";
+                    close(hfd);
+                    return false;
+                }
+                if (e.hidden_cols == 0 || e.ffn_rows == 0) {
+                    err = "zero dimension in .k3lnk layer entry for layer " + std::to_string(e.layer);
+                    close(hfd);
+                    return false;
+                }
+                const size_t g_rb = e.wire_types[0] == UINT32_MAX ? 0 : k3lnk_wire_row_bytes(e.wire_types[0], e.hidden_cols);
+                const size_t u_rb = k3lnk_wire_row_bytes(e.wire_types[1], e.hidden_cols);
+                const size_t d_rb = k3lnk_wire_row_bytes(e.wire_types[2], e.ffn_rows);
+                size_t exp_sz0 = 0, exp_sz1 = 0, exp_sz2 = 0;
+                const bool geom_ok =
+                    (e.wire_types[0] == UINT32_MAX ? e.sizes[0] == 0 : (g_rb > 0 && mul_size_ok(g_rb, e.ffn_rows, exp_sz0) && exp_sz0 == e.sizes[0])) &&
+                    u_rb > 0 && mul_size_ok(u_rb, e.ffn_rows, exp_sz1) && exp_sz1 == e.sizes[1] &&
+                    d_rb > 0 && mul_size_ok(d_rb, e.hidden_cols, exp_sz2) && exp_sz2 == e.sizes[2] &&
+                    e.sizes[0] <= SIZE_MAX - e.sizes[1] &&
+                    (e.sizes[0] + e.sizes[1]) <= SIZE_MAX - e.sizes[2] &&
+                    e.sizes[0] + e.sizes[1] + e.sizes[2] == e.record_size &&
+                    e.record_size > 0 &&
+                    (uint64_t) e.record_size <= total_file_bytes - device_arena_off;
+                if (!geom_ok) {
+                    err = "inconsistent .k3lnk layer entry geometry for layer " + std::to_string(e.layer);
+                    close(hfd);
+                    return false;
+                }
+                e.types[0] = e.wire_types[0] == UINT32_MAX ? 0 : store_wire_to_ggml_type(e.wire_types[0]);
+                e.types[1] = store_wire_to_ggml_type(e.wire_types[1]);
+                e.types[2] = store_wire_to_ggml_type(e.wire_types[2]);
+                e.offsets.assign(n_expert, 0);
+                e.tiers.assign(n_expert, 0);
+                e.worker_indices.assign(n_expert, 0);
+                e.trace_counts.assign(n_expert, 0);
+                by_layer[e.layer] = entries.size();
+                entries.push_back(std::move(e));
+                max_record = std::max(max_record, entries.back().record_size);
+                max_row = std::max({max_row, g_rb, u_rb, d_rb});
+            }
+
+            k3lnk_workers.reserve(n_workers);
+            for (uint32_t wi = 0; wi < n_workers; ++wi) {
+                const uint8_t * p = workers_buf.data() + (size_t) wi * 128;
+                k3lnk_worker_info w;
+                w.name     = std::string((const char *) p, strnlen((const char *) p, 32));
+                w.endpoint = std::string((const char *) (p + 32), strnlen((const char *) (p + 32), 64));
+                w.ram_bytes        = store_rd_u64(p + 96);
+                w.us_per_pair_x100 = store_rd_u64(p + 104);
+                w.record_count     = store_rd_u32(p + 112);
+                w.slab_offset      = store_rd_u64(p + 120);
+                if (w.name.empty() || w.slab_offset > total_file_bytes) {
+                    err = "invalid worker entry in .k3lnk";
+                    close(hfd);
+                    return false;
+                }
+                k3lnk_workers.push_back(std::move(w));
+            }
+
+            bool all_4k_aligned = true;
+            for (size_t flat = 0; flat < total_records; ++flat) {
+                const uint8_t * p       = residents_buf.data() + flat * 32;
+                const uint16_t lo       = store_rd_u16(p + 0);
+                const uint16_t ex       = store_rd_u16(p + 2);
+                const uint8_t  tier     = p[4];
+                const uint8_t  layout   = p[5];
+                const uint16_t widx     = store_rd_u16(p + 6);
+                const uint64_t foff     = store_rd_u64(p + 8);
+                const uint64_t rlen     = store_rd_u64(p + 16);
+                const uint64_t tcnt     = store_rd_u64(p + 24);
+                if ((size_t) lo != flat / n_expert || (size_t) ex != flat % n_expert) {
+                    err = "out-of-order resident slot in .k3lnk";
+                    close(hfd);
+                    return false;
+                }
+                if (tier > 3) {
+                    err = "invalid resident tier byte in .k3lnk";
+                    close(hfd);
+                    return false;
+                }
+                if (layout != 0) {
+                    err = "unsupported non-canonical .k3lnk resident layout (only canonical layout 0 is supported)";
+                    close(hfd);
+                    return false;
+                }
+                expert_store_entry & e = entries[lo];
+                if (rlen != e.record_size || rlen > total_file_bytes || foff < device_arena_off || foff > total_file_bytes - rlen) {
+                    err = "resident record out of .k3lnk bounds";
+                    close(hfd);
+                    return false;
+                }
+                if (tier == 2) {
+                    if (widx >= k3lnk_workers.size()) {
+                        err = "remote resident references invalid worker";
+                        close(hfd);
+                        return false;
+                    }
+                    if (rlen > total_file_bytes - k3lnk_workers[widx].slab_bytes) {
+                        err = "remote worker slab overflow in .k3lnk";
+                        close(hfd);
+                        return false;
+                    }
+                    k3lnk_workers[widx].slab_bytes += rlen;
+                }
+                if ((foff % 4096) != 0 || (rlen % 4096) != 0) {
+                    all_4k_aligned = false;
+                }
+                e.offsets[ex]        = foff;
+                e.tiers[ex]          = tier;
+                e.worker_indices[ex] = widx;
+                e.trace_counts[ex]   = tcnt;
+            }
+            for (const auto & w : k3lnk_workers) {
+                if (w.slab_bytes > total_file_bytes || w.slab_offset > total_file_bytes - w.slab_bytes) {
+                    err = "remote worker slab extends past .k3lnk EOF";
+                    close(hfd);
+                    return false;
+                }
+            }
+            for (size_t lo = 0; lo < entries.size(); ++lo) {
+                const auto & e = entries[lo];
+                for (uint32_t ex = 0; ex < n_expert; ++ex) {
+                    if (e.tiers[ex] == 2) {
+                        const auto & w = k3lnk_workers[e.worker_indices[ex]];
+                        if (e.offsets[ex] < w.slab_offset || e.offsets[ex] + e.record_size > w.slab_offset + w.slab_bytes) {
+                            err = "remote resident outside worker slab in .k3lnk";
+                            close(hfd);
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            const bool verify_full = getenv("LLAMA_EXPERT_STORE_VERIFY") != nullptr && getenv("LLAMA_EXPERT_STORE_VERIFY")[0] == '1';
+            if (verify_full) {
+                std::vector<uint8_t> rec_buf(max_record);
+                for (size_t flat = 0; flat < total_records; ++flat) {
+                    const size_t lo = flat / n_expert;
+                    const uint32_t ex = (uint32_t) (flat % n_expert);
+                    const expert_store_entry & e = entries[lo];
+                    const uint8_t * dp = digests_buf.data() + flat * 48;
+                    const uint64_t exp_g   = store_rd_u64(dp + 0);
+                    const uint64_t exp_u   = store_rd_u64(dp + 8);
+                    const uint64_t exp_d   = store_rd_u64(dp + 16);
+                    const uint64_t exp_ag  = store_rd_u64(dp + 24);
+                    const uint64_t exp_au  = store_rd_u64(dp + 32);
+                    const uint64_t exp_ad  = store_rd_u64(dp + 40);
+                    if (!store_pread_exact(hfd, rec_buf.data(), e.record_size, e.offsets[ex])) {
+                        err = "short read verifying .k3lnk record";
+                        close(hfd);
+                        return false;
+                    }
+                    auto hash_matrix = [&](size_t off, uint32_t wire_ty, uint32_t ncols, uint32_t nrows, uint64_t & out_fold, uint64_t & out_anchor) {
+                        const size_t rb = k3lnk_wire_row_bytes(wire_ty, ncols);
+                        const uint32_t arow = k3lnk_anchor_row((uint32_t) e.layer, ex, nrows);
+                        uint64_t fold = 14695981039346656037ULL;
+                        uint64_t anch = 0;
+                        for (uint32_t r = 0; r < nrows; ++r) {
+                            const uint64_t rh = k3lnk_hash_canonical_row(wire_ty, rec_buf.data() + off + (size_t) r * rb, rb, ncols);
+                            fold = (fold ^ rh) * 1099511628211ULL;
+                            if (r == arow) {
+                                anch = rh;
+                            }
+                        }
+                        out_fold = fold;
+                        out_anchor = anch;
+                    };
+                    uint64_t got_g = 0, got_ag = 0, got_u = 0, got_au = 0, got_d = 0, got_ad = 0;
+                    if (e.wire_types[0] != UINT32_MAX) {
+                        hash_matrix(0, e.wire_types[0], e.hidden_cols, e.ffn_rows, got_g, got_ag);
+                    }
+                    hash_matrix(e.sizes[0], e.wire_types[1], e.hidden_cols, e.ffn_rows, got_u, got_au);
+                    hash_matrix(e.sizes[0] + e.sizes[1], e.wire_types[2], e.ffn_rows, e.hidden_cols, got_d, got_ad);
+                    if (got_g != exp_g || got_ag != exp_ag || got_u != exp_u || got_au != exp_au || got_d != exp_d || got_ad != exp_ad) {
+                        err = format("k3lnk full verification digest mismatch at layer %d expert %u", e.layer, ex);
+                        close(hfd);
+                        return false;
+                    }
+                }
+                LLAMA_LOG_INFO("%s: expert store .k3lnk full verification passed (%zu records)\n", __func__, total_records);
+            } else {
+                const auto samples = k3lnk_spot_check_indices(spot_seed, total_records, 64);
+                std::vector<uint8_t> row_buf(max_row);
+                for (size_t flat : samples) {
+                    const size_t lo = flat / n_expert;
+                    const uint32_t ex = (uint32_t) (flat % n_expert);
+                    const expert_store_entry & e = entries[lo];
+                    const uint64_t base = e.offsets[ex];
+                    const uint8_t * dp = digests_buf.data() + flat * 48;
+                    const uint64_t exp_ag = store_rd_u64(dp + 24);
+                    const uint64_t exp_au = store_rd_u64(dp + 32);
+                    const uint64_t exp_ad = store_rd_u64(dp + 40);
+                    auto check_anchor = [&](size_t part_off, uint32_t wire_ty, uint32_t ncols, uint32_t nrows, uint64_t expected) -> bool {
+                        const size_t rb = k3lnk_wire_row_bytes(wire_ty, ncols);
+                        const uint32_t arow = k3lnk_anchor_row((uint32_t) e.layer, ex, nrows);
+                        if (!store_pread_exact(hfd, row_buf.data(), rb, base + part_off + (uint64_t) arow * rb)) {
+                            return false;
+                        }
+                        return k3lnk_hash_canonical_row(wire_ty, row_buf.data(), rb, ncols) == expected;
+                    };
+                    if ((e.wire_types[0] != UINT32_MAX && !check_anchor(0, e.wire_types[0], e.hidden_cols, e.ffn_rows, exp_ag)) ||
+                        !check_anchor(e.sizes[0], e.wire_types[1], e.hidden_cols, e.ffn_rows, exp_au) ||
+                        !check_anchor(e.sizes[0] + e.sizes[1], e.wire_types[2], e.ffn_rows, e.hidden_cols, exp_ad)) {
+                        err = format("k3lnk spot-check digest mismatch at layer %d expert %u", e.layer, ex);
+                        close(hfd);
+                        return false;
+                    }
+                }
+                LLAMA_LOG_INFO("%s: expert store .k3lnk spot-check passed (%zu/%zu records)\n", __func__, samples.size(), total_records);
+            }
+            close(hfd);
+            if (k3lnk_nvme_direct && all_4k_aligned) {
+                fd = ::open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+            }
+            if (fd < 0) {
+                fd = ::open(path, O_RDONLY | O_CLOEXEC);
+            }
+            if (fd < 0) {
+                err = std::string("open: ") + strerror(errno);
+                return false;
+            }
+            return true;
+        }
+        // K3XS v1/v2 format: records are read with O_DIRECT
         uint8_t hdr[64];
-        if (pread(hfd, hdr, sizeof(hdr), 0) != (ssize_t) sizeof(hdr) || memcmp(hdr, "K3XS", 4) != 0) {
+        if (!store_pread_exact(hfd, hdr, sizeof(hdr), 0) || memcmp(hdr, "K3XS", 4) != 0) {
             err = "not an expert store (bad magic)";
             close(hfd);
             return false;
@@ -535,10 +996,13 @@ struct expert_store {
         for (uint32_t i = 0; i < n_records; ++i) {
             const uint8_t * p = index.data() + (size_t) i*entry_size;
             expert_store_entry e;
-            e.layer       = (int32_t) store_rd_u32(p + 0);
-            e.types[0]    = (int32_t) store_rd_u32(p + 4);
-            e.types[1]    = (int32_t) store_rd_u32(p + 8);
-            e.types[2]    = (int32_t) store_rd_u32(p + 12);
+            e.layer         = (int32_t) store_rd_u32(p + 0);
+            e.wire_types[0] = store_rd_u32(p + 4);
+            e.wire_types[1] = store_rd_u32(p + 8);
+            e.wire_types[2] = store_rd_u32(p + 12);
+            e.types[0]      = store_wire_to_ggml_type(e.wire_types[0]);
+            e.types[1]      = store_wire_to_ggml_type(e.wire_types[1]);
+            e.types[2]      = store_wire_to_ggml_type(e.wire_types[2]);
             e.sizes[0]    = store_rd_u64(p + 16);
             e.sizes[1]    = store_rd_u64(p + 24);
             e.sizes[2]    = store_rd_u64(p + 32);
@@ -2341,7 +2805,17 @@ struct llama_moe_cache::impl {
         int32_t il = -1, ex = -1, slot = -1;
         for (size_t i = 0; i < self.layers.size(); ++i) {
             const expert_store_entry * e = self.store.find((int32_t) i);
-            if (e && (size_t) off >= e->base_offset && e->stride &&
+            if (!e) {
+                continue;
+            }
+            if (!e->offsets.empty()) {
+                for (uint32_t ux = 0; ux < self.store.n_expert; ++ux) {
+                    if (e->offsets[ux] == (uint64_t) off) {
+                        il = (int32_t) i; ex = (int32_t) ux; break;
+                    }
+                }
+                if (il >= 0) { break; }
+            } else if ((size_t) off >= e->base_offset && e->stride &&
                     ((size_t) off - e->base_offset) % e->stride == 0 &&
                     ((size_t) off - e->base_offset)/e->stride < self.store.n_expert) {
                 il = (int32_t) i; ex = (int32_t) (((size_t) off - e->base_offset)/e->stride); break;
@@ -3699,6 +4173,10 @@ struct llama_moe_cache::impl {
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
+        if (use_store && store.n_expert != model.hparams.n_expert) {
+            throw std::runtime_error(format("expert store: expert count mismatch (store has %u, model has %u)",
+                store.n_expert, model.hparams.n_expert));
+        }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         for (size_t il = 0; il < model.layers.size(); ++il) {
@@ -3758,9 +4236,20 @@ struct llama_moe_cache::impl {
                 GGML_ASSERT(p0 == 0 || (p0 == 1 && e0->sizes[0] == 0));
                 for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                     const size_t sp = ip + p0;
-                    if (e0->sizes[sp] != g.ref[ip]->nb[2] || e0->types[sp] != (int32_t) g.ref[ip]->type) {
-                        throw std::runtime_error(format("expert store: layer %d tensor %s does not match its record (%zu vs %zu bytes per expert, type %d vs %d)",
-                            g.layers[0], g.ref[ip]->name, (size_t) g.ref[ip]->nb[2], e0->sizes[sp], (int) g.ref[ip]->type, e0->types[sp]));
+                    const int64_t exp_ne0 = sp == 2 ? (int64_t) e0->ffn_rows    : (int64_t) e0->hidden_cols;
+                    const int64_t exp_ne1 = sp == 2 ? (int64_t) e0->hidden_cols : (int64_t) e0->ffn_rows;
+                    const bool dims_mismatch = store.is_k3lnk &&
+                        (g.ref[ip]->ne[0] != exp_ne0 || g.ref[ip]->ne[1] != exp_ne1 || g.ref[ip]->ne[3] != 1);
+                    if (g.ref[ip]->ne[2] != (int64_t) store.n_expert ||
+                        e0->sizes[sp] != g.ref[ip]->nb[2] || e0->types[sp] != (int32_t) g.ref[ip]->type ||
+                        dims_mismatch) {
+                        throw std::runtime_error(format("expert store: layer %d tensor %s does not match its record (%" PRId64 "x%" PRId64 "x%" PRId64 " vs %" PRId64 "x%" PRId64 "x%u, %zu vs %zu bytes per expert, type %d vs %d)",
+                            g.layers[0], g.ref[ip]->name,
+                            g.ref[ip]->ne[0], g.ref[ip]->ne[1], g.ref[ip]->ne[2],
+                            store.is_k3lnk ? exp_ne0 : g.ref[ip]->ne[0],
+                            store.is_k3lnk ? exp_ne1 : g.ref[ip]->ne[1],
+                            store.n_expert,
+                            (size_t) g.ref[ip]->nb[2], e0->sizes[sp], (int) g.ref[ip]->type, e0->types[sp]));
                     }
                     g.part_off.push_back(off);
                     off += e0->sizes[sp];
@@ -3795,7 +4284,9 @@ struct llama_moe_cache::impl {
                 const size_t align = thp_bank ? store_thp_size : 4096;
                 if (g.record_size > SIZE_MAX - align) { throw std::runtime_error("expert store: slot stride overflow"); }
                 g.slot_stride = GGML_PAD(g.record_size, align);
-                while (!g.byte_stride && std::any_of(g.ref.begin(), g.ref.end(), [&](const ggml_tensor * t) { return g.slot_stride % ggml_type_size(t->type) != 0; })) {
+                while (!g.byte_stride && std::any_of(g.ref.begin(), g.ref.end(), [&](const ggml_tensor * t) {
+                    return ggml_get_type_traits(t->type)->row_meta_size == 0 && g.slot_stride % ggml_type_size(t->type) != 0;
+                })) {
                     if (g.slot_stride > SIZE_MAX - align) { throw std::runtime_error("expert store: slot stride overflow"); }
                     g.slot_stride += align;
                 }
@@ -3803,7 +4294,33 @@ struct llama_moe_cache::impl {
                     byte_layers.c_str(), byte_parts.c_str(), g.slot_stride, g.byte_stride ? "bytes" : "block padded", byte_reason.c_str());
                 for (int32_t il : g.layers) {
                     const expert_store_entry * e = store.find(il);
-                    if (e->record_size != g.record_size || memcmp(e->sizes, e0->sizes, sizeof(e->sizes)) != 0 || memcmp(e->types, e0->types, sizeof(e->types)) != 0) {
+                    GGML_ASSERT(e != nullptr);
+                    bool layer_dims_mismatch = false;
+                    if (store.is_k3lnk) {
+                        if (e->hidden_cols != e0->hidden_cols || e->ffn_rows != e0->ffn_rows) {
+                            layer_dims_mismatch = true;
+                        } else {
+                            const auto layer_experts = llama_moe_cache_layer_experts(model.layers[il]);
+                            if (layer_experts.size() != g.ref.size()) {
+                                layer_dims_mismatch = true;
+                            } else {
+                                for (size_t ip = 0; ip < layer_experts.size(); ++ip) {
+                                    const size_t sp = ip + p0;
+                                    const int64_t exp_ne0 = sp == 2 ? (int64_t) e->ffn_rows    : (int64_t) e->hidden_cols;
+                                    const int64_t exp_ne1 = sp == 2 ? (int64_t) e->hidden_cols : (int64_t) e->ffn_rows;
+                                    if (layer_experts[ip]->ne[0] != exp_ne0 ||
+                                        layer_experts[ip]->ne[1] != exp_ne1 ||
+                                        layer_experts[ip]->ne[2] != (int64_t) store.n_expert ||
+                                        layer_experts[ip]->ne[3] != 1) {
+                                        layer_dims_mismatch = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (e->record_size != g.record_size || memcmp(e->sizes, e0->sizes, sizeof(e->sizes)) != 0 ||
+                        memcmp(e->types, e0->types, sizeof(e->types)) != 0 || layer_dims_mismatch) {
                         throw std::runtime_error(format("expert store: layer %d has a different record layout than layer %d of its group", il, g.layers[0]));
                     }
                 }
@@ -3864,7 +4381,39 @@ struct llama_moe_cache::impl {
         std::vector<size_t> n_tensors(devices.size(), 0);
         split_req = use_store && getenv("LLAMA_EXPERT_STORE_SPLIT") != nullptr && getenv("LLAMA_EXPERT_STORE_SPLIT")[0] == '1';
         // remote experts: the sets are read here (one file per box), the connections start once the maps exist
+        // embedded .k3lnk worker endpoints are ignored unless explicitly opted into via LLAMA_EXPERT_STORE_K3LNK_WORKERS=1
         std::vector<std::string> remote_hosts;
+        const char * env_k3lnk_workers = getenv("LLAMA_EXPERT_STORE_K3LNK_WORKERS");
+        const bool allow_k3lnk_workers = env_k3lnk_workers != nullptr && strcmp(env_k3lnk_workers, "1") == 0;
+        if (use_store && store.is_k3lnk && split_req && !store.k3lnk_workers.empty() &&
+            (getenv("LLAMA_EXPERT_STORE_REMOTE") == nullptr || getenv("LLAMA_EXPERT_STORE_REMOTE")[0] == 0) &&
+            std::all_of(groups.begin(), groups.end(), [](const group & g) { return g.ref.size() == 3; }) &&
+            store.k3lnk_workers.size() <= 250) {
+            bool any_remote = false;
+            for (const auto & e : store.entries) {
+                for (uint8_t tr : e.tiers) {
+                    if (tr == 2) { any_remote = true; break; }
+                }
+                if (any_remote) { break; }
+            }
+            if (any_remote && !allow_k3lnk_workers) {
+                LLAMA_LOG_WARN("%s: expert store: .k3lnk contains embedded remote worker endpoints; ignoring them without LLAMA_EXPERT_STORE_K3LNK_WORKERS=1 (serving locally from store)\n", __func__);
+            } else if (any_remote) {
+                for (const auto & w : store.k3lnk_workers) {
+                    remote_hosts.push_back(w.endpoint);
+                }
+                remote_box.assign(model.layers.size() * (size_t) store.n_expert, 0);
+                for (const auto & e : store.entries) {
+                    if (e.layer >= 0 && (size_t) e.layer < model.layers.size()) {
+                        for (uint32_t ex = 0; ex < store.n_expert; ++ex) {
+                            if (e.tiers[ex] == 2) {
+                                remote_box[(size_t) e.layer * store.n_expert + ex] = (uint8_t) (e.worker_indices[ex] + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (getenv("LLAMA_EXPERT_STORE_REMOTE") != nullptr && getenv("LLAMA_EXPERT_STORE_REMOTE")[0] != 0) {
             // the remote boxes compute gate/up/down SwiGLU experts from their own records
             for (const group & g : groups) {
@@ -4792,6 +5341,99 @@ struct llama_moe_cache::impl {
             }
             if (!snapshot_path.empty()) {
                 snapshot_restore();
+            }
+            if (store.is_k3lnk && !(getenv("LLAMA_EXPERT_STORE_NO_WARM") != nullptr && getenv("LLAMA_EXPERT_STORE_NO_WARM")[0] == '1')) {
+                struct warm_item {
+                    int32_t il;
+                    uint32_t ex;
+                    uint8_t tier;
+                    uint64_t score;
+                    int32_t key;
+                    size_t off;
+                };
+                size_t total_warm = 0;
+                size_t warm_bytes = 0;
+                for (group & g : groups) {
+                    if (g.lru.n_filled != 0 || g.n_slots <= 0 || g.region == nullptr) {
+                        continue;
+                    }
+                    std::vector<warm_item> cand;
+                    for (int32_t il : g.layers) {
+                        const expert_store_entry * se = store.find(il);
+                        if (!se || se->tiers.empty() || g.lru.slot_map[il] == nullptr) {
+                            continue;
+                        }
+                        for (uint32_t ex = 0; ex < store.n_expert; ++ex) {
+                            const uint8_t tier = se->tiers[ex];
+                            if (tier == 0 || tier == 1) {
+                                cand.push_back({ il, ex, tier, se->trace_counts[ex], il * (int32_t) store.n_expert + (int32_t) ex, se->offset(ex) });
+                            }
+                        }
+                    }
+                    if (cand.empty()) {
+                        continue;
+                    }
+                    std::stable_sort(cand.begin(), cand.end(), [](const warm_item & a, const warm_item & b) {
+                        if (a.tier != b.tier) { return a.tier < b.tier; }
+                        if (a.score != b.score) { return a.score > b.score; }
+                        return a.key < b.key;
+                    });
+                    if (cand.size() > (size_t) g.n_slots) {
+                        cand.resize((size_t) g.n_slots);
+                    }
+                    std::vector<int32_t> slot_of(cand.size(), -1);
+                    int32_t next_hbm = 0, next_host = g.lru.n_hbm;
+                    std::vector<char> used_slots((size_t) g.n_slots, 0);
+                    for (size_t i = 0; i < cand.size(); ++i) {
+                        int32_t s = (int32_t) i < g.lru.n_hbm ? next_hbm++ : next_host++;
+                        if (s >= g.n_slots) {
+                            s = next_hbm++;
+                        }
+                        slot_of[i] = s;
+                        used_slots[(size_t) s] = 1;
+                    }
+                    std::vector<int32_t> order;
+                    order.reserve((size_t) g.n_slots);
+                    for (int32_t s = 0; s < g.n_slots; ++s) {
+                        if (!used_slots[(size_t) s]) {
+                            order.push_back(s);
+                        }
+                    }
+                    std::vector<io_pool::job> warm_jobs;
+                    warm_jobs.reserve(cand.size());
+                    for (size_t i = 0; i < cand.size(); ++i) {
+                        const auto & c = cand[i];
+                        const int32_t s = slot_of[i];
+                        g.lru.key_of[s] = c.key;
+                        g.lru.slot_map[c.il][c.ex] = s;
+                        g.lru.uses[c.key] = (uint16_t) std::min<uint64_t>(c.score, UINT16_MAX);
+                        warm_jobs.push_back({ (char *) g.region + (size_t) s * g.slot_stride, g.record_size, (int64_t) c.off });
+                    }
+                    // relink() places order.front() at LRU head (next evicted) and order.back() at MRU tail,
+                    // so append hottest items in reverse after empty slots to protect highest-priority experts.
+                    for (size_t idx = cand.size(); idx > 0; --idx) {
+                        order.push_back(slot_of[idx - 1]);
+                    }
+                    g.lru.n_filled = (int32_t) cand.size();
+                    g.lru.relink(order);
+                    const size_t batch = 512;
+                    std::vector<io_pool::job> part;
+                    for (size_t i = 0; i < warm_jobs.size(); i += batch) {
+                        part.assign(warm_jobs.begin() + i, warm_jobs.begin() + std::min(warm_jobs.size(), i + batch));
+                        if (!pool->run(store.fd, part)) {
+                            throw std::runtime_error("expert store: .k3lnk warm preload read failed");
+                        }
+                    }
+                    if (g.lru.n_hbm > 0) {
+                        hbm_refresh_min(g);
+                    }
+                    total_warm += cand.size();
+                    warm_bytes += cand.size() * g.record_size;
+                }
+                if (total_warm > 0) {
+                    LLAMA_LOG_INFO("%s: expert store: .k3lnk warm preload filled %zu resident records (%.2f MiB)\n",
+                        __func__, total_warm, warm_bytes / 1048576.0);
+                }
             }
             valve_start();
             LLAMA_LOG_INFO("%s: expert store: host cache below is filled from the store, expert matmuls run on the %s, batches up to %" PRId64 " tokens from the cache (larger ones through a %.2f MiB staging, allocated when one comes)\n",

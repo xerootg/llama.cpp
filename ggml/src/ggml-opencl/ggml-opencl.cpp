@@ -1291,6 +1291,18 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
     ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
     ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
 
+    if (!ggml_op_is_empty(op->op)) {
+        if (op->type == GGML_TYPE_IQ3_KT || op->type == GGML_TYPE_IQ4_KT) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr &&
+                (op->src[i]->type == GGML_TYPE_IQ3_KT || op->src[i]->type == GGML_TYPE_IQ4_KT)) {
+                return false;
+            }
+        }
+    }
+
     // reject ops that match the opfilter regex
     if (dev_ctx->opfilter && std::regex_match(std::string(ggml_op_desc(op)), *dev_ctx->opfilter)) {
         return false;

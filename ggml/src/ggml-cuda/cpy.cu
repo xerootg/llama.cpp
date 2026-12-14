@@ -386,6 +386,34 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+static __global__ void cpy_rows_bytes_cuda(
+        const char * __restrict__ cx,
+        char * __restrict__ cdst,
+        size_t row_bytes,
+        int64_t nrows,
+        int64_t ne01, int64_t ne02,
+        size_t nb01, size_t nb02, size_t nb03,
+        int64_t ne11, int64_t ne12,
+        size_t nb11, size_t nb12, size_t nb13) {
+    for (int64_t r = (int64_t) blockIdx.x; r < nrows; r += (int64_t) gridDim.x) {
+        const int64_t i01 = r % ne01;
+        const int64_t t0  = r / ne01;
+        const int64_t i02 = t0 % ne02;
+        const int64_t i03 = t0 / ne02;
+
+        const int64_t i11 = r % ne11;
+        const int64_t t1  = r / ne11;
+        const int64_t i12 = t1 % ne12;
+        const int64_t i13 = t1 / ne12;
+
+        const char * src_row = cx   + (size_t) i01 * nb01 + (size_t) i02 * nb02 + (size_t) i03 * nb03;
+        char       * dst_row = cdst + (size_t) i11 * nb11 + (size_t) i12 * nb12 + (size_t) i13 * nb13;
+        for (size_t b = (size_t) threadIdx.x; b < row_bytes; b += (size_t) blockDim.x) {
+            dst_row[b] = src_row[b];
+        }
+    }
+}
+
 // check if a same-type copy reduces to a 2D strided copy (height rows of width
 // contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
@@ -396,9 +424,19 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
         return false;
     }
 
-    // grow the contiguous prefix block shared by both tensors
-    size_t block_nb = ggml_element_size(src0);
-    int d = 0;
+    const int64_t blck_size = ggml_blck_size(src0->type);
+    if (blck_size <= 0 || src0->ne[0] % blck_size != 0) {
+        return false;
+    }
+
+    const size_t elem_size = ggml_type_size(src0->type);
+    if (src0->nb[0] != elem_size || src1->nb[0] != elem_size) {
+        return false;
+    }
+
+    // grow the contiguous prefix block shared by both tensors (row-size aware for row-metadata quants)
+    size_t block_nb = ggml_row_size(src0->type, src0->ne[0]);
+    int d = 1;
     for (; d < GGML_MAX_DIMS; ++d) {
         if (src0->nb[d] != block_nb || src1->nb[d] != block_nb) {
             break;
@@ -406,8 +444,8 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
         block_nb *= src0->ne[d];
     }
 
-    // d == 0: nothing contiguous; d == GGML_MAX_DIMS: fully contiguous (handled by memcpy)
-    if (d == 0 || d == GGML_MAX_DIMS) {
+    // d == GGML_MAX_DIMS: fully contiguous (handled by memcpy)
+    if (d == GGML_MAX_DIMS) {
         return false;
     }
 
@@ -429,6 +467,9 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
+    if (ne == 0) {
+        return;
+    }
 
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
@@ -477,6 +518,21 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
+    } else if ((src0->type == GGML_TYPE_IQ3_KT || src0->type == GGML_TYPE_IQ4_KT) &&
+               src0->type == src1->type &&
+               ne00 == ne10 && ne00 % QK_K == 0 &&
+               nb00 == (int64_t) ggml_type_size(src0->type) &&
+               nb10 == (int64_t) ggml_type_size(src1->type)) {
+        const int64_t nrows = ggml_nrows(src0);
+        GGML_ASSERT(nrows == ggml_nrows(src1));
+        const size_t row_bytes = ggml_row_size(src0->type, ne00);
+        if (nrows > 0 && row_bytes > 0) {
+            const unsigned int grid_x = (unsigned int) (nrows < 65535 ? nrows : 65535);
+            cpy_rows_bytes_cuda<<<grid_x, CUDA_CPY_BLOCK_SIZE, 0, main_stream>>>(
+                src0_ddc, src1_ddc, row_bytes, nrows,
+                ne01, ne02, (size_t) nb01, (size_t) nb02, (size_t) nb03,
+                ne11, ne12, (size_t) nb11, (size_t) nb12, (size_t) nb13);
+        }
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {
         ggml_cpy_scalar_cuda<uint8_t, uint8_t>
             (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

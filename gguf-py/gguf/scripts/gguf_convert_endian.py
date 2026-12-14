@@ -67,6 +67,8 @@ def convert_byteorder(reader: gguf.GGUFReader, args: argparse.Namespace) -> None
                 gguf.GGMLQuantizationType.I16,
                 gguf.GGMLQuantizationType.I32,
                 gguf.GGMLQuantizationType.I64,
+                gguf.GGMLQuantizationType.IQ3_KT,
+                gguf.GGMLQuantizationType.IQ4_KT,
            ):
             raise ValueError(f"Cannot handle type {tensor.tensor_type.name} for tensor {repr(tensor.name)}")
     logger.info(f"* Preparing to convert from {file_endian} to {order}")
@@ -101,13 +103,25 @@ def convert_byteorder(reader: gguf.GGUFReader, args: argparse.Namespace) -> None
             part.byteswap(inplace=True)
 
         # Byte-swap tensor data if necessary
-        if tensor.tensor_type in byteswap_tensors:
+        if tensor.data.size == 0:
+            pass
+        elif tensor.tensor_type in byteswap_tensors:
             # one row per block, then swap each field of all blocks at once
             type_size = gguf.constants.GGML_QUANT_SIZES[tensor.tensor_type][1]
             blocks = tensor.data.reshape(-1, type_size, copy=False)
             for offs, dtype in byteswap_tensors[tensor.tensor_type]:
                 size = np.dtype(dtype).itemsize
                 blocks[:, offs:offs + size].view(dtype=dtype)[:, 0].byteswap(inplace=True)
+        elif tensor.tensor_type in (gguf.GGMLQuantizationType.IQ3_KT, gguf.GGMLQuantizationType.IQ4_KT):
+            # Per-row fp32 scale header followed by QK_K=256 superblocks (IQ3_KT ql u16s / IQ4_KT shw u32s).
+            rows = tensor.data.reshape(-1, tensor.data.shape[-1], copy=False)
+            rows[:, 0:4].view(dtype=np.uint32).byteswap(inplace=True)
+            type_size = gguf.constants.GGML_QUANT_SIZES[tensor.tensor_type][1]
+            blocks = rows[:, 4:].reshape(rows.shape[0], -1, type_size, copy=False)
+            if tensor.tensor_type == gguf.GGMLQuantizationType.IQ3_KT:
+                blocks[:, :, 4:68].view(dtype=np.uint16).byteswap(inplace=True)
+            else:
+                blocks[:, :, 0:32].view(dtype=np.uint32).byteswap(inplace=True)
         elif tensor.tensor_type == gguf.GGMLQuantizationType.BF16:
             # Special case for BF16
             # It is 2-bytes data, but by default view loads it as 1-byte data.
