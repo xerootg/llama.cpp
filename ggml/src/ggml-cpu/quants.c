@@ -1403,24 +1403,13 @@ void ggml_vec_dot_iq3_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     const block_q8_K * GGML_RESTRICT y = (const block_q8_K *) vy;
     const int nb = n / QK_K;
 
+    const kt_trellis_lut * GGML_RESTRICT lut = ggml_kt_trellis_get_lut();
     float sumf = 0.0f;
 
 #if defined(__AVX2__)
-    const uint32_t a1 = KT_LCG_A;
-    const uint32_t a2 = a1 * KT_LCG_A;
-    const uint32_t a3 = a2 * KT_LCG_A;
-    const uint32_t a4 = a3 * KT_LCG_A;
-    const uint32_t a5 = a4 * KT_LCG_A;
-    const uint32_t a6 = a5 * KT_LCG_A;
-    const uint32_t a7 = a6 * KT_LCG_A;
-    const uint32_t a8 = a7 * KT_LCG_A;
-    const __m256i v_pows = _mm256_setr_epi32(
-        (int)a1, (int)a2, (int)a3, (int)a4, (int)a5, (int)a6, (int)a7, (int)a8);
-    const __m256i v_mask = _mm256_set1_epi32((int)KT_LCG_MASK);
+    const uint64_t * GGML_RESTRICT iq3_mag = lut->iq3_mag;
     const __m256i ones8  = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
-    const __m256i v_126  = _mm256_set1_epi32(126);
-    const __m256i perm   = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
 
     for (int i = 0; i < nb; ++i, blk += sizeof(kt_block_iq3)) {
         const __m256i v_qh = _mm256_loadu_si256((const __m256i *)(blk + 68));
@@ -1432,18 +1421,11 @@ void ggml_vec_dot_iq3_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
                 continue;
             }
             const uint8_t * ql = blk + 4 + 8 * ib32;
-            __m256i mags[4];
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t val0 = (uint32_t)kt_ld16(ql + 2 * j) + 4096u;
-                const __m256i st = _mm256_and_si256(
-                    _mm256_mullo_epi32(_mm256_set1_epi32((int)val0), v_pows), v_mask);
-                const __m256i bsum = _mm256_sub_epi32(
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(st, ones8), ones16), v_126);
-                mags[j] = _mm256_abs_epi32(bsum);
-            }
-            const __m256i p01 = _mm256_packs_epi32(mags[0], mags[1]);
-            const __m256i p23 = _mm256_packs_epi32(mags[2], mags[3]);
-            const __m256i mag = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+            const uint64_t m0 = iq3_mag[kt_ld16(ql + 0)];
+            const uint64_t m1 = iq3_mag[kt_ld16(ql + 2)];
+            const uint64_t m2 = iq3_mag[kt_ld16(ql + 4)];
+            const uint64_t m3 = iq3_mag[kt_ld16(ql + 6)];
+            const __m256i mag = _mm256_set_epi64x((long long)m3, (long long)m2, (long long)m1, (long long)m0);
 
             const __m256i bit    = _mm256_set1_epi8((char)(1u << ib32));
             const __m256i is_neg = _mm256_cmpeq_epi8(_mm256_and_si256(v_qh, bit), bit);
@@ -1463,20 +1445,7 @@ void ggml_vec_dot_iq3_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
         sumf += y[i].d * (float)_mm_cvtsi128_si32(sum4);
     }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
-    const uint32_t a1 = KT_LCG_A;
-    const uint32_t a2 = a1 * KT_LCG_A;
-    const uint32_t a3 = a2 * KT_LCG_A;
-    const uint32_t a4 = a3 * KT_LCG_A;
-    const uint32_t a5 = a4 * KT_LCG_A;
-    const uint32_t a6 = a5 * KT_LCG_A;
-    const uint32_t a7 = a6 * KT_LCG_A;
-    const uint32_t a8 = a7 * KT_LCG_A;
-    const uint32_t pows_lo_arr[4] = { a1, a2, a3, a4 };
-    const uint32_t pows_hi_arr[4] = { a5, a6, a7, a8 };
-    const uint32x4_t v_pows_lo = vld1q_u32(pows_lo_arr);
-    const uint32x4_t v_pows_hi = vld1q_u32(pows_hi_arr);
-    const uint32x4_t v_mask    = vdupq_n_u32(KT_LCG_MASK);
-    const int32x4_t  v_126     = vdupq_n_s32(126);
+    const uint64_t * GGML_RESTRICT iq3_mag = lut->iq3_mag;
 
     for (int i = 0; i < nb; ++i, blk += sizeof(kt_block_iq3)) {
         const uint8x16_t qh0 = vld1q_u8(blk + 68);
@@ -1489,28 +1458,13 @@ void ggml_vec_dot_iq3_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
                 continue;
             }
             const uint8_t * ql = blk + 4 + 8 * ib32;
-            int8x16_t mag[2];
-            for (int g = 0; g < 2; ++g) {
-                const uint32x4_t seed0 = vdupq_n_u32((uint32_t)kt_ld16(ql + 4 * g) + 4096u);
-                const uint32x4_t seed1 = vdupq_n_u32((uint32_t)kt_ld16(ql + 4 * g + 2) + 4096u);
-
-                const uint32x4_t m00 = vandq_u32(vmulq_u32(seed0, v_pows_lo), v_mask);
-                const uint32x4_t m01 = vandq_u32(vmulq_u32(seed0, v_pows_hi), v_mask);
-                const uint32x4_t m10 = vandq_u32(vmulq_u32(seed1, v_pows_lo), v_mask);
-                const uint32x4_t m11 = vandq_u32(vmulq_u32(seed1, v_pows_hi), v_mask);
-
-                const int32x4_t mag00 = vabsq_s32(vsubq_s32(vreinterpretq_s32_u32(vpaddlq_u16(vpaddlq_u8(vreinterpretq_u8_u32(m00)))), v_126));
-                const int32x4_t mag01 = vabsq_s32(vsubq_s32(vreinterpretq_s32_u32(vpaddlq_u16(vpaddlq_u8(vreinterpretq_u8_u32(m01)))), v_126));
-                const int32x4_t mag10 = vabsq_s32(vsubq_s32(vreinterpretq_s32_u32(vpaddlq_u16(vpaddlq_u8(vreinterpretq_u8_u32(m10)))), v_126));
-                const int32x4_t mag11 = vabsq_s32(vsubq_s32(vreinterpretq_s32_u32(vpaddlq_u16(vpaddlq_u8(vreinterpretq_u8_u32(m11)))), v_126));
-
-                const int16x8_t q0 = vcombine_s16(vmovn_s32(mag00), vmovn_s32(mag01));
-                const int16x8_t q1 = vcombine_s16(vmovn_s32(mag10), vmovn_s32(mag11));
-                mag[g] = vcombine_s8(vmovn_s16(q0), vmovn_s16(q1));
-            }
+            const uint64_t lo_arr[2] = { iq3_mag[kt_ld16(ql + 0)], iq3_mag[kt_ld16(ql + 2)] };
+            const uint64_t hi_arr[2] = { iq3_mag[kt_ld16(ql + 4)], iq3_mag[kt_ld16(ql + 6)] };
+            const int8x16_t mag0 = vreinterpretq_s8_u64(vld1q_u64(lo_arr));
+            const int8x16_t mag1 = vreinterpretq_s8_u64(vld1q_u64(hi_arr));
             const uint8x16_t vbit = vdupq_n_u8((uint8_t)(1u << ib32));
-            const int8x16_t w0 = vbslq_s8(vtstq_u8(qh0, vbit), vnegq_s8(mag[0]), mag[0]);
-            const int8x16_t w1 = vbslq_s8(vtstq_u8(qh1, vbit), vnegq_s8(mag[1]), mag[1]);
+            const int8x16_t w0 = vbslq_s8(vtstq_u8(qh0, vbit), vnegq_s8(mag0), mag0);
+            const int8x16_t w1 = vbslq_s8(vtstq_u8(qh1, vbit), vnegq_s8(mag1), mag1);
             int32x4_t sub_acc = vdupq_n_s32(0);
             sub_acc = ggml_vdotq_s32(sub_acc, w0, vld1q_s8(y[i].qs + 32 * ib32));
             sub_acc = ggml_vdotq_s32(sub_acc, w1, vld1q_s8(y[i].qs + 32 * ib32 + 16));
@@ -1522,7 +1476,7 @@ void ggml_vec_dot_iq3_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     for (int i = 0; i < nb; ++i, blk += sizeof(kt_block_iq3)) {
         int32_t blk_sum = 0;
         for (int ib32 = 0; ib32 < KT_NSUB; ++ib32) {
-            blk_sum += kt_dot32_scaled(KT_IQ3, blk, ib32, y[i].qs + 32 * ib32);
+            blk_sum += kt_dot32_scaled_lut(lut, KT_IQ3, blk, ib32, y[i].qs + 32 * ib32);
         }
         sumf += y[i].d * (float)blk_sum;
     }
@@ -1550,18 +1504,12 @@ void ggml_vec_dot_iq4_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     const block_q8_K * GGML_RESTRICT y = (const block_q8_K *) vy;
     const int nb = n / QK_K;
 
+    const kt_trellis_lut * GGML_RESTRICT lut = ggml_kt_trellis_get_lut();
     float sumf = 0.0f;
 
 #if defined(__AVX2__)
-    const __m256i v_sh    = _mm256_setr_epi32(8, 11, 14, 17, 20, 23, 26, 29);
-    const __m256i v_7     = _mm256_set1_epi32(7);
-    const __m256i v_f00   = _mm256_set1_epi32(0xf00);
-    const __m256i v_ff    = _mm256_set1_epi32(0xff);
-    const __m256i v_a1    = _mm256_set1_epi32((int)KT_LCG_A);
-    const __m256i v_mask  = _mm256_set1_epi32((int)KT_LCG_MASK);
-    const __m256i ones8   = _mm256_set1_epi8(1);
-    const __m256i ones16  = _mm256_set1_epi16(1);
-    const __m256i v_126   = _mm256_set1_epi32(126);
+    const uint32_t * GGML_RESTRICT iq4_s8 = lut->iq4_s8;
+    const __m256i ones16 = _mm256_set1_epi16(1);
 
     for (int i = 0; i < nb; ++i, blk += sizeof(kt_block_iq4)) {
         __m256i blk_acc = _mm256_setzero_si256();
@@ -1572,29 +1520,20 @@ void ggml_vec_dot_iq4_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
             if (ls == 0) {
                 continue;
             }
-            const uint32_t idx0 = ((shw & 1u) << 15) + 4096u;
-            const uint8_t * ql  = blk + 32 + 8 * ib32;
-            const uint8_t * qh  = blk + 96 + 8 * (ib32 & 3);
-            const int shift1    = 8 - 4 * (ib32 >> 2);
+            const uint8_t * ql = blk + 32 + 8 * ib32;
+            const uint8_t * qh = blk + 96 + 8 * (ib32 & 3);
+            const int shift1   = 8 - 4 * (ib32 >> 2);
 
-            const __m256i v_ql  = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)ql));
-            const __m256i v_qh  = _mm256_and_si256(
-                _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)qh)), shift1), v_f00);
-            const __m256i v_shw = _mm256_slli_epi32(
-                _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)shw), v_sh), v_7), 12);
-            __m256i val = _mm256_add_epi32(
-                _mm256_add_epi32(v_ql, v_qh), _mm256_add_epi32(v_shw, _mm256_set1_epi32((int)idx0)));
-
-            __m256i ds[4];
-            for (int k = 0; k < 4; ++k) {
-                val = _mm256_mullo_epi32(val, v_a1);
-                const __m256i m = _mm256_and_si256(val, v_mask);
-                ds[k] = _mm256_sub_epi32(
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(m, ones8), ones16), v_126);
-            }
-            const __m256i w_s8 = _mm256_or_si256(
-                _mm256_or_si256(_mm256_and_si256(ds[0], v_ff), _mm256_slli_epi32(_mm256_and_si256(ds[1], v_ff), 8)),
-                _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(ds[2], v_ff), 16), _mm256_slli_epi32(ds[3], 24)));
+            const uint32_t p0 = iq4_s8[kt_iq4_seed16(shw, ql[0], qh[0], shift1, 0)];
+            const uint32_t p1 = iq4_s8[kt_iq4_seed16(shw, ql[1], qh[1], shift1, 1)];
+            const uint32_t p2 = iq4_s8[kt_iq4_seed16(shw, ql[2], qh[2], shift1, 2)];
+            const uint32_t p3 = iq4_s8[kt_iq4_seed16(shw, ql[3], qh[3], shift1, 3)];
+            const uint32_t p4 = iq4_s8[kt_iq4_seed16(shw, ql[4], qh[4], shift1, 4)];
+            const uint32_t p5 = iq4_s8[kt_iq4_seed16(shw, ql[5], qh[5], shift1, 5)];
+            const uint32_t p6 = iq4_s8[kt_iq4_seed16(shw, ql[6], qh[6], shift1, 6)];
+            const uint32_t p7 = iq4_s8[kt_iq4_seed16(shw, ql[7], qh[7], shift1, 7)];
+            const __m256i w_s8 = _mm256_setr_epi32(
+                (int)p0, (int)p1, (int)p2, (int)p3, (int)p4, (int)p5, (int)p6, (int)p7);
 
             const __m256i vq8 = _mm256_loadu_si256((const __m256i *)(y[i].qs + 32 * ib32));
             const __m256i aq8 = _mm256_sign_epi8(vq8, vq8);
@@ -1610,14 +1549,7 @@ void ggml_vec_dot_iq4_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
         sumf += y[i].d * (float)_mm_cvtsi128_si32(sum4);
     }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
-    const uint32_t a1 = KT_LCG_A;
-    const uint32_t a2 = a1 * KT_LCG_A;
-    const uint32_t a3 = a2 * KT_LCG_A;
-    const uint32_t a4 = a3 * KT_LCG_A;
-    const uint32_t pows_lo_arr[4] = { a1, a2, a3, a4 };
-    const uint32x4_t v_pows_lo = vld1q_u32(pows_lo_arr);
-    const uint32x4_t v_mask    = vdupq_n_u32(KT_LCG_MASK);
-    const int32x4_t  v_126     = vdupq_n_s32(126);
+    const uint32_t * GGML_RESTRICT iq4_s8 = lut->iq4_s8;
 
     for (int i = 0; i < nb; ++i, blk += sizeof(kt_block_iq4)) {
         int32x4_t blk_acc = vdupq_n_s32(0);
@@ -1628,32 +1560,27 @@ void ggml_vec_dot_iq4_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
             if (ls == 0) {
                 continue;
             }
-            const uint32_t idx0 = ((shw & 1u) << 15) + 4096u;
-            const uint8_t * ql  = blk + 32 + 8 * ib32;
-            const uint8_t * qh  = blk + 96 + 8 * (ib32 & 3);
-            const int shift1    = 8 - 4 * (ib32 >> 2);
+            const uint8_t * ql = blk + 32 + 8 * ib32;
+            const uint8_t * qh = blk + 96 + 8 * (ib32 & 3);
+            const int shift1   = 8 - 4 * (ib32 >> 2);
 
+            const uint32_t w0_arr[4] = {
+                iq4_s8[kt_iq4_seed16(shw, ql[0], qh[0], shift1, 0)],
+                iq4_s8[kt_iq4_seed16(shw, ql[1], qh[1], shift1, 1)],
+                iq4_s8[kt_iq4_seed16(shw, ql[2], qh[2], shift1, 2)],
+                iq4_s8[kt_iq4_seed16(shw, ql[3], qh[3], shift1, 3)],
+            };
+            const uint32_t w1_arr[4] = {
+                iq4_s8[kt_iq4_seed16(shw, ql[4], qh[4], shift1, 4)],
+                iq4_s8[kt_iq4_seed16(shw, ql[5], qh[5], shift1, 5)],
+                iq4_s8[kt_iq4_seed16(shw, ql[6], qh[6], shift1, 6)],
+                iq4_s8[kt_iq4_seed16(shw, ql[7], qh[7], shift1, 7)],
+            };
+            const int8x16_t w0 = vreinterpretq_s8_u32(vld1q_u32(w0_arr));
+            const int8x16_t w1 = vreinterpretq_s8_u32(vld1q_u32(w1_arr));
             int32x4_t sub_acc = vdupq_n_s32(0);
-            for (int g = 0; g < 2; ++g) {
-                int16x8_t pair16[2];
-                for (int k = 0; k < 2; ++k) {
-                    const int c0 = 4 * g + 2 * k;
-                    const int c1 = c0 + 1;
-                    const uint32_t v0 = (uint32_t)ql[c0]
-                                      + (((uint32_t)qh[c0] << shift1) & 0xf00u)
-                                      + (((shw >> (8 + 3 * c0)) & 7u) << 12) + idx0;
-                    const uint32_t v1 = (uint32_t)ql[c1]
-                                      + (((uint32_t)qh[c1] << shift1) & 0xf00u)
-                                      + (((shw >> (8 + 3 * c1)) & 7u) << 12) + idx0;
-                    const uint32x4_t m0 = vandq_u32(vmulq_u32(vdupq_n_u32(v0), v_pows_lo), v_mask);
-                    const uint32x4_t m1 = vandq_u32(vmulq_u32(vdupq_n_u32(v1), v_pows_lo), v_mask);
-                    const int32x4_t d0 = vsubq_s32(vreinterpretq_s32_u32(vpaddlq_u16(vpaddlq_u8(vreinterpretq_u8_u32(m0)))), v_126);
-                    const int32x4_t d1 = vsubq_s32(vreinterpretq_s32_u32(vpaddlq_u16(vpaddlq_u8(vreinterpretq_u8_u32(m1)))), v_126);
-                    pair16[k] = vcombine_s16(vmovn_s32(d0), vmovn_s32(d1));
-                }
-                const int8x16_t w_half = vcombine_s8(vmovn_s16(pair16[0]), vmovn_s16(pair16[1]));
-                sub_acc = ggml_vdotq_s32(sub_acc, w_half, vld1q_s8(y[i].qs + 32 * ib32 + 16 * g));
-            }
+            sub_acc = ggml_vdotq_s32(sub_acc, w0, vld1q_s8(y[i].qs + 32 * ib32));
+            sub_acc = ggml_vdotq_s32(sub_acc, w1, vld1q_s8(y[i].qs + 32 * ib32 + 16));
             blk_acc = vaddq_s32(blk_acc, vmulq_s32(sub_acc, vdupq_n_s32(ls)));
         }
         sumf += y[i].d * (float)vaddvq_s32(blk_acc);
@@ -1662,7 +1589,7 @@ void ggml_vec_dot_iq4_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     for (int i = 0; i < nb; ++i, blk += sizeof(kt_block_iq4)) {
         int32_t blk_sum = 0;
         for (int ib32 = 0; ib32 < KT_NSUB; ++ib32) {
-            blk_sum += kt_dot32_scaled(KT_IQ4, blk, ib32, y[i].qs + 32 * ib32);
+            blk_sum += kt_dot32_scaled_lut(lut, KT_IQ4, blk, ib32, y[i].qs + 32 * ib32);
         }
         sumf += y[i].d * (float)blk_sum;
     }

@@ -4,10 +4,13 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "../ggml-kt-trellis.h"
+#include "../ggml-quants.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #define KT_CUDA_RN_INTRINSICS 1
@@ -118,8 +121,157 @@ __device__ static inline float kt_apply_glu_dev(ggml_glu_op glu_op, float gate_v
     return ggml_cuda_op_glu_single(glu_op, gate_val, up_val, glu_limit);
 }
 
+__device__ static inline uint64_t kt_ldg64(const uint64_t * p) {
+#if KT_CUDA_RN_INTRINSICS
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ static inline uint32_t kt_ldg32(const uint32_t * p) {
+#if KT_CUDA_RN_INTRINSICS
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+struct KtCudaDeviceLut {
+    const uint64_t * d_iq3_mag = nullptr;
+    const uint32_t * d_iq4_s8  = nullptr;
+};
+
+struct KtCudaLutSlot {
+    std::mutex mu;
+    std::atomic<bool> initialized{false};
+    uint64_t * d_iq3_mag = nullptr;
+    uint32_t * d_iq4_s8  = nullptr;
+};
+
+static KtCudaLutSlot g_kt_cuda_lut_slots[GGML_CUDA_MAX_DEVICES];
+
+static KtCudaDeviceLut kt_cuda_get_dev_lut(cudaStream_t stream) {
+    const int dev = ggml_cuda_get_device();
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return {};
+    }
+    KtCudaLutSlot & slot = g_kt_cuda_lut_slots[dev];
+    if (slot.initialized.load(std::memory_order_acquire)) {
+        return { slot.d_iq3_mag, slot.d_iq4_s8 };
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap);
+    if (cap_err == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return {};
+    }
+    if (cap_err != cudaSuccess) {
+        CUDA_CHECK(cap_err);
+    }
+    std::lock_guard<std::mutex> lock(slot.mu);
+    if (slot.initialized.load(std::memory_order_relaxed)) {
+        return { slot.d_iq3_mag, slot.d_iq4_s8 };
+    }
+    const kt_trellis_lut * host_lut = ggml_kt_trellis_get_lut();
+    uint64_t * dev_iq3 = nullptr;
+    uint32_t * dev_iq4 = nullptr;
+    CUDA_CHECK(cudaMalloc((void **) &dev_iq3, sizeof(host_lut->iq3_mag)));
+    CUDA_CHECK(cudaMalloc((void **) &dev_iq4, sizeof(host_lut->iq4_s8)));
+    CUDA_CHECK(cudaMemcpyAsync(dev_iq3, host_lut->iq3_mag, sizeof(host_lut->iq3_mag), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(dev_iq4, host_lut->iq4_s8, sizeof(host_lut->iq4_s8), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    slot.d_iq3_mag = dev_iq3;
+    slot.d_iq4_s8  = dev_iq4;
+    slot.initialized.store(true, std::memory_order_release);
+    return { dev_iq3, dev_iq4 };
+}
+
+__device__ static inline int32_t kt_dot32_scaled_dp4a_dev(
+        int ty,
+        const uint8_t * blk,
+        int ib32,
+        const int8_t * q8_qs,
+        const uint64_t * d_iq3_mag,
+        const uint32_t * d_iq4_s8) {
+    int32_t sumi = 0;
+    if (ty == KT_IQ3) {
+        const int ls = kt_iq3_scale(blk, ib32);
+        if (ls == 0) {
+            return 0;
+        }
+        const uint8_t * ql = blk + 4 + 8 * ib32;
+        const uint8_t * qh = blk + 68;
+        if (d_iq3_mag != nullptr) {
+            for (int k = 0; k < 4; ++k) {
+                const uint64_t mag8 = kt_ldg64(&d_iq3_mag[kt_ld16(ql + 2 * k)]);
+                const uint32_t w_lo = kt_iq3_sign4_swar((uint32_t) mag8, kt_ld32(qh + 8 * k), ib32);
+                const uint32_t w_hi = kt_iq3_sign4_swar((uint32_t) (mag8 >> 32), kt_ld32(qh + 8 * k + 4), ib32);
+                const int32_t  x_lo = (int32_t) kt_ld32((const uint8_t *) (q8_qs + 8 * k));
+                const int32_t  x_hi = (int32_t) kt_ld32((const uint8_t *) (q8_qs + 8 * k + 4));
+                sumi = ggml_cuda_dp4a((int) w_lo, x_lo, sumi);
+                sumi = ggml_cuda_dp4a((int) w_hi, x_hi, sumi);
+            }
+        } else {
+            for (int k = 0; k < 4; ++k) {
+                uint32_t val  = (uint32_t) kt_ld16(ql + 2 * k) + 4096u;
+                uint32_t w_lo = 0;
+                uint32_t w_hi = 0;
+                for (int s = 0; s < 4; ++s) {
+                    val *= KT_LCG_A;
+                    const uint32_t m = val & KT_LCG_MASK;
+                    const int bsum = (int) ((m & 0xffu) + ((m >> 8) & 0xffu) + ((m >> 16) & 0xffu) + (m >> 24)) - 126;
+                    const int mag  = bsum < 0 ? -bsum : bsum;
+                    const int neg  = (qh[8 * k + s] >> ib32) & 1;
+                    w_lo |= (uint32_t) (uint8_t) (neg ? -mag : mag) << (8 * s);
+                }
+                for (int s = 0; s < 4; ++s) {
+                    val *= KT_LCG_A;
+                    const uint32_t m = val & KT_LCG_MASK;
+                    const int bsum = (int) ((m & 0xffu) + ((m >> 8) & 0xffu) + ((m >> 16) & 0xffu) + (m >> 24)) - 126;
+                    const int mag  = bsum < 0 ? -bsum : bsum;
+                    const int neg  = (qh[8 * k + 4 + s] >> ib32) & 1;
+                    w_hi |= (uint32_t) (uint8_t) (neg ? -mag : mag) << (8 * s);
+                }
+                sumi = ggml_cuda_dp4a((int) w_lo, (int) kt_ld32((const uint8_t *) (q8_qs + 8 * k)), sumi);
+                sumi = ggml_cuda_dp4a((int) w_hi, (int) kt_ld32((const uint8_t *) (q8_qs + 8 * k + 4)), sumi);
+            }
+        }
+        return sumi * ls;
+    }
+
+    const uint32_t shw = kt_ld32(blk + 4 * ib32);
+    const int ls       = (int) ((shw & 0xffu) >> 1) - 64;
+    if (ls == 0) {
+        return 0;
+    }
+    const uint8_t * ql = blk + 32 + 8 * ib32;
+    const uint8_t * qh = blk + 96 + 8 * (ib32 & 3);
+    const int shift1   = 8 - 4 * (ib32 >> 2);
+    if (d_iq4_s8 != nullptr) {
+        for (int c = 0; c < 8; ++c) {
+            const uint32_t w4 = kt_ldg32(&d_iq4_s8[kt_iq4_seed16(shw, ql[c], qh[c], shift1, c)]);
+            sumi = ggml_cuda_dp4a((int) w4, (int) kt_ld32((const uint8_t *) (q8_qs + 4 * c)), sumi);
+        }
+    } else {
+        for (int c = 0; c < 8; ++c) {
+            uint32_t val = (uint32_t) kt_iq4_seed16(shw, ql[c], qh[c], shift1, c) + 4096u;
+            uint32_t w4  = 0;
+            for (int k = 0; k < 4; ++k) {
+                val *= KT_LCG_A;
+                const uint32_t m = val & KT_LCG_MASK;
+                const int8_t w   = (int8_t) ((int) ((m & 0xffu) + ((m >> 8) & 0xffu) + ((m >> 16) & 0xffu) + (m >> 24)) - 126);
+                w4 |= (uint32_t) (uint8_t) w << (8 * k);
+            }
+            sumi = ggml_cuda_dp4a((int) w4, (int) kt_ld32((const uint8_t *) (q8_qs + 4 * c)), sumi);
+        }
+    }
+    return sumi * ls;
+}
+
 // Bit-exact 4-warp MMVQ matching kt_cuda_harness.cu::kt_cuda_mmvq_kernel<4>.
-__device__ static float kt_dot_row_4warp(int ty, const uint8_t * row, int ncols, const block_q8_1 * y_col) {
+__device__ static float kt_dot_row_4warp(
+        int ty, const uint8_t * row, int ncols, const block_q8_1 * y_col,
+        const uint64_t * d_iq3_mag, const uint32_t * d_iq4_s8) {
     const float rw       = kt_row_scale_dev(ty, row);
     const uint8_t * blks = row + 4;
     const size_t bb      = kt_block_bytes(ty);
@@ -131,7 +283,7 @@ __device__ static float kt_dot_row_4warp(int ty, const uint8_t * row, int ncols,
     for (int kbx = tid / 8; kbx < nb; kbx += bpi) {
         const int j        = tid & 7;
         const block_q8_1 & yb = y_col[8 * kbx + j];
-        const int32_t I    = kt_dot32_scaled(ty, blks + (size_t) kbx * bb, j, yb.qs);
+        const int32_t I    = kt_dot32_scaled_dp4a_dev(ty, blks + (size_t) kbx * bb, j, yb.qs, d_iq3_mag, d_iq4_s8);
         const float dy     = kt_q8_1_scale_dev(&yb);
         tmp                = kt_fma_dev(kt_mul_dev(rw, dy), kt_int2float_dev(I), tmp);
     }
@@ -157,6 +309,8 @@ __device__ static float kt_dot_row_4warp(int ty, const uint8_t * row, int ncols,
 template <bool has_fusion>
 __global__ void kt_cuda_mmvq_dense_kernel(
         int ty,
+        const uint64_t * __restrict__ d_iq3_mag,
+        const uint32_t * __restrict__ d_iq4_s8,
         const void * __restrict__ vx,
         const void * __restrict__ vy,
         const ggml_cuda_mm_fusion_args_device fusion,
@@ -207,12 +361,12 @@ __global__ void kt_cuda_mmvq_dense_kernel(
             (size_t) channel_y * (size_t) stride_channel_y +
             (size_t) col * (size_t) stride_col_y;
 
-        float val = kt_dot_row_4warp(ty, row_ptr, ncols_x, y_col);
+        float val = kt_dot_row_4warp(ty, row_ptr, ncols_x, y_col, d_iq3_mag, d_iq4_s8);
         float gate_val = 0.0f;
         if constexpr (has_fusion) {
             if (fusion.gate != nullptr) {
                 const uint8_t * gate_ptr = (const uint8_t *) fusion.gate + x_off;
-                gate_val = kt_dot_row_4warp(ty, gate_ptr, ncols_x, y_col);
+                gate_val = kt_dot_row_4warp(ty, gate_ptr, ncols_x, y_col, d_iq3_mag, d_iq4_s8);
             }
         }
 
@@ -239,7 +393,9 @@ __global__ void kt_cuda_mmvq_dense_kernel(
 }
 
 // Bit-exact 1-warp reduction matching kt_cuda_harness.cu::kt_cuda_mmvq_kernel<1>.
-__device__ static float kt_dot_row_1warp(int ty, const uint8_t * row, int ncols, const block_q8_1 * y_col) {
+__device__ static float kt_dot_row_1warp(
+        int ty, const uint8_t * row, int ncols, const block_q8_1 * y_col,
+        const uint64_t * d_iq3_mag, const uint32_t * d_iq4_s8) {
     const float rw       = kt_row_scale_dev(ty, row);
     const uint8_t * blks = row + 4;
     const size_t bb      = kt_block_bytes(ty);
@@ -250,7 +406,7 @@ __device__ static float kt_dot_row_1warp(int ty, const uint8_t * row, int ncols,
     for (int kbx = lane / 8; kbx < nb; kbx += 4) {
         const int j           = lane & 7;
         const block_q8_1 & yb = y_col[8 * kbx + j];
-        const int32_t I       = kt_dot32_scaled(ty, blks + (size_t) kbx * bb, j, yb.qs);
+        const int32_t I       = kt_dot32_scaled_dp4a_dev(ty, blks + (size_t) kbx * bb, j, yb.qs, d_iq3_mag, d_iq4_s8);
         const float dy        = kt_q8_1_scale_dev(&yb);
         tmp                   = kt_fma_dev(kt_mul_dev(rw, dy), kt_int2float_dev(I), tmp);
     }
@@ -265,6 +421,8 @@ __device__ static float kt_dot_row_1warp(int ty, const uint8_t * row, int ncols,
 template <bool has_fusion>
 __global__ void kt_cuda_mmvq_moe_kernel(
         int ty,
+        const uint64_t * __restrict__ d_iq3_mag,
+        const uint32_t * __restrict__ d_iq4_s8,
         const void * __restrict__ vx,
         const void * __restrict__ vy,
         const int32_t * __restrict__ ids,
@@ -322,12 +480,12 @@ __global__ void kt_cuda_mmvq_moe_kernel(
         (shared_expert ? (size_t) 0 : (size_t) channel_x * (size_t) stride_channel_x_bytes) +
         (size_t) row * (size_t) stride_row_x_bytes;
 
-    float up_val = kt_dot_row_1warp(ty, base_x + x_off, ncols_x, y_col);
+    float up_val = kt_dot_row_1warp(ty, base_x + x_off, ncols_x, y_col, d_iq3_mag, d_iq4_s8);
     float gate_val = 0.0f;
     if constexpr (has_fusion) {
         const void * vgate = shared_expert ? fusion.shared_gate : fusion.gate;
         if (vgate != nullptr) {
-            gate_val = kt_dot_row_1warp(ty, (const uint8_t *) vgate + x_off, ncols_x, y_col);
+            gate_val = kt_dot_row_1warp(ty, (const uint8_t *) vgate + x_off, ncols_x, y_col, d_iq3_mag, d_iq4_s8);
         }
     }
 
@@ -437,14 +595,15 @@ __host__ __device__ static inline KtMmqPlan kt_mmq_make_plan(
 }
 
 __device__ static float kt_mmq_piece_dev(
-        int ty, const uint8_t * row, size_t bb, const block_q8_1 * y_col, int k0, int k1) {
+        int ty, const uint8_t * row, size_t bb, const block_q8_1 * y_col, int k0, int k1,
+        const uint64_t * d_iq3_mag, const uint32_t * d_iq4_s8) {
     const float rw       = kt_row_scale_dev(ty, row);
     const uint8_t * blks = row + 4;
     float sum            = 0.0f;
     for (int kb = k0; kb < k1; ++kb) {
         for (int j = 0; j < 8; ++j) {
             const block_q8_1 & yy = y_col[8 * kb + j];
-            const int32_t I       = kt_dot32_scaled(ty, blks + (size_t) kb * bb, j, yy.qs);
+            const int32_t I       = kt_dot32_scaled_dp4a_dev(ty, blks + (size_t) kb * bb, j, yy.qs, d_iq3_mag, d_iq4_s8);
             const float dy        = kt_q8_1_scale_dev(&yy);
             sum                   = kt_fma_dev(kt_mul_dev(rw, dy), kt_int2float_dev(I), sum);
         }
@@ -453,14 +612,15 @@ __device__ static float kt_mmq_piece_dev(
 }
 
 __device__ static float kt_mmq_eval_row_plan(
-        int ty, const uint8_t * row, size_t bb, const block_q8_1 * y_col, const KtMmqPlan & plan) {
-    const float head = kt_mmq_piece_dev(ty, row, bb, y_col, plan.k0[0], plan.k1[0]);
+        int ty, const uint8_t * row, size_t bb, const block_q8_1 * y_col, const KtMmqPlan & plan,
+        const uint64_t * d_iq3_mag, const uint32_t * d_iq4_s8) {
+    const float head = kt_mmq_piece_dev(ty, row, bb, y_col, plan.k0[0], plan.k1[0], d_iq3_mag, d_iq4_s8);
     if (plan.n == 1) {
         return head;
     }
     float fix = 0.0f;
     for (int i = 1; i < plan.n; ++i) {
-        fix = kt_add_dev(fix, kt_mmq_piece_dev(ty, row, bb, y_col, plan.k0[i], plan.k1[i]));
+        fix = kt_add_dev(fix, kt_mmq_piece_dev(ty, row, bb, y_col, plan.k0[i], plan.k1[i], d_iq3_mag, d_iq4_s8));
     }
     return kt_add_dev(head, fix);
 }
@@ -468,6 +628,8 @@ __device__ static float kt_mmq_eval_row_plan(
 template <bool has_fusion>
 __global__ void kt_cuda_mmq_dense_kernel(
         int ty,
+        const uint64_t * __restrict__ d_iq3_mag,
+        const uint32_t * __restrict__ d_iq4_s8,
         const void * __restrict__ vx,
         const void * __restrict__ vy,
         const ggml_cuda_mm_fusion_args_device fusion,
@@ -529,10 +691,11 @@ __global__ void kt_cuda_mmq_dense_kernel(
                 (size_t) channel_y * (size_t) stride_channel_y +
                 (size_t) col * (size_t) stride_col_y;
 
-            float val = kt_mmq_eval_row_plan(ty, (const uint8_t *) vx + x_off, bb, y_col, plan);
+            float val = kt_mmq_eval_row_plan(ty, (const uint8_t *) vx + x_off, bb, y_col, plan, d_iq3_mag, d_iq4_s8);
             if constexpr (has_fusion) {
                 if (fusion.gate != nullptr) {
-                    const float gate_val = kt_mmq_eval_row_plan(ty, (const uint8_t *) fusion.gate + x_off, bb, y_col, plan);
+                    const float gate_val = kt_mmq_eval_row_plan(
+                        ty, (const uint8_t *) fusion.gate + x_off, bb, y_col, plan, d_iq3_mag, d_iq4_s8);
                     val = kt_apply_glu_dev(fusion.glu_op, gate_val, val, fusion.glu_limit);
                 }
             }
@@ -550,6 +713,8 @@ __global__ void kt_cuda_mmq_dense_kernel(
 template <bool has_fusion>
 __global__ void kt_cuda_mmq_streamk_partials_kernel(
         int ty,
+        const uint64_t * __restrict__ d_iq3_mag,
+        const uint32_t * __restrict__ d_iq4_s8,
         const void * __restrict__ vx,
         const void * __restrict__ vy,
         const ggml_cuda_mm_fusion_args_device fusion,
@@ -612,11 +777,12 @@ __global__ void kt_cuda_mmq_streamk_partials_kernel(
 
             const size_t out_idx =
                 (((size_t) z * (size_t) ncols_dst + (size_t) col) * (size_t) nrows_x + (size_t) row) * (size_t) max_pieces + (size_t) p;
-            partials[out_idx] = kt_mmq_piece_dev(ty, (const uint8_t *) vx + x_off, bb, y_col, plan.k0[p], plan.k1[p]);
+            partials[out_idx] = kt_mmq_piece_dev(
+                ty, (const uint8_t *) vx + x_off, bb, y_col, plan.k0[p], plan.k1[p], d_iq3_mag, d_iq4_s8);
             if constexpr (has_fusion) {
                 if (fusion.gate != nullptr) {
                     partials[gate_partials_offset + out_idx] = kt_mmq_piece_dev(
-                        ty, (const uint8_t *) fusion.gate + x_off, bb, y_col, plan.k0[p], plan.k1[p]);
+                        ty, (const uint8_t *) fusion.gate + x_off, bb, y_col, plan.k0[p], plan.k1[p], d_iq3_mag, d_iq4_s8);
                 }
             }
         }
@@ -695,6 +861,8 @@ __global__ void kt_cuda_mmq_streamk_reduce_kernel(
 template <bool has_fusion>
 __global__ void kt_cuda_mmq_moe_kernel(
         int ty,
+        const uint64_t * __restrict__ d_iq3_mag,
+        const uint32_t * __restrict__ d_iq4_s8,
         const void * __restrict__ vx,
         const void * __restrict__ vy,
         const int32_t * __restrict__ ids,
@@ -742,10 +910,11 @@ __global__ void kt_cuda_mmq_moe_kernel(
             const size_t x_off =
                 (size_t) id * (size_t) stride_channel_x_bytes +
                 (size_t) row * (size_t) stride_row_x_bytes;
-            float val = kt_mmq_piece_dev(ty, (const uint8_t *) vx + x_off, bb, y_col, 0, bpn);
+            float val = kt_mmq_piece_dev(ty, (const uint8_t *) vx + x_off, bb, y_col, 0, bpn, d_iq3_mag, d_iq4_s8);
             if constexpr (has_fusion) {
                 if (fusion.gate != nullptr) {
-                    const float gate_val = kt_mmq_piece_dev(ty, (const uint8_t *) fusion.gate + x_off, bb, y_col, 0, bpn);
+                    const float gate_val = kt_mmq_piece_dev(
+                        ty, (const uint8_t *) fusion.gate + x_off, bb, y_col, 0, bpn, d_iq3_mag, d_iq4_s8);
                     val = kt_apply_glu_dev(fusion.glu_op, gate_val, val, fusion.glu_limit);
                 }
             }
@@ -755,7 +924,8 @@ __global__ void kt_cuda_mmq_moe_kernel(
 }
 
 __device__ static inline void kt_dequant_subblock_32(
-        int ty, const uint8_t * row, size_t ib, int ib32, int tid, float & out_val) {
+        int ty, const uint8_t * row, size_t ib, int ib32, int tid, float & out_val,
+        const uint64_t * d_iq3_mag, const uint32_t * d_iq4_s8) {
     const float rw       = kt_row_scale_dev(ty, row);
     const size_t bb      = kt_block_bytes(ty);
     const uint8_t * blk  = row + 4 + ib * bb;
@@ -767,32 +937,40 @@ __device__ static inline void kt_dequant_subblock_32(
         const uint8_t * qh = blk + 68;
         const int j = tid >> 3;
         const int s = tid & 7;
-        uint32_t val = (uint32_t) kt_ld16(ql + 2 * j) + 4096u;
-        for (int step = 0; step <= s; ++step) {
-            val *= KT_LCG_A;
+        int mag = 0;
+        if (d_iq3_mag != nullptr) {
+            const uint64_t mag8 = kt_ldg64(&d_iq3_mag[kt_ld16(ql + 2 * j)]);
+            mag = (int) (uint8_t) (mag8 >> (8 * s));
+        } else {
+            uint32_t val = (uint32_t) kt_ld16(ql + 2 * j) + 4096u;
+            for (int step = 0; step <= s; ++step) {
+                val *= KT_LCG_A;
+            }
+            const uint32_t m = val & KT_LCG_MASK;
+            const int bsum = (int) ((m & 0xffu) + ((m >> 8) & 0xffu) + ((m >> 16) & 0xffu) + (m >> 24)) - 126;
+            mag = bsum < 0 ? -bsum : bsum;
         }
-        const uint32_t m = val & KT_LCG_MASK;
-        const int bsum = (int) ((m & 0xffu) + ((m >> 8) & 0xffu) + ((m >> 16) & 0xffu) + (m >> 24)) - 126;
-        const int mag  = bsum < 0 ? -bsum : bsum;
-        const int neg  = (qh[tid] >> ib32) & 1;
+        const int neg = (qh[tid] >> ib32) & 1;
         w_q = neg ? -mag : mag;
     } else {
-        const uint32_t shw = kt_ld32(blk + 4 * ib32);
-        const uint32_t idx0 = ((shw & 1u) << 15) + 4096u;
+        const uint32_t shw  = kt_ld32(blk + 4 * ib32);
         const uint8_t * ql  = blk + 32 + 8 * ib32;
         const uint8_t * qh  = blk + 96 + 8 * (ib32 & 3);
         const int shift1    = 8 - 4 * (ib32 >> 2);
         const int j         = tid >> 2;
         const int k         = tid & 3;
-        uint32_t val = (uint32_t) ql[j]
-                     + (((uint32_t) qh[j] << shift1) & 0xf00u)
-                     + (((shw >> (8 + 3 * j)) & 7u) << 12)
-                     + idx0;
-        for (int step = 0; step <= k; ++step) {
-            val *= KT_LCG_A;
+        const uint16_t seed = kt_iq4_seed16(shw, ql[j], qh[j], shift1, j);
+        if (d_iq4_s8 != nullptr) {
+            const uint32_t w4 = kt_ldg32(&d_iq4_s8[seed]);
+            w_q = (int) (int8_t) (uint8_t) (w4 >> (8 * k));
+        } else {
+            uint32_t val = (uint32_t) seed + 4096u;
+            for (int step = 0; step <= k; ++step) {
+                val *= KT_LCG_A;
+            }
+            const uint32_t m = val & KT_LCG_MASK;
+            w_q = (int) ((m & 0xffu) + ((m >> 8) & 0xffu) + ((m >> 16) & 0xffu) + (m >> 24)) - 126;
         }
-        const uint32_t m = val & KT_LCG_MASK;
-        w_q = (int) ((m & 0xffu) + ((m >> 8) & 0xffu) + ((m >> 16) & 0xffu) + (m >> 24)) - 126;
     }
     out_val = kt_mul_dev(dl, kt_int2float_dev(w_q));
 }
@@ -800,6 +978,8 @@ __device__ static inline void kt_dequant_subblock_32(
 template <typename dst_t>
 __global__ void kt_cuda_get_rows_kernel(
         int ty,
+        const uint64_t * __restrict__ d_iq3_mag,
+        const uint32_t * __restrict__ d_iq4_s8,
         const void * __restrict__ src0,
         const int32_t * __restrict__ src1,
         dst_t * __restrict__ dst,
@@ -833,7 +1013,7 @@ __global__ void kt_cuda_get_rows_kernel(
             dst_t * dst_sb = dst_row + ib * KT_QK;
             for (int ib32 = 0; ib32 < KT_NSUB; ++ib32) {
                 float v = 0.0f;
-                kt_dequant_subblock_32(ty, src0_row, (size_t) ib, ib32, tid, v);
+                kt_dequant_subblock_32(ty, src0_row, (size_t) ib, ib32, tid, v, d_iq3_mag, d_iq4_s8);
                 dst_sb[ib32 * KT_SUB + tid] = ggml_cuda_cast<dst_t>(v);
             }
         }
@@ -843,6 +1023,8 @@ __global__ void kt_cuda_get_rows_kernel(
 template <typename dst_t>
 __global__ void kt_cuda_dequantize_rows_kernel(
         int ty,
+        const uint64_t * __restrict__ d_iq3_mag,
+        const uint32_t * __restrict__ d_iq4_s8,
         const void * __restrict__ src0,
         dst_t * __restrict__ dst,
         int64_t ne00,
@@ -870,7 +1052,7 @@ __global__ void kt_cuda_dequantize_rows_kernel(
         dst_t * dst_sb = dst_row + ib * KT_QK;
         for (int ib32 = 0; ib32 < KT_NSUB; ++ib32) {
             float v = 0.0f;
-            kt_dequant_subblock_32(ty, src0_row, (size_t) ib, ib32, tid, v);
+            kt_dequant_subblock_32(ty, src0_row, (size_t) ib, ib32, tid, v, d_iq3_mag, d_iq4_s8);
             dst_sb[ib32 * KT_SUB + tid] = ggml_cuda_cast<dst_t>(v);
         }
     }
@@ -911,6 +1093,7 @@ void kt_cuda_mul_mat_vec_q(
     }
 
     const int ty = kt_wire_type(type_x);
+    const KtCudaDeviceLut lut = kt_cuda_get_dev_lut(stream);
     const bool has_fusion =
         fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr || fusion.shared_up != nullptr;
 
@@ -922,13 +1105,13 @@ void kt_cuda_mul_mat_vec_q(
         const int64_t sample_ratio  = nsamples_dst / nsamples_x;
         if (has_fusion) {
             kt_cuda_mmvq_dense_kernel<true><<<block_nums, block_dims, 0, stream>>>(
-                ty, vx, vy, fusion, dst, (int) ncols_x, nrows_x, ncols_dst,
+                ty, lut.d_iq3_mag, lut.d_iq4_s8, vx, vy, fusion, dst, (int) ncols_x, nrows_x, ncols_dst,
                 stride_row_x_bytes, stride_col_y, stride_col_dst,
                 channel_ratio, nchannels_y, nchannels_dst, stride_channel_x_bytes, stride_channel_y, stride_channel_dst,
                 sample_ratio, nsamples_y, nsamples_dst, stride_sample_x_bytes, stride_sample_y, stride_sample_dst);
         } else {
             kt_cuda_mmvq_dense_kernel<false><<<block_nums, block_dims, 0, stream>>>(
-                ty, vx, vy, fusion, dst, (int) ncols_x, nrows_x, ncols_dst,
+                ty, lut.d_iq3_mag, lut.d_iq4_s8, vx, vy, fusion, dst, (int) ncols_x, nrows_x, ncols_dst,
                 stride_row_x_bytes, stride_col_y, stride_col_dst,
                 channel_ratio, nchannels_y, nchannels_dst, stride_channel_x_bytes, stride_channel_y, stride_channel_dst,
                 sample_ratio, nsamples_y, nsamples_dst, stride_sample_x_bytes, stride_sample_y, stride_sample_dst);
@@ -944,12 +1127,12 @@ void kt_cuda_mul_mat_vec_q(
     const dim3 block_nums((unsigned int) nrows_x, (unsigned int) grid_y, 1);
     if (has_fusion) {
         kt_cuda_mmvq_moe_kernel<true><<<block_nums, block_dims, 0, stream>>>(
-            ty, vx, vy, ids, fusion, dst, (int) ncols_x, nrows_x, ncols_dst,
+            ty, lut.d_iq3_mag, lut.d_iq4_s8, vx, vy, ids, fusion, dst, (int) ncols_x, nrows_x, ncols_dst,
             stride_row_x_bytes, stride_col_y, stride_col_dst,
             nchannels_y, stride_channel_x_bytes, stride_channel_y, stride_channel_dst, ids_stride);
     } else {
         kt_cuda_mmvq_moe_kernel<false><<<block_nums, block_dims, 0, stream>>>(
-            ty, vx, vy, ids, fusion, dst, (int) ncols_x, nrows_x, ncols_dst,
+            ty, lut.d_iq3_mag, lut.d_iq4_s8, vx, vy, ids, fusion, dst, (int) ncols_x, nrows_x, ncols_dst,
             stride_row_x_bytes, stride_col_y, stride_col_dst,
             nchannels_y, stride_channel_x_bytes, stride_channel_y, stride_channel_dst, ids_stride);
     }
@@ -984,6 +1167,7 @@ void kt_cuda_mul_mat_q(
     }
 
     const int ty = kt_wire_type(src0->type);
+    const KtCudaDeviceLut lut = kt_cuda_get_dev_lut(stream);
     const int64_t stride_col_y     = ne10_padded / QK8_1;
     const int64_t stride_channel_y = ne11 * stride_col_y;
     const int64_t stride_sample_y  = ne12 * stride_channel_y;
@@ -1030,7 +1214,7 @@ void kt_cuda_mul_mat_q(
             const dim3 red_blocks((unsigned int) ntr, (unsigned int) MIN(ne1, (int64_t) 65535), (unsigned int) MIN(ne2 * ne3, (int64_t) 65535));
             if (has_fusion) {
                 kt_cuda_mmq_streamk_partials_kernel<true><<<part_blocks, block_dims, 0, stream>>>(
-                    ty, src0->data, src1_q8_1.get(), fusion_local, partials.get(), max_pieces, part_elems,
+                    ty, lut.d_iq3_mag, lut.d_iq4_s8, src0->data, src1_q8_1.get(), fusion_local, partials.get(), max_pieces, part_elems,
                     (int) ne00, ne01, ne1,
                     src0->nb[1], stride_col_y,
                     channel_ratio, ne02, ne12, ne2, src0->nb[2], stride_channel_y,
@@ -1042,7 +1226,7 @@ void kt_cuda_mul_mat_q(
                     channel_ratio, ne02, ne2, s2, ne3, s3, nsm);
             } else {
                 kt_cuda_mmq_streamk_partials_kernel<false><<<part_blocks, block_dims, 0, stream>>>(
-                    ty, src0->data, src1_q8_1.get(), fusion_local, partials.get(), max_pieces, part_elems,
+                    ty, lut.d_iq3_mag, lut.d_iq4_s8, src0->data, src1_q8_1.get(), fusion_local, partials.get(), max_pieces, part_elems,
                     (int) ne00, ne01, ne1,
                     src0->nb[1], stride_col_y,
                     channel_ratio, ne02, ne12, ne2, src0->nb[2], stride_channel_y,
@@ -1061,14 +1245,14 @@ void kt_cuda_mul_mat_q(
         const int  dense_nsm = need_streamk ? nsm : 0;
         if (has_fusion) {
             kt_cuda_mmq_dense_kernel<true><<<block_nums, block_dims, 0, stream>>>(
-                ty, src0->data, src1_q8_1.get(), fusion_local, (float *) dst->data,
+                ty, lut.d_iq3_mag, lut.d_iq4_s8, src0->data, src1_q8_1.get(), fusion_local, (float *) dst->data,
                 (int) ne00, ne01, ne1,
                 src0->nb[1], stride_col_y, s1,
                 channel_ratio, ne02, ne12, ne2, src0->nb[2], stride_channel_y, s2,
                 sample_ratio, ne13, ne3, src0->nb[3], stride_sample_y, s3, dense_nsm);
         } else {
             kt_cuda_mmq_dense_kernel<false><<<block_nums, block_dims, 0, stream>>>(
-                ty, src0->data, src1_q8_1.get(), fusion_local, (float *) dst->data,
+                ty, lut.d_iq3_mag, lut.d_iq4_s8, src0->data, src1_q8_1.get(), fusion_local, (float *) dst->data,
                 (int) ne00, ne01, ne1,
                 src0->nb[1], stride_col_y, s1,
                 channel_ratio, ne02, ne12, ne2, src0->nb[2], stride_channel_y, s2,
@@ -1091,13 +1275,13 @@ void kt_cuda_mul_mat_q(
     const dim3 block_nums((unsigned int) ((ne01 + 127) / 128), (unsigned int) MIN(n_expert_used, (int64_t) 65535), (unsigned int) MIN(n_tokens, (int64_t) 65535));
     if (has_fusion) {
         kt_cuda_mmq_moe_kernel<true><<<block_nums, block_dims, 0, stream>>>(
-            ty, src0->data, src1_q8_1.get(), (const int32_t *) ids->data, fusion_local, (float *) dst->data,
+            ty, lut.d_iq3_mag, lut.d_iq4_s8, src0->data, src1_q8_1.get(), (const int32_t *) ids->data, fusion_local, (float *) dst->data,
             (int) ne00, ne01, n_expert_used, n_tokens,
             src0->nb[1], stride_col_y, s2,
             ne11, src0->nb[2], stride_channel_y, s1, ids_stride);
     } else {
         kt_cuda_mmq_moe_kernel<false><<<block_nums, block_dims, 0, stream>>>(
-            ty, src0->data, src1_q8_1.get(), (const int32_t *) ids->data, fusion_local, (float *) dst->data,
+            ty, lut.d_iq3_mag, lut.d_iq4_s8, src0->data, src1_q8_1.get(), (const int32_t *) ids->data, fusion_local, (float *) dst->data,
             (int) ne00, ne01, n_expert_used, n_tokens,
             src0->nb[1], stride_col_y, s2,
             ne11, src0->nb[2], stride_channel_y, s1, ids_stride);
@@ -1140,9 +1324,10 @@ void kt_cuda_get_rows(
     const size_t s11 = nb11 / sizeof(int32_t);
     const size_t s12 = nb12 / sizeof(int32_t);
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
+    const KtCudaDeviceLut lut = kt_cuda_get_dev_lut(stream);
 
     kt_cuda_get_rows_kernel<dst_t><<<block_nums, block_dims, 0, stream>>>(
-        kt_wire_type(src0_type), src0_d, src1_d, dst_d,
+        kt_wire_type(src0_type), lut.d_iq3_mag, lut.d_iq4_s8, src0_d, src1_d, dst_d,
         ne00, ne11, ne12_fdv, s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1168,8 +1353,9 @@ void kt_cuda_dequantize_rows(
     const int64_t nsb = ne00 / KT_QK;
     const dim3 block_dims(32, 1, 1);
     const dim3 block_nums((unsigned int) nrows_total, (unsigned int) MIN(nsb, (int64_t) UINT16_MAX), 1);
+    const KtCudaDeviceLut lut = kt_cuda_get_dev_lut(stream);
     kt_cuda_dequantize_rows_kernel<dst_t><<<block_nums, block_dims, 0, stream>>>(
-        kt_wire_type(src0_type), src0_d, dst_d, ne00, ne01, ne02, nrows_total, nb01, nb02, nb03);
+        kt_wire_type(src0_type), lut.d_iq3_mag, lut.d_iq4_s8, src0_d, dst_d, ne00, ne01, ne02, nrows_total, nb01, nb02, nb03);
     CUDA_CHECK(cudaGetLastError());
 }
 

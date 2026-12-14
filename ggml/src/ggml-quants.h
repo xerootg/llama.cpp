@@ -115,6 +115,9 @@ GGML_API void iq2xs_free_impl(enum ggml_type type);
 GGML_API void iq3xs_init_impl(int grid_size);
 GGML_API void iq3xs_free_impl(int grid_size);
 
+struct kt_trellis_lut;
+GGML_API const struct kt_trellis_lut * ggml_kt_trellis_get_lut(void);
+
 #ifdef __cplusplus
 }
 #endif

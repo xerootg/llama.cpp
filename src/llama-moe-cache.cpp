@@ -7,6 +7,7 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 #include "../ggml/src/ggml-kt-trellis.h"
+#include "../ggml/src/ggml-quants.h"
 
 #include <algorithm>
 #include <atomic>
@@ -539,7 +540,7 @@ static size_t k3lnk_wire_row_bytes(uint32_t wire_ty, uint32_t ncols) {
 
 static uint64_t k3lnk_hash_canonical_row(uint32_t wire_ty, const uint8_t * row, size_t row_bytes, uint32_t ncols) {
     if (kt_is_trellis((int) wire_ty)) {
-        return kt_fnv1a64_row((int) wire_ty, row, ncols);
+        return kt_fnv1a64_row_lut(ggml_kt_trellis_get_lut(), (int) wire_ty, row, ncols);
     }
     uint64_t h = 14695981039346656037ULL;
     const uint64_t p = 1099511628211ULL;
