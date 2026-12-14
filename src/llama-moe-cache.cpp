@@ -3078,7 +3078,8 @@ struct llama_moe_cache::impl {
     // refused) in the layer's remote rows with their merge positions, and reads every missing expert locally into
     // the late matmul's free rows instead. The rows are the same either way.
     std::vector<std::unique_ptr<remote_client>> remotes;
-    std::vector<uint8_t> remote_box;   // [n_layer*n_expert]: 0 = local, else box index + 1
+    std::vector<uint64_t> remote_mask; // [n_layer*n_expert]: bit b = box b holds expert (0 = local only, up to 64 boxes)
+    uint32_t              remote_rr = 0; // round-robin tie-breaker across mirrored boxes
     bool     remote_shadow = false;    // LLAMA_EXPERT_STORE_REMOTE_SHADOW=1: send and time, but read every expert locally
     int      remote_rows_max = 8;      // LLAMA_EXPERT_STORE_REMOTE_ROWS: rows per layer at most (all boxes together)
     // the early lookup sends the requests itself (the graph copies the input before it): the request leaves ~130 us
@@ -3203,13 +3204,26 @@ struct llama_moe_cache::impl {
     bool remote_on() const {
         return !remotes.empty();
     }
-    // the box that would serve expert x of layer il now, or -1 (local: not in a set, or the box is not usable)
-    int remote_box_of(int32_t il, int32_t x) {
-        if (!remote_on()) {
-            return -1;
+    uint64_t remote_mask_of(int32_t il, int32_t x) const {
+        if (!remote_on() || remote_mask.empty() || il < 0 || x < 0 || (uint32_t) x >= store.n_expert) {
+            return 0;
         }
-        const int b = (int) remote_box[(size_t) il*store.n_expert + x] - 1;
-        return b >= 0 && remotes[b]->connected.load(std::memory_order_acquire) ? b : -1;
+        const size_t idx = (size_t) il * (size_t) store.n_expert + (uint32_t) x;
+        return idx < remote_mask.size() ? remote_mask[idx] : 0;
+    }
+    bool remote_any_connected(int32_t il, int32_t x) const {
+        uint64_t m = remote_mask_of(il, x);
+        const size_t n = std::min<size_t>(remotes.size(), 64);
+        for (size_t b = 0; b < n && m != 0; ++b, m >>= 1) {
+            if ((m & 1u) != 0 && remotes[b]->connected.load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    int pick_remote_box(int32_t il, int32_t x, const uint8_t * usable, const int32_t * load, const int32_t * cap_per_box, int32_t add_load) {
+        return llama_moe_cache_pick_remote_box(
+            remote_mask_of(il, x), remotes.size(), usable, load, cap_per_box, add_load, remote_rr);
     }
     struct fill_thread {
         std::thread              th;
@@ -4389,7 +4403,7 @@ struct llama_moe_cache::impl {
         if (use_store && store.is_k3lnk && split_req && !store.k3lnk_workers.empty() &&
             (getenv("LLAMA_EXPERT_STORE_REMOTE") == nullptr || getenv("LLAMA_EXPERT_STORE_REMOTE")[0] == 0) &&
             std::all_of(groups.begin(), groups.end(), [](const group & g) { return g.ref.size() == 3; }) &&
-            store.k3lnk_workers.size() <= 250) {
+            store.k3lnk_workers.size() <= 64) {
             bool any_remote = false;
             for (const auto & e : store.entries) {
                 for (uint8_t tr : e.tiers) {
@@ -4403,12 +4417,12 @@ struct llama_moe_cache::impl {
                 for (const auto & w : store.k3lnk_workers) {
                     remote_hosts.push_back(w.endpoint);
                 }
-                remote_box.assign(model.layers.size() * (size_t) store.n_expert, 0);
+                remote_mask.assign(model.layers.size() * (size_t) store.n_expert, 0);
                 for (const auto & e : store.entries) {
                     if (e.layer >= 0 && (size_t) e.layer < model.layers.size()) {
                         for (uint32_t ex = 0; ex < store.n_expert; ++ex) {
-                            if (e.tiers[ex] == 2) {
-                                remote_box[(size_t) e.layer * store.n_expert + ex] = (uint8_t) (e.worker_indices[ex] + 1);
+                            if (e.tiers[ex] == 2 && e.worker_indices[ex] < remote_hosts.size()) {
+                                remote_mask[(size_t) e.layer * store.n_expert + ex] |= (uint64_t(1) << e.worker_indices[ex]);
                             }
                         }
                     }
@@ -4442,42 +4456,44 @@ struct llama_moe_cache::impl {
             };
             remote_hosts = split_list(getenv("LLAMA_EXPERT_STORE_REMOTE"));
             const std::vector<std::string> sets = getenv("LLAMA_EXPERT_STORE_REMOTE_SET") ? split_list(getenv("LLAMA_EXPERT_STORE_REMOTE_SET")) : std::vector<std::string>();
-            if (!split_req || store.n_expert == 0 || sets.size() != remote_hosts.size() || remote_hosts.size() > 250) {
-                LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE needs LLAMA_EXPERT_STORE_SPLIT=1 and one LLAMA_EXPERT_STORE_REMOTE_SET file per box, off\n", __func__);
+            if (!split_req || store.n_expert == 0 || sets.size() != remote_hosts.size() || remote_hosts.size() > 64) {
+                LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE needs LLAMA_EXPERT_STORE_SPLIT=1 and one LLAMA_EXPERT_STORE_REMOTE_SET file per box (max 64 boxes), off\n", __func__);
                 remote_hosts.clear();
             }
             size_t n_set = 0;
+            remote_mask.assign(model.layers.size() * (size_t) store.n_expert, 0);
             for (size_t bx = 0; bx < remote_hosts.size(); ++bx) {
                 FILE * f = fopen(sets[bx].c_str(), "r");
                 if (f == nullptr) {
                     LLAMA_LOG_WARN("%s: expert store: cannot read the remote set %s, remote experts off\n", __func__, sets[bx].c_str());
                     remote_hosts.clear();
-                    remote_box.clear();
+                    remote_mask.clear();
                     break;
                 }
-                if (remote_box.empty()) {
-                    remote_box.assign(model.layers.size()*(size_t) store.n_expert, 0);
-                }
+                const uint64_t bit = uint64_t(1) << bx;
                 int a = 0, b = 0;
                 while (fscanf(f, "%d %d", &a, &b) == 2) {
-                    if (a >= 0 && (size_t) a < model.layers.size() && b >= 0 && (uint32_t) b < store.n_expert && !remote_box[(size_t) a*store.n_expert + b]) {
-                        remote_box[(size_t) a*store.n_expert + b] = (uint8_t) (bx + 1); // an expert listed twice stays with the first box
-                        n_set++;
+                    if (a >= 0 && (size_t) a < model.layers.size() && b >= 0 && (uint32_t) b < store.n_expert) {
+                        uint64_t & m = remote_mask[(size_t) a * store.n_expert + (uint32_t) b];
+                        if ((m & bit) == 0) {
+                            m |= bit;
+                            n_set++;
+                        }
                     }
                 }
                 fclose(f);
             }
             if (n_set == 0) {
-                remote_box.clear();
+                remote_mask.clear();
                 remote_hosts.clear();
             }
         }
         auto layer_has_remote = [&](int32_t il) {
-            if (remote_box.empty()) {
+            if (remote_mask.empty()) {
                 return false;
             }
             for (uint32_t x = 0; x < store.n_expert; ++x) {
-                if (remote_box[(size_t) il*store.n_expert + x]) {
+                if (remote_mask[(size_t) il*store.n_expert + x] != 0) {
                     return true;
                 }
             }
@@ -4502,7 +4518,7 @@ struct llama_moe_cache::impl {
             pool->prepare_bank(store.n_expert, store.max_record);
             LLAMA_LOG_INFO("prefill bank: %.2f MiB shared landing replaces staging; decode cache budget unchanged\n", landing_bytes/1048576.0);
         }
-        size_t n_tensors_host = pr.max_experts > 0 && !remote_box.empty() ? 3 : 0; // remote prefill: input, rows, merge map
+        size_t n_tensors_host = pr.max_experts > 0 && !remote_mask.empty() ? 3 : 0; // remote prefill: input, rows, merge map
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
@@ -5002,7 +5018,7 @@ struct llama_moe_cache::impl {
                     r_in = l.remote_x->ne[0]/(remote_cols && split_cols ? 8 : 1);
                     r_out = l.remote_rows->ne[0];
                 }
-                if (split && !remote_box.empty() && r_in > 0) {
+                if (split && !remote_mask.empty() && r_in > 0) {
                     remote_shadow = getenv("LLAMA_EXPERT_STORE_REMOTE_SHADOW") != nullptr && getenv("LLAMA_EXPERT_STORE_REMOTE_SHADOW")[0] == '1';
                     // deadline: one value for every box or one per box
                     std::vector<int64_t> dl;
@@ -5019,9 +5035,18 @@ struct llama_moe_cache::impl {
                     }
                     auto env_int = [](const char * k, int def) { return getenv(k) != nullptr ? atoi(getenv(k)) : def; };
                     std::vector<size_t> n_per(remote_hosts.size(), 0);
-                    for (uint8_t v : remote_box) {
-                        if (v) {
-                            n_per[v - 1]++;
+                    size_t n_mirrored = 0;
+                    for (uint64_t m : remote_mask) {
+                        if (m == 0) {
+                            continue;
+                        }
+                        if ((m & (m - 1)) != 0) {
+                            n_mirrored++;
+                        }
+                        for (size_t bx = 0; bx < remote_hosts.size(); ++bx) {
+                            if ((m & (uint64_t(1) << bx)) != 0) {
+                                n_per[bx]++;
+                            }
                         }
                     }
                     for (size_t bx = 0; bx < remote_hosts.size(); ++bx) {
@@ -5170,10 +5195,10 @@ struct llama_moe_cache::impl {
                                     rows.c_str(), remote_cols_resident ? "resident experts offloaded too" : "only non-resident experts");
                             }
                         }
-                        LLAMA_LOG_INFO("%s: expert store: remote experts: %zu boxes, up to %d rows per layer%s\n", __func__,
-                            remotes.size(), remote_rows_max, remote_shadow ? ", SHADOW (every expert is still read locally)" : "");
+                        LLAMA_LOG_INFO("%s: expert store: remote experts: %zu boxes, %zu mirrored experts, up to %d rows per layer%s\n", __func__,
+                            remotes.size(), n_mirrored, remote_rows_max, remote_shadow ? ", SHADOW (every expert is still read locally)" : "");
                     }
-                } else if (!remote_box.empty()) {
+                } else if (!remote_mask.empty()) {
                     LLAMA_LOG_WARN("%s: expert store: remote experts need the split GEMV, off\n", __func__);
                 }
             }
@@ -5344,6 +5369,7 @@ struct llama_moe_cache::impl {
                 snapshot_restore();
             }
             if (store.is_k3lnk && !(getenv("LLAMA_EXPERT_STORE_NO_WARM") != nullptr && getenv("LLAMA_EXPERT_STORE_NO_WARM")[0] == '1')) {
+                const bool warm_all = getenv("LLAMA_EXPERT_STORE_WARM_ALL") != nullptr && getenv("LLAMA_EXPERT_STORE_WARM_ALL")[0] == '1';
                 struct warm_item {
                     int32_t il;
                     uint32_t ex;
@@ -5366,7 +5392,7 @@ struct llama_moe_cache::impl {
                         }
                         for (uint32_t ex = 0; ex < store.n_expert; ++ex) {
                             const uint8_t tier = se->tiers[ex];
-                            if (tier == 0 || tier == 1) {
+                            if (tier == 0 || tier == 1 || (warm_all && tier == 2)) {
                                 cand.push_back({ il, ex, tier, se->trace_counts[ex], il * (int32_t) store.n_expert + (int32_t) ex, se->offset(ex) });
                             }
                         }
@@ -6163,27 +6189,29 @@ struct llama_moe_cache::impl {
             for (int r = 0; r < remote_rows_max; ++r) {
                 rm[r] = n_expert_used; // the scratch row (the GPU finished this layer's previous token long ago)
             }
-            const size_t nb = remotes.size();
+            const size_t nb = std::min<size_t>(remotes.size(), 64);
             bool any = false;
+            uint64_t usable_mask = 0;
             for (size_t bx = 0; bx < nb; ++bx) {
                 remote_cnt[bx] = 0;
                 remote_slot[bx] = nullptr;
                 remote_usable[bx] = remotes[bx]->next_free() != nullptr;
+                if (remote_usable[bx]) {
+                    usable_mask |= (uint64_t(1) << bx);
+                }
                 any = any || remote_usable[bx];
             }
             if (any) {
-                auto box_of = [&](int32_t x, bool resident_too) -> int {
-                    if (g.lru.slot_map[il][x] >= 0 && !resident_too) {
-                        return -1;
-                    }
-                    const int bx = (int) remote_box[(size_t) il*store.n_expert + x] - 1;
-                    return bx >= 0 && remote_usable[bx] ? bx : -1;
-                };
+                if (remote_split_box.size() < n_ids) {
+                    remote_split_box.assign(n_ids, -1);
+                } else {
+                    std::fill(remote_split_box.begin(), remote_split_box.begin() + n_ids, -1);
+                }
                 size_t n_local_miss = 0;
                 for (size_t i = 0; i < n_ids; ++i) {
                     const int32_t x = ids_data[i];
                     const int32_t sl = g.lru.slot_map[il][x];
-                    if (box_of(x, false) >= 0) {
+                    if (sl < 0 && (remote_mask_of(il, x) & usable_mask) != 0) {
                         continue;
                     }
                     if (sl < 0 || (spec_ok() && g.spec_state[sl].load(std::memory_order_acquire) != 0)) {
@@ -6193,22 +6221,52 @@ struct llama_moe_cache::impl {
                 const size_t cap = std::min((size_t) remote_rows_max, n_local_miss < (size_t) split_late_max ? (size_t) split_late_max - n_local_miss : 0);
                 remote_local.clear();
                 size_t taken = 0, taken_resident = 0;
-                for (size_t i = 0; i < n_ids; ++i) {
+                // Stage A: pick up to `cap` candidates in router-score order (non-resident misses first, then resident offload).
+                for (size_t i = 0; i < n_ids && taken < cap; ++i) {
                     const int32_t x = ids_data[i];
-                    int bx = taken < cap ? box_of(x, false) : -1;
-                    if (bx < 0 && taken < cap && remote_single_offload > 0 && taken_resident < (size_t) remote_single_offload && g.lru.slot_map[il][x] >= 0 &&
-                            !(prefetch && prefetched[(size_t) il*store.n_expert + x])) { // a record the prefetch just read is computed here
-                        // single-token offload: a resident expert the box holds goes there instead of being read here
-                        bx = box_of(x, true);
-                        taken_resident += bx >= 0;
+                    if (g.lru.slot_map[il][x] < 0 && (remote_mask_of(il, x) & usable_mask) != 0) {
+                        remote_split_box[i] = -2;
+                        taken++;
                     }
-                    if (bx >= 0) {
-                        remote_split_box[i] = bx;
-                        remote_cnt[bx]++;
+                }
+                if (remote_single_offload > 0 && taken < cap) {
+                    for (size_t i = 0; i < n_ids && taken < cap && taken_resident < (size_t) remote_single_offload; ++i) {
+                        const int32_t x = ids_data[i];
+                        if (remote_split_box[i] == -1 && g.lru.slot_map[il][x] >= 0 &&
+                                !(prefetch && prefetched[(size_t) il*store.n_expert + x]) &&
+                                (remote_mask_of(il, x) & usable_mask) != 0) {
+                            remote_split_box[i] = -2;
+                            taken++;
+                            taken_resident++;
+                        }
+                    }
+                }
+                // Stage B: assign single-owner experts before mirrored ones so mirrored experts balance across boxes.
+                for (int mirror_pass = 0; mirror_pass < 2; ++mirror_pass) {
+                    for (size_t i = 0; i < n_ids; ++i) {
+                        if (remote_split_box[i] != -2) {
+                            continue;
+                        }
+                        const int32_t x = ids_data[i];
+                        const uint64_t um = remote_mask_of(il, x) & usable_mask;
+                        if ((((um & (um - 1)) != 0) != (mirror_pass == 1))) {
+                            continue;
+                        }
+                        const int bx = pick_remote_box(il, x, remote_usable.data(), remote_cnt.data(), nullptr, 1);
+                        if (bx >= 0) {
+                            remote_split_box[i] = bx;
+                            remote_cnt[bx]++;
+                        } else {
+                            remote_split_box[i] = -1;
+                        }
+                    }
+                }
+                taken = 0;
+                for (size_t i = 0; i < n_ids; ++i) {
+                    if (remote_split_box[i] >= 0) {
                         taken++;
                     } else {
-                        remote_split_box[i] = -1;
-                        remote_local.push_back(x);
+                        remote_local.push_back(ids_data[i]);
                     }
                 }
                 if (taken > 0) {
@@ -6409,12 +6467,18 @@ struct llama_moe_cache::impl {
         for (int r = 0; r < remote_cols_rmax; ++r) {
             rm[r] = n_expert_used; // col 0's scratch row
         }
-        const size_t nb = remotes.size();
+        const size_t nb = std::min<size_t>(remotes.size(), 64);
         bool any = false;
+        uint64_t usable_mask = 0;
+        int32_t cap_per_box[64] = {};
         for (size_t bx = 0; bx < nb; ++bx) {
             remote_cnt[bx] = 0;
             remote_slot[bx] = nullptr;
             remote_usable[bx] = remotes[bx]->next_free() != nullptr;
+            if (remote_usable[bx]) {
+                usable_mask |= (uint64_t(1) << bx);
+            }
+            cap_per_box[bx] = remote_adapt ? remote_cap_cur[(n_ids/8)*nb + bx] : remote_box_rows[std::min(bx, remote_box_rows.size() - 1)];
             any = any || remote_usable[bx];
         }
         if (!any) {
@@ -6425,26 +6489,31 @@ struct llama_moe_cache::impl {
         }
         size_t taken = 0;
         for (int pass = 0; pass < 2; ++pass) {
-            for (size_t u = 0; u < n_union; ++u) {
-                const int32_t x = cols_ids[u];
-                const int uses = rc_uses[x];
-                if (rc_mark[x] || (pass == 0) != (uses == 1)) {
-                    continue;
+            for (int mirror_pass = 0; mirror_pass < 2; ++mirror_pass) {
+                for (size_t u = 0; u < n_union; ++u) {
+                    const int32_t x = cols_ids[u];
+                    const int uses = rc_uses[x];
+                    if (rc_mark[x] || (pass == 0) != (uses == 1)) {
+                        continue;
+                    }
+                    if (!remote_cols_resident && g.lru.slot_map[il][x] >= 0) {
+                        continue;
+                    }
+                    const uint64_t um = remote_mask_of(il, x) & usable_mask;
+                    if (um == 0 || (((um & (um - 1)) != 0) != (mirror_pass == 1))) {
+                        continue;
+                    }
+                    if (taken + uses > (size_t) remote_cols_rmax) {
+                        continue;
+                    }
+                    const int bx = pick_remote_box(il, x, remote_usable.data(), remote_cnt.data(), cap_per_box, uses);
+                    if (bx < 0) {
+                        continue;
+                    }
+                    rc_mark[x] = (uint8_t) (bx + 1);
+                    remote_cnt[bx] += uses;
+                    taken += uses;
                 }
-                const int bx = (int) remote_box[(size_t) il*store.n_expert + x] - 1;
-                if (bx < 0 || !remote_usable[bx]) {
-                    continue;
-                }
-                if (!remote_cols_resident && g.lru.slot_map[il][x] >= 0) {
-                    continue;
-                }
-                const int cap = remote_adapt ? remote_cap_cur[(n_ids/8)*nb + bx] : remote_box_rows[std::min((size_t) bx, remote_box_rows.size() - 1)];
-                if (remote_cnt[bx] + uses > cap || taken + uses > (size_t) remote_cols_rmax) {
-                    continue;
-                }
-                rc_mark[x] = (uint8_t) (bx + 1);
-                remote_cnt[bx] += uses;
-                taken += uses;
             }
         }
         for (size_t u = 0; u < n_union; ++u) {
@@ -6975,7 +7044,7 @@ struct llama_moe_cache::impl {
         if (g.lru.slot_map[il][x] >= 0) {
             return 0;
         }
-        return remote_on() && !remote_box.empty() && remote_box[(size_t) il*store.n_expert + x] > 0 ? 2 : 1;
+        return remote_on() && remote_mask_of(il, x) != 0 ? 2 : 1;
     }
 
     void pf_eval_record(int32_t il, const int32_t * ids_data, size_t n_ids) {
@@ -7172,7 +7241,7 @@ struct llama_moe_cache::impl {
             // the remote experts are not read ahead: saving the drive those reads is the point
             remote_pf.clear();
             for (size_t i = 0; i < n_ids; ++i) {
-                if (!(g.lru.slot_map[il][ids_data[i]] < 0 && remote_box_of(il, ids_data[i]) >= 0)) {
+                if (!(g.lru.slot_map[il][ids_data[i]] < 0 && remote_any_connected(il, ids_data[i]))) {
                     remote_pf.push_back(ids_data[i]);
                 }
             }
@@ -7613,7 +7682,7 @@ struct llama_moe_cache::impl {
     // merge positions, when the path applies to layer il at n_tokens tokens of n_used experts; a query only, the graph
     // arms the layer with prefill_remote_arm once it has decided whether it merges
     ggml_tensor * get_prefill_remote(int32_t il, int64_t n_tokens, int64_t n_used, int kind) const {
-        if (pr.max_experts <= 0 || pr.rows == nullptr || !remote_on() || remote_box.empty() ||
+        if (pr.max_experts <= 0 || pr.rows == nullptr || !remote_on() || remote_mask.empty() ||
             il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || n_tokens <= 32 || n_tokens > remote_client::PF_TOK_MAX ||
             n_used < 1 || n_used > n_expert_used || n_tokens*n_used > pr.rows_max) {
             return nullptr;
@@ -7626,7 +7695,7 @@ struct llama_moe_cache::impl {
         }
         bool has_remote = false;
         for (uint32_t x = 0; x < store.n_expert && !has_remote; ++x) {
-            has_remote = remote_box[(size_t) il*store.n_expert + x] != 0;
+            has_remote = remote_mask[(size_t) il*store.n_expert + x] != 0;
         }
         if (!has_remote) {
             return nullptr;
@@ -7721,18 +7790,43 @@ struct llama_moe_cache::impl {
         for (uint32_t ex = 0; ex < store.n_expert; ++ex) {
             pr.off[ex + 1] = pr.off[ex] + pr.cnt[ex + 1];
         }
-        // the experts each box computes this layer
+        // the experts each box computes this layer (single-owner first, then mirrored balanced by pair count)
+        const size_t pf_nb = std::min<size_t>(remotes.size(), 64);
+        uint64_t pf_usable_mask = 0;
+        std::vector<uint8_t> pf_room(remotes.size(), 0);
+        std::vector<int32_t> pf_pairs(remotes.size(), 0);
+        std::vector<int32_t> pf_exp_cnt(remotes.size(), 0);
+        for (size_t bx = 0; bx < pf_nb; ++bx) {
+            if (pr.usable[bx] && pr.max_experts > 0) {
+                pf_usable_mask |= (uint64_t(1) << bx);
+                pf_room[bx] = 1;
+            }
+        }
         pr.chosen.assign(remotes.size(), {});
         size_t n_chosen = 0;
-        for (uint32_t ex = 0; ex < store.n_expert; ++ex) {
-            if (pr.cnt[ex + 1] == 0 || (resident != nullptr && resident[ex] >= 0)) {
-                continue;
+        for (int mirror_pass = 0; mirror_pass < 2; ++mirror_pass) {
+            for (uint32_t ex = 0; ex < store.n_expert; ++ex) {
+                if (pr.cnt[ex + 1] == 0 || (resident != nullptr && resident[ex] >= 0)) {
+                    continue;
+                }
+                const uint64_t um = remote_mask_of(il, (int32_t) ex) & pf_usable_mask;
+                if (um == 0 || (((um & (um - 1)) != 0) != (mirror_pass == 1))) {
+                    continue;
+                }
+                const int bx = pick_remote_box(il, (int32_t) ex, pf_room.data(), pf_pairs.data(), nullptr, 1);
+                if (bx >= 0) {
+                    pr.chosen[bx].push_back((int32_t) ex);
+                    pf_pairs[bx] += pr.cnt[ex + 1];
+                    pf_exp_cnt[bx]++;
+                    if (pf_exp_cnt[bx] >= pr.max_experts) {
+                        pf_room[bx] = 0;
+                    }
+                    n_chosen++;
+                }
             }
-            const int bx = remote_box_of(il, (int32_t) ex);
-            if (bx >= 0 && pr.usable[bx] && (int) pr.chosen[bx].size() < pr.max_experts) {
-                pr.chosen[bx].push_back((int32_t) ex);
-                n_chosen++;
-            }
+        }
+        for (size_t bx = 0; bx < remotes.size(); ++bx) {
+            std::sort(pr.chosen[bx].begin(), pr.chosen[bx].end());
         }
         if (n_chosen == 0) {
             return true;

@@ -2,9 +2,46 @@
 
 #include "ggml-backend.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
+
+// Select a usable remote worker holding expert (bit bx in mask) with minimum current load,
+// breaking ties round-robin starting at rr_cursor.
+inline int llama_moe_cache_pick_remote_box(
+        uint64_t mask,
+        size_t nb,
+        const uint8_t * usable,
+        const int32_t * load,
+        const int32_t * cap_per_box,
+        int32_t add_load,
+        uint32_t & rr_cursor) {
+    if (mask == 0 || nb == 0 || usable == nullptr || load == nullptr) {
+        return -1;
+    }
+    const size_t n = nb > 64 ? 64 : nb;
+    const size_t start = n > 1 ? (size_t) (rr_cursor % (uint32_t) n) : 0;
+    int best_bx = -1;
+    int32_t best_load = 0;
+    for (size_t step = 0; step < n; ++step) {
+        const size_t bx = (start + step) % n;
+        if ((mask & (uint64_t(1) << bx)) == 0 || !usable[bx]) {
+            continue;
+        }
+        if (cap_per_box != nullptr && load[bx] + add_load > cap_per_box[bx]) {
+            continue;
+        }
+        if (best_bx < 0 || load[bx] < best_load) {
+            best_bx = (int) bx;
+            best_load = load[bx];
+        }
+    }
+    if (best_bx >= 0 && (mask & (mask - 1)) != 0) {
+        rr_cursor++;
+    }
+    return best_bx;
+}
 
 // Minimum bank alignment for CUDA MMVQ/MMQ and dequantization loads; zero means unaudited.
 inline size_t llama_moe_cache_cuda_alignment(ggml_type type) {

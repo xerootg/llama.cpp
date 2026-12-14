@@ -3,6 +3,9 @@
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
+#if defined(GGML_USE_MUSA) && !defined(KT_FN)
+#define KT_FN __host__ __device__ static __inline__
+#endif
 #include "../ggml-kt-trellis.h"
 #include "../ggml-quants.h"
 

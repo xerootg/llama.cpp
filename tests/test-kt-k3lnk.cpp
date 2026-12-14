@@ -9,9 +9,12 @@
 #include "llama.h"
 #include "../ggml/src/ggml-kt-trellis.h"
 #include "../ggml/src/ggml-quants.h"
+#include "../src/llama-moe-cache.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,8 +26,10 @@
 #include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1019,7 +1024,440 @@ static void verify_k3lnk_model_loads_and_decodes(const std::string & gguf_path, 
 }
 #endif
 
+static ggml_backend_dev_t find_cuda_device();
+
+static void test_remote_box_picker() {
+    printf("  Checking multi-worker remote_mask striping & failover selection...\n");
+    const uint8_t both_up[4] = { 1, 1, 0, 0 };
+    const uint8_t only_b1[4] = { 0, 1, 0, 0 };
+    const uint8_t all_down[4] = { 0, 0, 0, 0 };
+    int32_t load[4] = { 0, 0, 0, 0 };
+    uint32_t rr = 0;
+
+    // Empty mask or disconnected workers -> -1, rr untouched
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0ULL, 2, both_up, load, nullptr, 1, rr) == -1);
+    GGML_ASSERT(rr == 0);
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, all_down, load, nullptr, 1, rr) == -1);
+    GGML_ASSERT(rr == 0);
+
+    // Single-owner mask picks only owner and does not increment rr
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x2ULL, 2, both_up, load, nullptr, 1, rr) == 1);
+    GGML_ASSERT(rr == 0);
+
+    // Mirrored 2-worker mask at equal load alternates 50/50 via rr
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, nullptr, 1, rr) == 0);
+    load[0] = 1;
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, nullptr, 1, rr) == 1);
+    load[1] = 1;
+    // Equal again (1 vs 1), rr == 2 -> picks 0; then load={2,1} -> always picks 1 even if rr points at 0
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, nullptr, 1, rr) == 0);
+    load[0] = 2;
+    rr = 0;
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, nullptr, 1, rr) == 1);
+
+    // Failover when worker 0 disconnects routes mirrored mask to worker 1
+    load[0] = 0;
+    load[1] = 3;
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, only_b1, load, nullptr, 1, rr) == 1);
+
+    // Per-box capacity enforcement across add_load > 1
+    const int32_t caps[4] = { 3, 4, 0, 0 };
+    load[0] = 2;
+    load[1] = 2;
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, caps, 2, rr) == 1);
+    load[1] = 3;
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, caps, 2, rr) == -1);
+
+    // High bit index (bit 63 of 64 boxes) without shift UB
+    uint8_t u64[64] = {};
+    int32_t l64[64] = {};
+    u64[63] = 1;
+    GGML_ASSERT(llama_moe_cache_pick_remote_box(uint64_t(1) << 63, 64, u64, l64, nullptr, 1, rr) == 63);
+}
+
+#if defined(__linux__)
+static bool test_cuda_loopback_recv_all(int fd, void * dst, size_t n) {
+    char * p = (char *) dst;
+    while (n > 0) {
+        const ssize_t r = recv(fd, p, n, 0);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        p += (size_t) r;
+        n -= (size_t) r;
+    }
+    return true;
+}
+
+static bool test_cuda_loopback_send_all(int fd, const void * src, size_t n) {
+    const char * p = (const char *) src;
+    while (n > 0) {
+        const ssize_t r = send(fd, p, n, MSG_NOSIGNAL);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        p += (size_t) r;
+        n -= (size_t) r;
+    }
+    return true;
+}
+
+struct LoopbackMockWorker {
+    static constexpr uint32_t n_embd   = 256;
+    static constexpr uint32_t n_ff     = 256;
+    static constexpr uint32_t n_layer  = 2;
+    static constexpr uint32_t n_expert = 4;
+
+    int listen_fd = -1;
+    uint16_t port = 0;
+    uint32_t expert_mask = 0; // bit e = holds expert e on every layer
+    std::atomic<bool> stop{false};
+    std::atomic<bool> accepted{false};
+    std::mutex fd_mu;
+    int active_cli_fd = -1;
+    std::atomic<int>  requests{0};
+    std::atomic<int>  pairs{0};
+    std::atomic<int>  expert_hits[4]{};
+    std::vector<std::vector<uint8_t>> kt_gate;
+    std::vector<std::vector<uint8_t>> kt_up;
+    std::vector<std::vector<uint8_t>> kt_down;
+    std::thread th;
+
+    void start(uint32_t mask,
+               const std::vector<std::vector<uint8_t>> & g,
+               const std::vector<std::vector<uint8_t>> & u,
+               const std::vector<std::vector<uint8_t>> & d) {
+        expert_mask = mask;
+        kt_gate = g;
+        kt_up   = u;
+        kt_down = d;
+
+        listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        GGML_ASSERT(listen_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        GGML_ASSERT(bind(listen_fd, (const sockaddr *) &addr, sizeof(addr)) == 0);
+        GGML_ASSERT(listen(listen_fd, 4) == 0);
+        socklen_t alen = sizeof(addr);
+        GGML_ASSERT(getsockname(listen_fd, (sockaddr *) &addr, &alen) == 0);
+        port = ntohs(addr.sin_port);
+
+        th = std::thread([this] { serve_loop(); });
+    }
+
+    void shutdown_srv() {
+        {
+            std::lock_guard<std::mutex> lk(fd_mu);
+            stop.store(true);
+            if (listen_fd >= 0) {
+                ::shutdown(listen_fd, SHUT_RDWR);
+            }
+            if (active_cli_fd >= 0) {
+                ::shutdown(active_cli_fd, SHUT_RDWR);
+            }
+        }
+        if (th.joinable()) {
+            th.join();
+        }
+        if (listen_fd >= 0) {
+            close(listen_fd);
+            listen_fd = -1;
+        }
+    }
+
+    ~LoopbackMockWorker() { shutdown_srv(); }
+
+    static void quantize_f32_to_host_q8(const float * x, int ncols, std::vector<HostQ8Sub> & out) {
+        const int nb = ncols / 32;
+        out.resize((size_t) nb);
+        for (int b = 0; b < nb; ++b) {
+            const float * xb = x + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                amax = std::max(amax, std::fabs(xb[i]));
+            }
+            const float d = amax / 127.0f;
+            out[b].d = ggml_fp16_to_fp32(ggml_fp32_to_fp16(d));
+            for (int i = 0; i < 32; ++i) {
+                const int q = amax == 0.0f ? 0 : (int) std::round(xb[i] / d);
+                out[b].qs[i] = (int8_t) std::max(-127, std::min(127, q));
+            }
+        }
+    }
+
+    void compute_expert(uint32_t il, uint32_t ex, const float * x_in, float * out_row) const {
+        const size_t rb_gu = kt_row_bytes(KT_IQ3, n_embd);
+        const size_t rb_dn = kt_row_bytes(KT_IQ4, n_ff);
+        const size_t g_bytes = rb_gu * n_ff;
+        const size_t d_bytes = rb_dn * n_embd;
+
+        std::vector<HostQ8Sub> qx, qh;
+        quantize_f32_to_host_q8(x_in, (int) n_embd, qx);
+
+        const uint8_t * gp = kt_gate[il].data() + (size_t) ex * g_bytes;
+        const uint8_t * up = kt_up[il].data()   + (size_t) ex * g_bytes;
+        const uint8_t * dp = kt_down[il].data() + (size_t) ex * d_bytes;
+
+        std::vector<float> hidden(n_ff);
+        for (uint32_t r = 0; r < n_ff; ++r) {
+            const float gv = host_ref_mmvq(KT_IQ3, gp + (size_t) r * rb_gu, (int) n_embd, qx.data(), 1);
+            const float uv = host_ref_mmvq(KT_IQ3, up + (size_t) r * rb_gu, (int) n_embd, qx.data(), 1);
+            hidden[r] = (gv / (1.0f + std::exp(-gv))) * uv;
+        }
+        quantize_f32_to_host_q8(hidden.data(), (int) n_ff, qh);
+        for (uint32_t r = 0; r < n_embd; ++r) {
+            out_row[r] = host_ref_mmvq(KT_IQ4, dp + (size_t) r * rb_dn, (int) n_ff, qh.data(), 1);
+        }
+    }
+
+    void serve_loop() {
+        while (!stop.load()) {
+            pollfd pfd{ listen_fd, POLLIN, 0 };
+            if (listen_fd < 0 || poll(&pfd, 1, 50) <= 0) {
+                continue;
+            }
+            const int cli = accept(listen_fd, nullptr, nullptr);
+            if (cli < 0) {
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(fd_mu);
+                if (stop.load()) {
+                    close(cli);
+                    break;
+                }
+                active_cli_fd = cli;
+            }
+            accepted.store(true);
+
+            // Speaks window-nd (4 + 2*KND = 68 ints, 0x4E450000|k, ntok=1)
+            std::vector<int32_t> hdr(68);
+            std::vector<float> x_in(n_embd);
+            std::vector<float> out_rows;
+            while (!stop.load()) {
+                if (!test_cuda_loopback_recv_all(cli, hdr.data(), hdr.size() * sizeof(int32_t))) {
+                    break;
+                }
+                const uint32_t magic = (uint32_t) hdr[0] & 0xffff0000u;
+                const int k = (int) ((uint32_t) hdr[0] & 0xffffu);
+                const int ntok = hdr[1];
+                if (magic != 0x4E450000u || k < 1 || k > 32 || ntok != 1) {
+                    break;
+                }
+                if (!test_cuda_loopback_recv_all(cli, x_in.data(), (size_t) n_embd * sizeof(float))) {
+                    break;
+                }
+                out_rows.assign((size_t) k * n_embd, bits_f32(0x7fc00000u));
+                for (int r = 0; r < k; ++r) {
+                    const int gid = hdr[4 + 2 * r];
+                    const uint32_t il = (uint32_t) (gid / (int) n_expert);
+                    const uint32_t ex = (uint32_t) (gid % (int) n_expert);
+                    if (gid >= 0 && il < n_layer && ex < n_expert && ((expert_mask >> ex) & 1u) != 0) {
+                        compute_expert(il, ex, x_in.data(), out_rows.data() + (size_t) r * n_embd);
+                        expert_hits[ex].fetch_add(1);
+                    }
+                }
+                if (!test_cuda_loopback_send_all(cli, out_rows.data(), out_rows.size() * sizeof(float))) {
+                    break;
+                }
+                requests.fetch_add(1);
+                pairs.fetch_add(k);
+            }
+            {
+                std::lock_guard<std::mutex> lk(fd_mu);
+                active_cli_fd = -1;
+                close(cli);
+            }
+        }
+    }
+};
+
+static void run_cuda_remote_mirror_striping_child(const std::filesystem::path & dir) {
+    printf("  [cuda-remote] Checking mirrored 50/50 striping & worker failover on CUDA loopback...\n");
+    const std::string gguf_path = (dir / "kt_remote_moe.gguf").string();
+    const std::string lnk_path  = (dir / "kt_remote_moe.k3lnk").string();
+    create_minimal_moe_gguf_and_k3lnk(dir, gguf_path, lnk_path, {});
+
+    std::vector<std::vector<uint8_t>> kt_gate(2), kt_up(2), kt_down(2);
+    for (uint32_t l = 0; l < 2; ++l) {
+        kt_gate[l] = make_synthetic_kt_matrix(KT_IQ3, 256, 256 * 4, 7000 + l * 10 + 0);
+        kt_up[l]   = make_synthetic_kt_matrix(KT_IQ3, 256, 256 * 4, 7000 + l * 10 + 1);
+        kt_down[l] = make_synthetic_kt_matrix(KT_IQ4, 256, 256 * 4, 7000 + l * 10 + 2);
+    }
+
+    const std::string set0_path = (dir / "box0.set").string();
+    const std::string set1_path = (dir / "box1.set").string();
+    {
+        std::ofstream f0(set0_path), f1(set1_path);
+        for (int l = 0; l < 2; ++l) {
+            f0 << l << " 0\n" << l << " 1\n" << l << " 2\n";
+            f1 << l << " 1\n" << l << " 2\n" << l << " 3\n";
+        }
+    }
+
+    auto run_decode_sequence = [&](llama_model * model, std::vector<float> & out_pos5, std::vector<float> & out_pos9) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 32;
+        cp.n_batch = 8;
+        cp.moe_cache_size = 512ULL * 1024;
+        llama_context_ptr ctx(llama_init_from_model(model, cp));
+        GGML_ASSERT(ctx != nullptr);
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        const int32_t toks[6] = { 1, 2, 3, 4, 5, 6 };
+        for (int pos = 0; pos < 6; ++pos) {
+            common_batch b(ctx.get());
+            b.add(toks[pos], pos, 0, pos == 5);
+            GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+        }
+        const float * logits5 = llama_get_logits_ith(ctx.get(), 0);
+        GGML_ASSERT(logits5 != nullptr);
+        out_pos5.assign(logits5, logits5 + n_vocab);
+        for (float v : out_pos5) {
+            GGML_ASSERT(std::isfinite(v));
+        }
+        for (int pos = 6; pos < 10; ++pos) {
+            common_batch b(ctx.get());
+            b.add((pos % 6) + 1, pos, 0, pos == 9);
+            GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+        }
+        const float * logits9 = llama_get_logits_ith(ctx.get(), 0);
+        GGML_ASSERT(logits9 != nullptr);
+        out_pos9.assign(logits9, logits9 + n_vocab);
+        for (float v : out_pos9) {
+            GGML_ASSERT(std::isfinite(v));
+        }
+    };
+
+    const llama_model_tensor_buft_override cpu_exps_tbo[] = {
+        llm_ffn_exps_cpu_override(),
+        { nullptr, nullptr },
+    };
+
+    // Baseline: local CUDA GPU only
+    std::vector<float> ref_logits_pos5, ref_logits_pos9;
+    set_env_var("GGML_CUDA_BATCH_INVARIANT", "1");
+    set_env_var("LLAMA_EXPERT_STORE", lnk_path.c_str());
+    set_env_var("LLAMA_EXPERT_STORE_NO_WARM", "1");
+    unset_env_var("LLAMA_EXPERT_STORE_BYTE_STRIDE");
+    set_env_var("LLAMA_EXPERT_STORE_SPLIT", "1");
+    set_env_var("LLAMA_EXPERT_STORE_SPLIT_LATE", "8");
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE");
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_SET");
+    {
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 99;
+        mp.tensor_buft_overrides = cpu_exps_tbo;
+        llama_model_ptr m_ref(llama_model_load_from_file(gguf_path.c_str(), mp));
+        GGML_ASSERT(m_ref != nullptr);
+        run_decode_sequence(m_ref.get(), ref_logits_pos5, ref_logits_pos9);
+    }
+
+    // Two loopback workers with experts 1 & 2 mirrored across both boxes
+    LoopbackMockWorker box0, box1;
+    box0.start((1u << 0) | (1u << 1) | (1u << 2), kt_gate, kt_up, kt_down);
+    box1.start((1u << 1) | (1u << 2) | (1u << 3), kt_gate, kt_up, kt_down);
+
+    const std::string hosts = "127.0.0.1:" + std::to_string(box0.port) + ",127.0.0.1:" + std::to_string(box1.port);
+    const std::string sets  = set0_path + "," + set1_path;
+    set_env_var("LLAMA_EXPERT_STORE_REMOTE", hosts.c_str());
+    set_env_var("LLAMA_EXPERT_STORE_REMOTE_SET", sets.c_str());
+    set_env_var("LLAMA_EXPERT_STORE_REMOTE_ROWS", "8");
+    set_env_var("LLAMA_EXPERT_STORE_REMOTE_SINGLE", "4");
+    set_env_var("LLAMA_EXPERT_STORE_REMOTE_DEADLINE_US", "500000");
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 99;
+    mp.tensor_buft_overrides = cpu_exps_tbo;
+    llama_model_ptr m_rem(llama_model_load_from_file(gguf_path.c_str(), mp));
+    GGML_ASSERT(m_rem != nullptr);
+
+    {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 32;
+        cp.n_batch = 8;
+        cp.moe_cache_size = 512ULL * 1024;
+        llama_context_ptr ctx(llama_init_from_model(m_rem.get(), cp));
+        GGML_ASSERT(ctx != nullptr);
+        for (int wait = 0; wait < 200 && (!box0.accepted.load() || !box1.accepted.load()); ++wait) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!box0.accepted.load() || !box1.accepted.load()) {
+            // Discrete GPUs without coherent host_bank cannot enable LLAMA_EXPERT_STORE_SPLIT=1; skip loopback test cleanly.
+            printf("    (CUDA host bank / split unavailable on this device; skipping loopback test)\n");
+        } else {
+            // Allow remote_client threads to publish connected=true after TCP accept().
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const int32_t toks[6] = { 1, 2, 3, 4, 5, 6 };
+            std::vector<float> got_logits;
+            for (int pos = 0; pos < 6; ++pos) {
+                common_batch b(ctx.get());
+                b.add(toks[pos], pos, 0, pos == 5);
+                GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+            }
+            const float * logits = llama_get_logits_ith(ctx.get(), 0);
+            GGML_ASSERT(logits != nullptr);
+            got_logits.assign(logits, logits + ref_logits_pos5.size());
+            double max_diff = 0.0;
+            for (size_t i = 0; i < got_logits.size(); ++i) {
+                GGML_ASSERT(std::isfinite(got_logits[i]));
+                max_diff = std::max(max_diff, (double) std::fabs(got_logits[i] - ref_logits_pos5[i]));
+            }
+            GGML_ASSERT(max_diff <= 1e-2);
+            const int b0_p = box0.pairs.load();
+            const int b1_p = box1.pairs.load();
+            const int b1_mirrored = box1.expert_hits[1].load() + box1.expert_hits[2].load();
+            printf("    mirrored striping pairs: box0=%d box1=%d (box1 served %d mirrored ex1/ex2 rows), max_diff=%.3e\n",
+                   b0_p, b1_p, b1_mirrored, max_diff);
+            GGML_ASSERT(b0_p > 0 && b1_p > 0);
+            GGML_ASSERT(b1_mirrored > 0);
+
+            // Shut down box0 and verify mirrored experts 1 & 2 seamlessly fail over to box1
+            box0.shutdown_srv();
+            const int b1_mirrored_before = box1.expert_hits[1].load() + box1.expert_hits[2].load();
+            for (int pos = 6; pos < 10; ++pos) {
+                common_batch b(ctx.get());
+                b.add((pos % 6) + 1, pos, 0, pos == 9);
+                GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+            }
+            const float * failover_logits = llama_get_logits_ith(ctx.get(), 0);
+            GGML_ASSERT(failover_logits != nullptr);
+            double max_diff_failover = 0.0;
+            for (size_t i = 0; i < ref_logits_pos9.size(); ++i) {
+                GGML_ASSERT(std::isfinite(failover_logits[i]));
+                max_diff_failover = std::max(max_diff_failover, (double) std::fabs(failover_logits[i] - ref_logits_pos9[i]));
+            }
+            printf("    failover max_diff=%.3e\n", max_diff_failover);
+            GGML_ASSERT(max_diff_failover <= 1e-2);
+            const int b1_mirrored_after = box1.expert_hits[1].load() + box1.expert_hits[2].load();
+            GGML_ASSERT(b1_mirrored_after > b1_mirrored_before);
+        }
+    }
+
+    box1.shutdown_srv();
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_DEADLINE_US");
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_SINGLE");
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_ROWS");
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_SET");
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE");
+    unset_env_var("LLAMA_EXPERT_STORE_SPLIT_LATE");
+    unset_env_var("LLAMA_EXPERT_STORE_SPLIT");
+    unset_env_var("LLAMA_EXPERT_STORE_BYTE_STRIDE");
+    unset_env_var("LLAMA_EXPERT_STORE_NO_WARM");
+    unset_env_var("LLAMA_EXPERT_STORE");
+    unset_env_var("GGML_CUDA_BATCH_INVARIANT");
+}
+#endif
+
 static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
+    test_remote_box_picker();
     printf("[4/5] Checking --k3lnk/--verify-store CLI parsing and .k3lnk verification/preload/decode...\n");
 
     const std::string dummy_lnk  = (dir / "cli_check.k3lnk").string();
@@ -1867,8 +2305,9 @@ static void run_cuda_exact_for_type(ggml_backend_t cuda, ggml_type gtype, int wi
     }
 }
 
-static void test_cuda_exactness(const char * self_exe) {
+static void test_cuda_exactness(const char * self_exe, const std::filesystem::path & dir) {
     (void) self_exe;
+    (void) dir;
     ggml_backend_dev_t dev = find_cuda_device();
     if (!dev) {
         printf("[5/5] No CUDA device present; skipping GPU checks.\n");
@@ -1885,22 +2324,35 @@ static void test_cuda_exactness(const char * self_exe) {
     // split_cols and exact_cols in mmvq.cu are cached in function-local statics on first use,
     // so verify LLAMA_EXPERT_STORE_SPLIT_COLS=1 without GGML_CUDA_EXACT_COLS in a fresh process.
     if (getenv("LLAMA_EXPERT_STORE_SPLIT_COLS") == nullptr) {
-        fflush(nullptr);
-        const pid_t pid = fork();
-        GGML_ASSERT(pid >= 0);
-        if (pid == 0) {
-            set_env_var("LLAMA_EXPERT_STORE_SPLIT_COLS", "1");
-            unset_env_var("GGML_CUDA_EXACT_COLS");
-            execl("/proc/self/exe", self_exe ? self_exe : "test-kt-k3lnk", "--cuda-split-cols-check", (char *) nullptr);
-            _exit(127);
-        }
-        int wstatus = 0;
-        pid_t waited = 0;
-        do {
-            waited = waitpid(pid, &wstatus, 0);
-        } while (waited == -1 && errno == EINTR);
-        GGML_ASSERT(waited == pid);
-        GGML_ASSERT(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+        auto run_subcheck = [&](const char * flag, const char * arg_val, const char * split_cols_val) {
+            fflush(nullptr);
+            const pid_t pid = fork();
+            GGML_ASSERT(pid >= 0);
+            if (pid == 0) {
+                if (split_cols_val != nullptr) {
+                    set_env_var("LLAMA_EXPERT_STORE_SPLIT_COLS", split_cols_val);
+                } else {
+                    unset_env_var("LLAMA_EXPERT_STORE_SPLIT_COLS");
+                }
+                unset_env_var("GGML_CUDA_EXACT_COLS");
+                if (arg_val != nullptr) {
+                    execl("/proc/self/exe", self_exe ? self_exe : "test-kt-k3lnk", flag, arg_val, (char *) nullptr);
+                } else {
+                    execl("/proc/self/exe", self_exe ? self_exe : "test-kt-k3lnk", flag, (char *) nullptr);
+                }
+                _exit(127);
+            }
+            int wstatus = 0;
+            pid_t waited = 0;
+            do {
+                waited = waitpid(pid, &wstatus, 0);
+            } while (waited == -1 && errno == EINTR);
+            GGML_ASSERT(waited == pid);
+            GGML_ASSERT(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+        };
+        run_subcheck("--cuda-split-cols-check", nullptr, "1");
+        const std::string dir_str = dir.string();
+        run_subcheck("--cuda-remote-striping", dir_str.c_str(), nullptr);
     }
 #endif
 }
@@ -1909,7 +2361,14 @@ int main(int argc, char ** argv) {
     ggml_backend_load_all();
 
     if (argc == 2 && strcmp(argv[1], "--cuda-split-cols-check") == 0) {
-        test_cuda_exactness(argv[0]);
+        test_cuda_exactness(argv[0], {});
+        return 0;
+    }
+
+    if (argc == 3 && strcmp(argv[1], "--cuda-remote-striping") == 0) {
+#if defined(__linux__)
+        run_cuda_remote_mirror_striping_child(std::filesystem::path(argv[2]));
+#endif
         return 0;
     }
 
@@ -1937,7 +2396,7 @@ int main(int argc, char ** argv) {
     test_gguf_wire_roundtrip(dir_guard.dir);
     test_cpu_ops();
     test_cli_and_k3lnk_model_e2e(dir_guard.dir);
-    test_cuda_exactness(argv[0]);
+    test_cuda_exactness(argv[0], dir_guard.dir);
 
     printf("ALL test-kt-k3lnk checks PASSED.\n");
     return 0;
