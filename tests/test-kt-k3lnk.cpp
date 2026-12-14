@@ -8,6 +8,7 @@
 #include "llama-cpp.h"
 #include "llama.h"
 #include "../ggml/src/ggml-kt-trellis.h"
+#include "../ggml/src/ggml-quants.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -336,6 +337,68 @@ static void test_type_traits_and_validation() {
     GGML_ASSERT(ggml_is_contiguously_allocated(q4));
     ggml_tensor * q4_tr = ggml_transpose(ctx.get(), q4);
     GGML_ASSERT(q4_tr->ne[0] == 7 && !ggml_is_contiguously_allocated(q4_tr));
+
+    // Exhaustively verify all 65,536 seeds in ggml_kt_trellis_get_lut() and SWAR sign helper against procedural ref.
+    {
+        const kt_trellis_lut * lut = ggml_kt_trellis_get_lut();
+        GGML_ASSERT(lut != nullptr);
+        uint8_t blk3[100] = { 0 };
+        uint8_t blk4[128] = { 0 };
+        int8_t ref3[KT_SUB] = { 0 };
+        int8_t ref4[KT_SUB] = { 0 };
+        int8_t got3[KT_SUB] = { 0 };
+        int8_t got4[KT_SUB] = { 0 };
+        for (uint32_t u = 0; u < 65536u; ++u) {
+            put_u16_le(blk3 + 4, (uint16_t) u);
+            blk3[68] = 0x55u;
+            blk3[69] = 0xaau;
+            blk3[70] = 0x0fu;
+            blk3[71] = 0xf0u;
+            blk3[72] = 0xffu;
+            blk3[73] = 0x00u;
+            blk3[74] = 0x33u;
+            blk3[75] = 0xccu;
+            kt_unpack32(KT_IQ3, blk3, 0, ref3);
+            kt_unpack32_lut(lut, KT_IQ3, blk3, 0, got3);
+            GGML_ASSERT(memcmp(got3, ref3, KT_SUB) == 0);
+
+            const uint64_t mag8 = lut->iq3_mag[u];
+            const uint32_t qh_lo = kt_ld32(blk3 + 68);
+            const uint32_t qh_hi = kt_ld32(blk3 + 72);
+            const uint32_t swar_lo = kt_iq3_sign4_swar((uint32_t) mag8, qh_lo, 0);
+            const uint32_t swar_hi = kt_iq3_sign4_swar((uint32_t) (mag8 >> 32), qh_hi, 0);
+            GGML_ASSERT(memcmp(&swar_lo, ref3, 4) == 0);
+            GGML_ASSERT(memcmp(&swar_hi, ref3 + 4, 4) == 0);
+
+            const uint32_t shw = ((u >> 15) & 1u) | (((u >> 12) & 7u) << 8);
+            put_u32_le(blk4, shw);
+            blk4[32] = (uint8_t) (u & 0xffu);
+            blk4[96] = (uint8_t) ((u >> 8) & 0x0fu);
+            kt_unpack32(KT_IQ4, blk4, 0, ref4);
+            kt_unpack32_lut(lut, KT_IQ4, blk4, 0, got4);
+            GGML_ASSERT(memcmp(got4, ref4, KT_SUB) == 0);
+            GGML_ASSERT(memcmp(&lut->iq4_s8[u], ref4, 4) == 0);
+        }
+        static const uint8_t mags_edge[4] = { 0, 1, 63, 126 };
+        uint32_t mag4_edge = 0;
+        for (int b = 0; b < 4; ++b) {
+            mag4_edge |= (uint32_t) mags_edge[b] << (8 * b);
+        }
+        for (int ib32 = 0; ib32 < KT_NSUB; ++ib32) {
+            for (int m = 0; m < 16; ++m) {
+                uint32_t qh4 = 0;
+                uint8_t exp_b[4] = { 0 };
+                for (int b = 0; b < 4; ++b) {
+                    const int sbit = (m >> b) & 1;
+                    qh4 |= (uint32_t) sbit << (8 * b + ib32);
+                    const int v = (sbit && mags_edge[b] != 0) ? -(int) mags_edge[b] : (int) mags_edge[b];
+                    exp_b[b] = (uint8_t) (int8_t) v;
+                }
+                const uint32_t got_swar = kt_iq3_sign4_swar(mag4_edge, qh4, ib32);
+                GGML_ASSERT(memcmp(&got_swar, exp_b, 4) == 0);
+            }
+        }
+    }
 }
 
 static void test_gguf_wire_roundtrip(const std::filesystem::path & dir) {
@@ -1316,6 +1379,14 @@ static void run_cuda_exact_for_type(ggml_backend_t cuda, ggml_type gtype, int wi
             ref[r] = host_ref_mmvq(wire_ty, w_all.data() + (size_t) r * rb, ncols, y_sub.data(), 4);
         }
         GGML_ASSERT(check_exact_bytes("cuda_mmvq_4w", got.data(), ref.data(), nrows) == 0);
+
+        // Repeat graph compute to exercise CUDA graph capture/replay paths with the L2 codebook.
+        for (int rep = 0; rep < 2; ++rep) {
+            std::fill(got.begin(), got.end(), 0.0f);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(dst, got.data(), 0, got.size() * sizeof(float));
+            GGML_ASSERT(check_exact_bytes("cuda_mmvq_4w_replay", got.data(), ref.data(), nrows) == 0);
+        }
 
         // 1b. Fused 4-warp Dense MMVQ (gate + up + SWIGLU_CLAMP): exercises kt_dot_row_4warp back-to-back smem barrier.
         ggml_context_ptr ctxg(ggml_init({ 12 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
