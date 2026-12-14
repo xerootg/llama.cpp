@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "kt-trellis.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -299,6 +300,12 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+    if (type == GGML_TYPE_IQ3_KT || type == GGML_TYPE_IQ4_KT) {
+        const char * fc = getenv("GGML_CUDA_KT_FORCE_CUBLAS");
+        if (fc != nullptr && fc[0] == '1') {
+            return 0;
+        }
+    }
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);
@@ -335,6 +342,12 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type)) {
         return false;
+    }
+    if (type == GGML_TYPE_IQ3_KT || type == GGML_TYPE_IQ4_KT) {
+        const char * fc = getenv("GGML_CUDA_KT_FORCE_CUBLAS");
+        if (fc != nullptr && fc[0] == '1') {
+            return false;
+        }
     }
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
@@ -2092,7 +2105,9 @@ void ggml_cuda_mul_mat_vec_q(
     // the zero-record exit (28.7 us per layer on the GB10 computing the cleared record), while the unfused down
     // projection did (3.8 us). swiglu_clamp(0, 0) = silu(0) * clamp(0) = 0: the exit writes the same bytes.
     const int32_t zero_slot = ggml_get_op_params_i32(src0, 8) - 1;
-    const bool zero_type = src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ4_XS;
+    const bool zero_type = src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ3_XXS ||
+                           src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_KT ||
+                           src0->type == GGML_TYPE_IQ4_KT;
     if (ids && zero_type && zero_slot >= 0 && zero_slot == src0->ne[2] - 1 &&
         (!fusion || (!fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
                      (!fusion->gate || ((fusion->glu_op == GGML_GLU_OP_SWIGLU || fusion->glu_op == GGML_GLU_OP_SWIGLU_CLAMP) &&
@@ -2174,6 +2189,45 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+    if (src0->type == GGML_TYPE_IQ3_KT || src0->type == GGML_TYPE_IQ4_KT) {
+        const int64_t s11 = ne10_padded / QK8_1;
+        const int64_t s1  =  dst->nb[1] / ts_dst;
+        const int64_t s2  =  dst->nb[2] / ts_dst;
+        const int64_t s3  =  dst->nb[3] / ts_dst;
+        const int64_t s12 = ne11 * s11;
+        const int64_t s13 = ne12 * s12;
+
+        const int64_t ncols_dst          = ids ? ne2  : ne1;
+        const int64_t nchannels_y        = ids ? ne11 : ne12;
+        const int64_t nchannels_dst      = ids ? ne1  : ne2;
+        const int64_t stride_col_dst     = ids ? s2   : s1;
+        const int64_t stride_col_y       = ids ? s12  : s11;
+        const int64_t stride_channel_dst = ids ? s1   : s2;
+        const int64_t stride_channel_y   = ids ? s11  : s12;
+        const int64_t ids_stride         = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+        static const bool split_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_SPLIT_COLS"); return e && strcmp(e, "1") == 0; }();
+        if (split_cols && ids && zero_slot >= 0 && zero_slot == ne02 - 1 && ncols_dst > 1 && ncols_dst <= 8) {
+            GGML_ASSERT(!fusion_local.shared_up && ne03 == 1 && ne3 == 1);
+            for (int64_t col = 0; col < ncols_dst; ++col) {
+                kt_cuda_mul_mat_vec_q(
+                    src0->type, src0->data, src1_q8_1 + col*stride_col_y*sizeof(block_q8_1),
+                    ids_d + col*ids_stride, fusion_local, dst_d + col*stride_col_dst, ne00,
+                    ne01, 1, src0->nb[1], stride_col_y, stride_col_dst,
+                    ne02, nchannels_y, nchannels_dst, src0->nb[2], stride_channel_y, stride_channel_dst,
+                    ne03, ne13, src0->nb[3], s13, s3, ne3, ids_stride, stream);
+            }
+            return;
+        }
+
+        kt_cuda_mul_mat_vec_q(
+            src0->type, src0->data, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
+            ne01, ncols_dst, src0->nb[1], stride_col_y, stride_col_dst,
+            ne02, nchannels_y, nchannels_dst, src0->nb[2], stride_channel_y, stride_channel_dst,
+            ne03, ne13, src0->nb[3], s13, s3, ne3, ids_stride, stream);
+        return;
+    }
+
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
     const int64_t s1  =  dst->nb[1] / ts_dst;
@@ -2237,10 +2291,20 @@ void ggml_cuda_op_mul_mat_vec_q(
     // nrows_dst == nrows of the matrix that the kernel writes into
     const int64_t nrows_dst = id == ctx.device ? ne0 : row_diff;
 
-    const int stride_row_x = ne00 / ggml_blck_size(src0->type);
-    const int stride_col_y = src1_padded_row_size / QK8_1;
-
+    const int64_t stride_col_y = src1_padded_row_size / QK8_1;
     ggml_cuda_mm_fusion_args_device fusion_local{};
+
+    if (src0->type == GGML_TYPE_IQ3_KT || src0->type == GGML_TYPE_IQ4_KT) {
+        kt_cuda_mul_mat_vec_q(
+            src0->type, src0_dd_i, src1_ddq_i, nullptr, fusion_local, dst_dd_i, ne00, row_diff, src1_ncols,
+            ggml_row_size(src0->type, ne00), stride_col_y, nrows_dst,
+            1, 1, 1, 0, 1, 1,
+            1, 1, 0, 1, 1, 1, 0, stream);
+        GGML_UNUSED_VARS(src1, dst, src1_ddf_i);
+        return;
+    }
+
+    const int stride_row_x = ne00 / ggml_blck_size(src0->type);
     mul_mat_vec_q_switch_type(
         src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, ne00, row_diff, src1_ncols, stride_row_x, stride_col_y, nrows_dst,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);

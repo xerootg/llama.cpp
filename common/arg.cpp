@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdarg>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -3048,6 +3049,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.model.path = value;
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
+    add_opt(common_arg(
+        {"--k3lnk"}, "FNAME",
+        "path to linked Pass B expert store (.k3lnk) to load and verify on startup",
+        [](common_params &, const std::string & value) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_EXPERT_STORE", value.c_str());
+#else
+            setenv("LLAMA_EXPERT_STORE", value.c_str(), 1);
+#endif
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}).set_env("LLAMA_EXPERT_STORE"));
+    add_opt(common_arg(
+        {"--verify-store"},
+        "enable full-sweep hash verification of all resident records in a .k3lnk expert store",
+        [](common_params &) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_EXPERT_STORE_VERIFY", "1");
+#else
+            setenv("LLAMA_EXPERT_STORE_VERIFY", "1", 1);
+#endif
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}));
     add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"

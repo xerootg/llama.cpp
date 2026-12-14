@@ -41,6 +41,8 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0:      name = LLAMA_FTYPE_PREFIX "Q1_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_0:      name = LLAMA_FTYPE_PREFIX "Q2_0"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ3_KT:    name = LLAMA_FTYPE_PREFIX "IQ3_KT - 3.125 bpw trellis"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ4_KT:    name = LLAMA_FTYPE_PREFIX "IQ4_KT - 4.00 bpw trellis"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -867,6 +869,8 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_IQ3_KT:  ftype = LLAMA_FTYPE_MOSTLY_IQ3_KT;  break;
+            case GGML_TYPE_IQ4_KT:  ftype = LLAMA_FTYPE_MOSTLY_IQ4_KT;  break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -1708,6 +1712,27 @@ void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
 }
 
+static bool validate_tensor_data_bytes(const ggml_tensor * t, const void * data, size_t nbytes) {
+    if (nbytes == 0) {
+        return true;
+    }
+    if (ggml_get_type_traits(t->type)->row_meta_size > 0) {
+        const size_t rb = ggml_row_size(t->type, t->ne[0]);
+        if (rb == 0 || rb != t->nb[1] || (nbytes % rb) != 0) {
+            return false;
+        }
+        const size_t nrows = nbytes / rb;
+        const char * p = (const char *) data;
+        for (size_t r = 0; r < nrows; ++r) {
+            if (!ggml_validate_row_data(t->type, p + r * rb, rb)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return ggml_validate_row_data(t->type, data, nbytes);
+}
+
 const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const {
     GGML_ASSERT(offs + size <= ggml_nbytes(w.tensor));
 
@@ -1723,7 +1748,7 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
         file->read_raw(buf, size);
     }
 
-    if (check_tensors && !ggml_validate_row_data(w.tensor->type, data, size)) {
+    if (check_tensors && !validate_tensor_data_bytes(w.tensor, data, size)) {
         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(w.tensor)));
     }
 
@@ -1897,7 +1922,7 @@ bool llama_model_loader::load_all_data(
 
             if (check_tensors) {
                 validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                    return std::make_pair(cur, validate_tensor_data_bytes(cur, data, n_size));
                 }));
             }
 
@@ -1925,7 +1950,7 @@ bool llama_model_loader::load_all_data(
                 file->read_raw(cur->data, n_size);
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
-                        return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+                        return std::make_pair(cur, validate_tensor_data_bytes(cur, cur->data, n_size));
                     }));
                 }
             } else {
@@ -2006,7 +2031,7 @@ bool llama_model_loader::load_all_data(
 
                     const uint8_t * data = read_dst + pad;
                     ggml_backend_tensor_set(cur, data, 0, n_size);
-                    if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
+                    if (check_tensors && !validate_tensor_data_bytes(cur, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
                 }

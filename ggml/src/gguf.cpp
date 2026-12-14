@@ -721,6 +721,12 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 break;
             }
 
+            if (type == GGML_GGUF_TYPE_IQ3_KT) {
+                type = GGML_TYPE_IQ3_KT;
+            } else if (type == GGML_GGUF_TYPE_IQ4_KT) {
+                type = GGML_TYPE_IQ4_KT;
+            }
+
             // check that tensor type is within defined range
             if (type < 0 || type >= GGML_TYPE_COUNT) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
@@ -731,6 +737,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             info.t.type = ggml_type(type);
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
+            const size_t  row_meta  = ggml_get_type_traits(info.t.type)->row_meta_size;
 
             // check that row size is divisible by block size
             if (blck_size == 0 || info.t.ne[0] % blck_size != 0) {
@@ -742,7 +749,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             }
 
             // check that the size of the tensor in bytes is representable
-            if (ok && uint64_t(ggml_nelements(&info.t)/ggml_blck_size(info.t.type)) > SIZE_MAX/ggml_type_size(info.t.type)) {
+            const uint64_t nblocks_row = uint64_t(info.t.ne[0] / blck_size);
+            const uint64_t nrows       = uint64_t(ggml_nrows(&info.t));
+            const uint64_t row_bytes   = ggml_row_size(info.t.type, info.t.ne[0]);
+            if (ok && (nblocks_row > (SIZE_MAX - row_meta) / type_size ||
+                       (row_bytes > 0 && nrows > SIZE_MAX / row_bytes))) {
                 GGML_LOG_ERROR("%s: tensor '%s' with shape (%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") has a size in bytes > %zu\n",
                     __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], SIZE_MAX);
                 ok = false;
@@ -751,7 +762,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
             // calculate byte offsets given the tensor shape and type
             info.t.nb[0] = type_size;
-            info.t.nb[1] = info.t.nb[0]*(info.t.ne[0]/blck_size);
+            info.t.nb[1] = row_bytes;
             for (int j = 2; j < GGML_MAX_DIMS; ++j) {
                 info.t.nb[j] = info.t.nb[j - 1]*info.t.ne[j - 1];
             }
@@ -1430,7 +1441,7 @@ void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggm
     GGML_ASSERT(tensor->ne[0] % blck_size == 0 && "tensor row size not divisible by block size of new type");
 
     tensor->nb[0] = type_size;
-    tensor->nb[1] = tensor->nb[0]*(tensor->ne[0]/blck_size);
+    tensor->nb[1] = ggml_row_size(type, tensor->ne[0]);
     for (int i = 2; i < GGML_MAX_DIMS; i++) {
         tensor->nb[i] = tensor->nb[i - 1]*tensor->ne[i - 1];
     }
@@ -1489,7 +1500,13 @@ struct gguf_writer_base {
     }
 
     void write(const enum ggml_type & val) {
-        write(int32_t(val));
+        if (val == GGML_TYPE_IQ3_KT) {
+            write(int32_t(GGML_GGUF_TYPE_IQ3_KT));
+        } else if (val == GGML_TYPE_IQ4_KT) {
+            write(int32_t(GGML_GGUF_TYPE_IQ4_KT));
+        } else {
+            write(int32_t(val));
+        }
     }
 
     void write(const enum gguf_type & val) {

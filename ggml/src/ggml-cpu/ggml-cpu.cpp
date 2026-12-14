@@ -451,6 +451,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return
+                ((op->type != GGML_TYPE_IQ3_KT && op->type != GGML_TYPE_IQ4_KT) ||
+                 (op->op == GGML_OP_CPY && src0->type == op->type)) &&
                 op->type != GGML_TYPE_IQ3_XXS &&
                 op->type != GGML_TYPE_IQ3_S   &&
                 op->type != GGML_TYPE_IQ2_XXS &&

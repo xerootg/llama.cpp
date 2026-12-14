@@ -476,15 +476,15 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
             helper_write(file, offset);
         }
 
-        int64_t ne = shape[0];
+        int64_t nrows = 1;
         for (uint32_t i = 1; i < n_dims; ++i) {
-            ne *= shape[i];
+            nrows *= shape[i];
         }
         if (hft == HANDCRAFTED_TENSORS_ZERO_DIM) {
-            ne = 0;
+            nrows = 0;
         }
 
-        offset += GGML_PAD(ggml_row_size(type, ne), (uint64_t) alignment);
+        offset += GGML_PAD(uint64_t(nrows) * ggml_row_size(type, shape[0]), (uint64_t) alignment);
     }
 
     while (ftell(file) % alignment != 0) {
@@ -717,11 +717,11 @@ static bool handcrafted_check_tensors(const gguf_context * gguf_ctx, const unsig
             ok = false;
         }
 
-        int64_t ne = shape[0];
+        int64_t nrows = 1;
         for (size_t j = 1; j < GGML_MAX_DIMS; ++j) {
-            ne *= shape[j];
+            nrows *= shape[j];
         }
-        expected_offset += GGML_PAD(ggml_row_size(type, ne), alignment);
+        expected_offset += GGML_PAD(uint64_t(nrows) * ggml_row_size(type, shape[0]), (uint64_t) alignment);
     }
 
     return ok;
@@ -742,11 +742,11 @@ static bool handcrafted_check_tensor_data(const gguf_context * gguf_ctx, const u
         const ggml_type                          type  = tensor_configs[i].first;
         const std::array<int64_t, GGML_MAX_DIMS> shape = tensor_configs[i].second;
 
-        int64_t ne = shape[0];
+        int64_t nrows = 1;
         for (size_t j = 1; j < GGML_MAX_DIMS; ++j) {
-            ne *= shape[j];
+            nrows *= shape[j];
         }
-        const size_t size = ggml_row_size(type, ne);
+        const size_t size = size_t(nrows) * ggml_row_size(type, shape[0]);
 
         const std::string name = "my_tensor_" + std::to_string(i);
         const size_t offset = gguf_get_tensor_offset(gguf_ctx, gguf_find_tensor(gguf_ctx, name.c_str()));

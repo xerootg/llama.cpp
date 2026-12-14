@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "kt-trellis.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -309,6 +310,19 @@ void ggml_cuda_mul_mat_q(
         }
     }
 
+    if (src0->type == GGML_TYPE_IQ3_KT || src0->type == GGML_TYPE_IQ4_KT) {
+        const int32_t raw_zero_slot = ggml_get_op_params_i32(src0, 8) - 1;
+        int32_t kt_zero_slot = -1;
+        if (ids && raw_zero_slot >= 0 && raw_zero_slot == ne02 - 1 &&
+            (!fusion || (!fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
+                         (!gate || ((fusion->glu_op == GGML_GLU_OP_SWIGLU || fusion->glu_op == GGML_GLU_OP_SWIGLU_CLAMP) &&
+                                    ggml_get_op_params_i32(gate, 8) == raw_zero_slot + 1))))) {
+            kt_zero_slot = raw_zero_slot;
+        }
+        kt_cuda_mul_mat_q(ctx, src0, src1, ids, dst, fusion_device, kt_zero_slot, stream);
+        return;
+    }
+
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -573,6 +587,11 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_NVFP4:
             mmq_supported = true;
             break;
+        case GGML_TYPE_IQ3_KT:
+        case GGML_TYPE_IQ4_KT: {
+            const char * fc = getenv("GGML_CUDA_KT_FORCE_CUBLAS");
+            return !(fc != nullptr && fc[0] == '1');
+        }
         default:
             mmq_supported = false;
             break;
@@ -674,6 +693,9 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
 bool ggml_cuda_mmq_fusion_is_efficient(
         const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const int device) {
+    if (type == GGML_TYPE_IQ3_KT || type == GGML_TYPE_IQ4_KT) {
+        return false;
+    }
     const int    cc    = ggml_cuda_info().devices[device].cc;
     const int    nsm   = ggml_cuda_info().devices[device].nsm;
     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;

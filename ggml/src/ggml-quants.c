@@ -3,6 +3,7 @@
 
 #include "ggml-quants.h"
 #include "ggml-impl.h"
+#include "ggml-kt-trellis.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
 
@@ -2659,6 +2660,22 @@ void dequantize_row_iq3_s(const block_iq3_s * GGML_RESTRICT x, float * GGML_REST
             signs += 4;
         }
     }
+}
+
+void dequantize_row_iq3_kt(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k >= 0 && k % QK_K == 0);
+    if (k == 0) {
+        return;
+    }
+    kt_dequant_row_ref(KT_IQ3, (const uint8_t *) x, (int) k, y);
+}
+
+void dequantize_row_iq4_kt(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k >= 0 && k % QK_K == 0);
+    if (k == 0) {
+        return;
+    }
+    kt_dequant_row_ref(KT_IQ4, (const uint8_t *) x, (int) k, y);
 }
 
 // ====================== 1.5625 bpw (de)-quantization
@@ -5505,6 +5522,19 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
     if (type < 0 || type >= GGML_TYPE_COUNT) {
         fprintf(stderr, "%s: invalid type %d\n", __func__, type);
         return false;
+    }
+
+    if (type == GGML_TYPE_IQ3_KT || type == GGML_TYPE_IQ4_KT) {
+        const size_t meta = ggml_get_type_traits(type)->row_meta_size;
+        const size_t ts   = ggml_type_size(type);
+        if (nbytes < meta + ts || (nbytes - meta) % ts != 0) {
+            fprintf(stderr, "%s: invalid size %zu for type %s (meta = %zu, type size = %zu)\n",
+                    __func__, nbytes, ggml_type_name(type), meta, ts);
+            return false;
+        }
+        float row_d = 0.0f;
+        memcpy(&row_d, data, sizeof(row_d));
+        return validate_float(row_d, 0);
     }
 
     if (nbytes % ggml_type_size(type) != 0) {

@@ -29,6 +29,8 @@ inline size_t llama_moe_cache_cuda_alignment(ggml_type type) {
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_1:
+        case GGML_TYPE_IQ3_KT:
+        case GGML_TYPE_IQ4_KT:
             return 4;
         default:
             return 0;
