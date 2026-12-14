@@ -10,6 +10,7 @@
 #include "../ggml/src/ggml-kt-trellis.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #endif
 
 static void set_env_var(const char * k, const char * v) {
@@ -1266,6 +1268,91 @@ static void run_cuda_exact_for_type(ggml_backend_t cuda, ggml_type gtype, int wi
                 }
             }
         }
+
+        // Fused routed + shared-expert SwiGLU clamp on a marked KT bank (regression for LLAMA_EXPERT_STORE_SPLIT_COLS=1).
+        {
+            const std::vector<uint8_t> w_gate_all = make_synthetic_kt_matrix(wire_ty, ncols, nrows * n_exp, 925 + wire_ty);
+            const uint8_t * ws_up_ptr   = w_all.data() + (size_t) nrows * rb;
+            const uint8_t * ws_gate_ptr = w_gate_all.data() + (size_t) 2 * nrows * rb;
+
+            ggml_init_params gps = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context_ptr ctxs(ggml_init(gps));
+            ggml_tensor * wf_up   = ggml_new_tensor_3d(ctxs.get(), gtype, ncols, nrows, n_exp);
+            ggml_tensor * wf_gate = ggml_new_tensor_3d(ctxs.get(), gtype, ncols, nrows, n_exp);
+            wf_up->op_params[8]   = n_exp;
+            wf_gate->op_params[8] = n_exp;
+            ggml_tensor * ws_up   = ggml_new_tensor_2d(ctxs.get(), gtype, ncols, nrows);
+            ggml_tensor * ws_gate = ggml_new_tensor_2d(ctxs.get(), gtype, ncols, nrows);
+            ggml_tensor * x2d     = ggml_new_tensor_2d(ctxs.get(), GGML_TYPE_F32, ncols, n_tok);
+            ggml_tensor * y3d     = ggml_reshape_3d(ctxs.get(), x2d, ncols, 1, n_tok);
+            ggml_tensor * idsf    = ggml_new_tensor_2d(ctxs.get(), GGML_TYPE_I32, n_used, n_tok);
+
+            ggml_tensor * r_gate = ggml_mul_mat_id(ctxs.get(), wf_gate, y3d, idsf);
+            ggml_tensor * r_up   = ggml_mul_mat_id(ctxs.get(), wf_up,   y3d, idsf);
+            ggml_tensor * routed = ggml_swiglu_clamp(ctxs.get(), r_gate, r_up, 7.0f);
+
+            ggml_tensor * s_gate = ggml_mul_mat(ctxs.get(), ws_gate, x2d);
+            ggml_tensor * s_up   = ggml_mul_mat(ctxs.get(), ws_up,   x2d);
+            ggml_tensor * shared = ggml_swiglu_clamp(ctxs.get(), s_gate, s_up, 7.0f);
+
+            ggml_backend_buffer_ptr bufs(ggml_backend_alloc_ctx_tensors(ctxs.get(), cuda));
+            GGML_ASSERT(bufs != nullptr);
+            ggml_backend_tensor_set(wf_up,   w_all.data(),      0, w_all.size());
+            ggml_backend_tensor_set(wf_gate, w_gate_all.data(), 0, w_gate_all.size());
+            ggml_backend_tensor_set(ws_up,   ws_up_ptr,         0, (size_t) nrows * rb);
+            ggml_backend_tensor_set(ws_gate, ws_gate_ptr,       0, (size_t) nrows * rb);
+            ggml_backend_tensor_set(x2d,     y_f32.data(),      0, y_f32.size() * sizeof(float));
+            ggml_backend_tensor_set(idsf,    ids_vals,          0, sizeof(ids_vals));
+
+            ggml_cgraph * gfs = ggml_new_graph(ctxs.get());
+            ggml_build_forward_expand(gfs, routed);
+            ggml_build_forward_expand(gfs, shared);
+            GGML_ASSERT(ggml_graph_n_nodes(gfs) == 7);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gfs) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> got_routed((size_t) nrows * n_used * n_tok);
+            ggml_backend_tensor_get(routed, got_routed.data(), 0, got_routed.size() * sizeof(float));
+            for (int t = 0; t < n_tok; ++t) {
+                for (int s = 0; s < n_used; ++s) {
+                    const int ex = ids_vals[t * n_used + s];
+                    for (int r = 0; r < nrows; ++r) {
+                        const float g = got_routed[(size_t) (t * n_used + s) * nrows + r];
+                        if (ex < 0 || ex == n_exp - 1) {
+                            GGML_ASSERT(f32_bits(g) == 0u);
+                        } else {
+                            const float rg = host_ref_mmvq(
+                                wire_ty, w_gate_all.data() + ((size_t) ex * nrows + r) * rb,
+                                ncols, y_sub.data() + (size_t) t * (ncols / 32), 1);
+                            const float ru = host_ref_mmvq(
+                                wire_ty, w_all.data() + ((size_t) ex * nrows + r) * rb,
+                                ncols, y_sub.data() + (size_t) t * (ncols / 32), 1);
+                            const float gv = std::fmin(rg, 7.0f);
+                            const float uv = std::fmax(std::fmin(ru, 7.0f), -7.0f);
+                            const float exp_val = (gv / (1.0f + std::exp(-gv))) * uv;
+                            GGML_ASSERT(std::fabs(g - exp_val) <= 1e-4f * std::max(1.0f, std::fabs(exp_val)));
+                        }
+                    }
+                }
+            }
+
+            std::vector<float> got_shared((size_t) nrows * n_tok);
+            ggml_backend_tensor_get(shared, got_shared.data(), 0, got_shared.size() * sizeof(float));
+            for (int t = 0; t < n_tok; ++t) {
+                for (int r = 0; r < nrows; ++r) {
+                    const float g = got_shared[(size_t) t * nrows + r];
+                    const float sg = host_ref_mmvq(
+                        wire_ty, ws_gate_ptr + (size_t) r * rb,
+                        ncols, y_sub.data() + (size_t) t * (ncols / 32), 1);
+                    const float su = host_ref_mmvq(
+                        wire_ty, ws_up_ptr + (size_t) r * rb,
+                        ncols, y_sub.data() + (size_t) t * (ncols / 32), 1);
+                    const float gv = std::fmin(sg, 7.0f);
+                    const float uv = std::fmax(std::fmin(su, 7.0f), -7.0f);
+                    const float exp_val = (gv / (1.0f + std::exp(-gv))) * uv;
+                    GGML_ASSERT(std::fabs(g - exp_val) <= 1e-4f * std::max(1.0f, std::fabs(exp_val)));
+                }
+            }
+        }
     }
 
     // 3. Tiled / Stream-K MMQ (ne11 = 12 triggers stream-K under NSM=48: ntiles=2, waves=1, eff=4% < 90%)
@@ -1552,7 +1639,8 @@ static void run_cuda_exact_for_type(ggml_backend_t cuda, ggml_type gtype, int wi
     }
 }
 
-static void test_cuda_exactness() {
+static void test_cuda_exactness(const char * self_exe) {
+    (void) self_exe;
     ggml_backend_dev_t dev = find_cuda_device();
     if (!dev) {
         printf("[5/5] No CUDA device present; skipping GPU checks.\n");
@@ -1564,10 +1652,38 @@ static void test_cuda_exactness() {
     run_cuda_exact_for_type(cuda, GGML_TYPE_IQ3_KT, KT_IQ3);
     run_cuda_exact_for_type(cuda, GGML_TYPE_IQ4_KT, KT_IQ4);
     ggml_backend_free(cuda);
+
+#if defined(__linux__)
+    // split_cols and exact_cols in mmvq.cu are cached in function-local statics on first use,
+    // so verify LLAMA_EXPERT_STORE_SPLIT_COLS=1 without GGML_CUDA_EXACT_COLS in a fresh process.
+    if (getenv("LLAMA_EXPERT_STORE_SPLIT_COLS") == nullptr) {
+        fflush(nullptr);
+        const pid_t pid = fork();
+        GGML_ASSERT(pid >= 0);
+        if (pid == 0) {
+            set_env_var("LLAMA_EXPERT_STORE_SPLIT_COLS", "1");
+            unset_env_var("GGML_CUDA_EXACT_COLS");
+            execl("/proc/self/exe", self_exe ? self_exe : "test-kt-k3lnk", "--cuda-split-cols-check", (char *) nullptr);
+            _exit(127);
+        }
+        int wstatus = 0;
+        pid_t waited = 0;
+        do {
+            waited = waitpid(pid, &wstatus, 0);
+        } while (waited == -1 && errno == EINTR);
+        GGML_ASSERT(waited == pid);
+        GGML_ASSERT(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    }
+#endif
 }
 
 int main(int argc, char ** argv) {
     ggml_backend_load_all();
+
+    if (argc == 2 && strcmp(argv[1], "--cuda-split-cols-check") == 0) {
+        test_cuda_exactness(argv[0]);
+        return 0;
+    }
 
     if (argc == 4 && strcmp(argv[1], "--emit-interop-fixture") == 0) {
         TempDirGuard dir_guard;
@@ -1593,7 +1709,7 @@ int main(int argc, char ** argv) {
     test_gguf_wire_roundtrip(dir_guard.dir);
     test_cpu_ops();
     test_cli_and_k3lnk_model_e2e(dir_guard.dir);
-    test_cuda_exactness();
+    test_cuda_exactness(argv[0]);
 
     printf("ALL test-kt-k3lnk checks PASSED.\n");
     return 0;

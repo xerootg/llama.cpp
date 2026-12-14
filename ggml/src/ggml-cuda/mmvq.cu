@@ -2207,8 +2207,8 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t ids_stride         = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
         static const bool split_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_SPLIT_COLS"); return e && strcmp(e, "1") == 0; }();
-        if (split_cols && ids && zero_slot >= 0 && zero_slot == ne02 - 1 && ncols_dst > 1 && ncols_dst <= 8) {
-            GGML_ASSERT(!fusion_local.shared_up && ne03 == 1 && ne3 == 1);
+        if (split_cols && !fusion_local.shared_up && ids && zero_slot >= 0 && zero_slot == ne02 - 1 && ncols_dst > 1 && ncols_dst <= 8) {
+            GGML_ASSERT(ne03 == 1 && ne3 == 1);
             for (int64_t col = 0; col < ncols_dst; ++col) {
                 kt_cuda_mul_mat_vec_q(
                     src0->type, src0->data, src1_q8_1 + col*stride_col_y*sizeof(block_q8_1),
