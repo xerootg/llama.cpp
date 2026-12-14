@@ -597,6 +597,27 @@ static void run_cpu_op_check(ggml_backend_t cpu, ggml_type gtype, int wire_ty) {
             GGML_ASSERT(std::fabs((double) got_op[(size_t) c * ncols + k] - ref) <= 1e-4 * std::max(1.0, std::fabs(ref)));
         }
     }
+
+    // 6. Check CPU supports_op allowlist rejects unsupported KT ops (e.g. ADD/add_cast, dim-0 CONCAT)
+    {
+        ggml_init_params gp_cap = { 16 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx_cap(ggml_init(gp_cap));
+        ggml_tensor * kw      = ggml_new_tensor_2d(ctx_cap.get(), gtype, ncols, 4);
+        ggml_tensor * rhs_f32 = ggml_new_tensor_2d(ctx_cap.get(), GGML_TYPE_F32, ncols, 4);
+        ggml_tensor * dst_q8  = ggml_new_tensor_2d(ctx_cap.get(), GGML_TYPE_Q8_0, ncols, 4);
+        ggml_tensor * add_f32 = ggml_add_cast(ctx_cap.get(), kw, rhs_f32, GGML_TYPE_F32);
+        ggml_tensor * cpy_q8  = ggml_cpy(ctx_cap.get(), kw, dst_q8);
+        ggml_tensor * cat_d0  = ggml_concat(ctx_cap.get(), kw, kw, 0);
+        ggml_tensor * cat_d1  = ggml_concat(ctx_cap.get(), kw, kw, 1);
+
+        ggml_backend_dev_t cpu_dev = ggml_backend_get_device(cpu);
+        GGML_ASSERT(!ggml_backend_dev_supports_op(cpu_dev, add_f32));
+        GGML_ASSERT(!ggml_backend_dev_supports_op(cpu_dev, cpy_q8));
+        GGML_ASSERT(!ggml_backend_dev_supports_op(cpu_dev, cat_d0));
+        GGML_ASSERT( ggml_backend_dev_supports_op(cpu_dev, cat_d1));
+        GGML_ASSERT( ggml_backend_dev_supports_op(cpu_dev, dup_view));
+        GGML_ASSERT( ggml_backend_dev_supports_op(cpu_dev, cpy_f32));
+    }
 }
 
 static void test_cpu_ops() {
@@ -1482,6 +1503,52 @@ static void run_cuda_exact_for_type(ggml_backend_t cuda, ggml_type gtype, int wi
             }
         }
         GGML_ASSERT(sum_err2 / std::max(1.0, sum_ref2) <= 1e-5);
+    }
+
+    // 6. Strided KT row DUP/CONT on CUDA (2D memcpy + multi-stride kernel) and supports_op guards
+    {
+        ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(gp));
+        ggml_tensor * w2d     = ggml_new_tensor_2d(ctx.get(), gtype, ncols, 6);
+        ggml_tensor * view_2d = ggml_view_2d(ctx.get(), w2d, ncols, 3, (size_t) 2 * rb, 0);
+        ggml_tensor * dup_2d  = ggml_dup(ctx.get(), view_2d);
+
+        ggml_tensor * w3d     = ggml_new_tensor_3d(ctx.get(), gtype, ncols, 4, 4);
+        ggml_tensor * view_3d = ggml_view_3d(ctx.get(), w3d, ncols, 2, 2, (size_t) 2 * rb, (size_t) 8 * rb, (size_t) rb);
+        ggml_tensor * cont_3d = ggml_cont(ctx.get(), view_3d);
+
+        ggml_tensor * dst_f32 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ncols, 3);
+        ggml_tensor * bad_cpy = ggml_cpy(ctx.get(), view_2d, dst_f32);
+        ggml_tensor * cat_d0  = ggml_concat(ctx.get(), w2d, w2d, 0);
+
+        ggml_backend_dev_t cuda_dev = ggml_backend_get_device(cuda);
+        GGML_ASSERT( ggml_backend_dev_supports_op(cuda_dev, dup_2d));
+        GGML_ASSERT( ggml_backend_dev_supports_op(cuda_dev, cont_3d));
+        GGML_ASSERT(!ggml_backend_dev_supports_op(cuda_dev, bad_cpy));
+        GGML_ASSERT(!ggml_backend_dev_supports_op(cuda_dev, cat_d0));
+
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), cuda));
+        GGML_ASSERT(buf != nullptr);
+        ggml_backend_tensor_set(w2d, w_all.data(), 0, (size_t) 6 * rb);
+        ggml_backend_tensor_set(w3d, w_all.data(), 0, (size_t) 16 * rb);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, dup_2d);
+        ggml_build_forward_expand(gf, cont_3d);
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+
+        std::vector<uint8_t> got_2d((size_t) 3 * rb);
+        ggml_backend_tensor_get(dup_2d, got_2d.data(), 0, got_2d.size());
+        for (size_t r = 0; r < 3; ++r) {
+            GGML_ASSERT(memcmp(got_2d.data() + r * rb, w_all.data() + (2 * r) * rb, rb) == 0);
+        }
+
+        std::vector<uint8_t> got_3d((size_t) 4 * rb);
+        ggml_backend_tensor_get(cont_3d, got_3d.data(), 0, got_3d.size());
+        const size_t src_idx[4] = { 1, 3, 9, 11 };
+        for (size_t r = 0; r < 4; ++r) {
+            GGML_ASSERT(memcmp(got_3d.data() + r * rb, w_all.data() + src_idx[r] * rb, rb) == 0);
+        }
     }
 }
 

@@ -440,6 +440,68 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         }
     }
 
+    const auto is_kt_type = [](ggml_type t) {
+        return t == GGML_TYPE_IQ3_KT || t == GGML_TYPE_IQ4_KT;
+    };
+    bool has_kt = is_kt_type(op->type);
+    for (int i = 0; i < GGML_MAX_SRC && !has_kt; ++i) {
+        if (op->src[i] != nullptr && is_kt_type(op->src[i]->type)) {
+            has_kt = true;
+        }
+    }
+    if (has_kt) {
+        switch (op->op) {
+            case GGML_OP_MUL_MAT:
+            case GGML_OP_MUL_MAT_ID:
+            case GGML_OP_OUT_PROD:
+                if (!is_kt_type(src0->type) || is_kt_type(src1->type) || is_kt_type(op->type) ||
+                    src0->ne[0] % ggml_blck_size(src0->type) != 0 ||
+                    src0->nb[0] != ggml_type_size(src0->type)) {
+                    return false;
+                }
+                break;
+            case GGML_OP_GET_ROWS:
+                return is_kt_type(src0->type) &&
+                       src1->type == GGML_TYPE_I32 &&
+                       op->type == GGML_TYPE_F32 &&
+                       src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
+                       src0->nb[0] == ggml_type_size(src0->type);
+            case GGML_OP_CPY:
+            case GGML_OP_DUP:
+            case GGML_OP_CONT: {
+                const struct ggml_tensor * dst = (op->op == GGML_OP_CPY && src1 != nullptr) ? src1 : op;
+                if (!is_kt_type(src0->type) ||
+                    src0->ne[0] % ggml_blck_size(src0->type) != 0 ||
+                    src0->nb[0] != ggml_type_size(src0->type)) {
+                    return false;
+                }
+                if (op->type == src0->type && dst->type == src0->type) {
+                    return dst->ne[0] == src0->ne[0] &&
+                           dst->nb[0] == ggml_type_size(dst->type) &&
+                           (ggml_are_same_shape(src0, dst) || ggml_is_contiguous(dst));
+                }
+                if (op->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+                    return dst->nb[0] == sizeof(float) &&
+                           (ggml_are_same_shape(src0, dst) || ggml_is_contiguous(dst));
+                }
+                return false;
+            }
+            case GGML_OP_CONCAT: {
+                const int32_t dim = ggml_get_op_params_i32(op, 0);
+                return dim > 0 &&
+                       src0->type == op->type &&
+                       src1->type == op->type &&
+                       src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
+                       src1->ne[0] % ggml_blck_size(src1->type) == 0 &&
+                       src0->nb[0] == ggml_type_size(src0->type) &&
+                       src1->nb[0] == ggml_type_size(src1->type) &&
+                       op->nb[0] == ggml_type_size(op->type);
+            }
+            default:
+                return false;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)

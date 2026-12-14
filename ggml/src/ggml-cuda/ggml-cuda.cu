@@ -5969,6 +5969,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 }
 
 // TODO: move these functions here
+static bool ggml_cuda_is_kt_type(ggml_type t) {
+    return t == GGML_TYPE_IQ3_KT || t == GGML_TYPE_IQ4_KT;
+}
+
+static bool ggml_cuda_supports_kt_copy(const ggml_tensor * src0, const ggml_tensor * dst) {
+    return src0->type == dst->type &&
+           src0->ne[0] == dst->ne[0] &&
+           src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
+           src0->nb[0] == ggml_type_size(src0->type) &&
+           dst->nb[0] == ggml_type_size(dst->type);
+}
+
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
@@ -6181,6 +6193,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 ggml_type src0_type = op->src[0]->type;
                 ggml_type src1_type = op->src[1]->type;
+                if (ggml_cuda_is_kt_type(src0_type) || ggml_cuda_is_kt_type(src1_type)) {
+                    return ggml_cuda_supports_kt_copy(op->src[0], op->src[1]);
+                }
                 if (src0_type == GGML_TYPE_F8_E4M3 && src1_type == GGML_TYPE_F8_E4M3) {
                     return true;
                 }
@@ -6244,7 +6259,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return false;
             }
         case GGML_OP_DUP:
-                return true;
+            if (ggml_cuda_is_kt_type(op->src[0]->type) || ggml_cuda_is_kt_type(op->type)) {
+                return ggml_cuda_supports_kt_copy(op->src[0], op);
+            }
+            return true;
         case GGML_OP_ARGMAX:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_COUNT_EQUAL:
@@ -6267,6 +6285,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                        (
                            (
                                ggml_is_quantized(src0_type) &&
+                               (!ggml_cuda_is_kt_type(src0_type) || dim > 0) &&
                                (
                                    (
                                        dim == 3 &&
@@ -6377,6 +6396,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
         }
         case GGML_OP_CONT:
+            if (ggml_cuda_is_kt_type(op->src[0]->type) || ggml_cuda_is_kt_type(op->type)) {
+                return ggml_cuda_supports_kt_copy(op->src[0], op);
+            }
             return true;
         case GGML_OP_SOFT_MAX:
             return op->src[0]->type == GGML_TYPE_F32;
