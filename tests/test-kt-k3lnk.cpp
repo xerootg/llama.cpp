@@ -1021,13 +1021,13 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
     verify_k3lnk_model_loads_and_decodes(gguf_path, valid_lnk, false);
     verify_k3lnk_model_loads_and_decodes(gguf_path, valid_lnk, true);
 
-    auto expect_load_fail = [&](const std::string & lnk_path, bool full_verify) {
+    auto expect_load_fail_gguf = [&](const std::string & model_path, const std::string & lnk_path, bool full_verify) {
         set_env_var("LLAMA_EXPERT_STORE", lnk_path.c_str());
         if (full_verify) set_env_var("LLAMA_EXPERT_STORE_VERIFY", "1");
         else unset_env_var("LLAMA_EXPERT_STORE_VERIFY");
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = 0;
-        llama_model_ptr model(llama_model_load_from_file(gguf_path.c_str(), mp));
+        llama_model_ptr model(llama_model_load_from_file(model_path.c_str(), mp));
         bool rejected = (model == nullptr);
         if (model != nullptr) {
             llama_context_params cp = llama_context_default_params();
@@ -1040,6 +1040,9 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
         unset_env_var("LLAMA_EXPERT_STORE_VERIFY");
         unset_env_var("LLAMA_EXPERT_STORE");
         GGML_ASSERT(rejected);
+    };
+    auto expect_load_fail = [&](const std::string & lnk_path, bool full_verify) {
+        expect_load_fail_gguf(gguf_path, lnk_path, full_verify);
     };
 
     // Anchor corruption fails spot check; non-anchor corruption fails full sweep; non-canonical layout, bad geometry & mismatched n_expert rejected.
@@ -1062,6 +1065,136 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
         put_u64_le(buf.data() + 192 + 48, UINT64_MAX); // layer 0 record_size overflow
     });
     expect_load_fail(bad_ovf, false);
+
+    // Non-row-metadata types (F32) with swapped/scaled matrix dimensions (256x256 vs 128x512) share identical part
+    // byte sizes and pass full digest verification, so binding must check dimensions on every layer of the group.
+    {
+        const std::string base_f32_path = (dir / "base_f32.gguf").string();
+        auto write_f32_k3lnk = [&](const std::string & out_path,
+                                   uint32_t l0_hcols, uint32_t l0_frows,
+                                   uint32_t l1_hcols, uint32_t l1_frows) {
+            const uint32_t n_layer = 2;
+            const uint32_t n_expert = 4;
+            const uint32_t hcols[2] = { l0_hcols, l1_hcols };
+            const uint32_t frows[2] = { l0_frows, l1_frows };
+            const size_t part_bytes = (size_t) l0_hcols * l0_frows * sizeof(float);
+            GGML_ASSERT((size_t) l1_hcols * l1_frows * sizeof(float) == part_bytes);
+            const size_t rec_len = 3 * part_bytes;
+
+            const size_t total_records = (size_t) n_layer * n_expert;
+            const size_t meta_bytes = 192 + (size_t) n_layer * 80 + total_records * (32 + 48);
+            const uint64_t dev_off  = align_up_u64(meta_bytes, 64);
+            const uint64_t host_off = align_up_u64(dev_off, 4096);
+            const uint64_t total_sz = host_off + (uint64_t) total_records * rec_len;
+
+            std::vector<uint8_t> lnk(total_sz, 0);
+            memcpy(lnk.data(), "K3LNK\x00\x01\x00", 8);
+            put_u64_le(lnk.data() + 8, 0x0fedcba987654321ULL);
+            memcpy(lnk.data() + 72, "llama", 5);
+            put_u32_le(lnk.data() + 104, n_layer);
+            put_u32_le(lnk.data() + 108, n_expert);
+            put_u32_le(lnk.data() + 112, 0);
+            lnk[116] = 0;
+            lnk[117] = 0;
+            put_u64_le(lnk.data() + 128, dev_off);
+            put_u64_le(lnk.data() + 136, host_off);
+            put_u64_le(lnk.data() + 144, total_sz);
+            put_u64_le(lnk.data() + 152, total_sz);
+            put_u64_le(lnk.data() + 160, total_sz);
+
+            uint8_t * lp = lnk.data() + 192;
+            for (uint32_t l = 0; l < n_layer; ++l, lp += 80) {
+                put_u32_le(lp + 0,  l);
+                put_u32_le(lp + 4,  0); // GGML_TYPE_F32
+                put_u32_le(lp + 8,  0);
+                put_u32_le(lp + 12, 0);
+                put_u32_le(lp + 16, hcols[l]);
+                put_u32_le(lp + 20, frows[l]);
+                put_u64_le(lp + 24, part_bytes);
+                put_u64_le(lp + 32, part_bytes);
+                put_u64_le(lp + 40, part_bytes);
+                put_u64_le(lp + 48, rec_len);
+                put_u64_le(lp + 56, rec_len);
+            }
+
+            auto hash_f32_matrix = [&](const uint8_t * data, uint32_t ncols, uint32_t nrows,
+                                       uint32_t layer_id, uint32_t expert, uint64_t & out_anchor) {
+                const size_t rb = (size_t) ncols * sizeof(float);
+                const uint32_t arow = (uint32_t) (((uint64_t) layer_id * 131ULL + (uint64_t) expert * 17ULL) % nrows);
+                uint64_t fold = 14695981039346656037ULL;
+                out_anchor = 0;
+                for (uint32_t r = 0; r < nrows; ++r) {
+                    uint64_t rh = 14695981039346656037ULL;
+                    const uint64_t p = 1099511628211ULL;
+                    rh = (rh ^ (uint64_t) 0u) * p;
+                    const uint8_t * row = data + (size_t) r * rb;
+                    for (size_t i = 0; i < rb; ++i) {
+                        rh = (rh ^ (uint64_t) row[i]) * p;
+                    }
+                    fold = (fold ^ rh) * p;
+                    if (r == arow) {
+                        out_anchor = rh;
+                    }
+                }
+                return fold;
+            };
+
+            uint8_t * rp = lp;
+            uint8_t * dp = lp + total_records * 32;
+            const size_t n_floats_rec = rec_len / sizeof(float);
+            std::vector<float> rec_floats(n_floats_rec);
+            for (uint32_t l = 0; l < n_layer; ++l) {
+                for (uint32_t ex = 0; ex < n_expert; ++ex) {
+                    const size_t flat = (size_t) l * n_expert + ex;
+                    const uint64_t foff = host_off + (uint64_t) flat * rec_len;
+                    uint8_t * r_entry = rp + flat * 32;
+                    put_u16_le(r_entry + 0, (uint16_t) l);
+                    put_u16_le(r_entry + 2, (uint16_t) ex);
+                    r_entry[4] = 1; // HostBank
+                    r_entry[5] = 0;
+                    put_u16_le(r_entry + 6, 0);
+                    put_u64_le(r_entry + 8, foff);
+                    put_u64_le(r_entry + 16, rec_len);
+                    put_u64_le(r_entry + 24, 100 - ex * 10);
+
+                    for (size_t idx = 0; idx < n_floats_rec; ++idx) {
+                        rec_floats[idx] = ((int) ((idx + flat * 13) % 11) - 5) * 0.005f;
+                    }
+                    uint8_t * payload = lnk.data() + foff;
+                    memcpy(payload, rec_floats.data(), rec_len);
+
+                    uint64_t ag = 0, au = 0, ad = 0;
+                    const uint64_t fg = hash_f32_matrix(payload,                  hcols[l], frows[l], l, ex, ag);
+                    const uint64_t fu = hash_f32_matrix(payload + part_bytes,     hcols[l], frows[l], l, ex, au);
+                    const uint64_t fd = hash_f32_matrix(payload + 2 * part_bytes, frows[l], hcols[l], l, ex, ad);
+
+                    uint8_t * d_entry = dp + flat * 48;
+                    put_u64_le(d_entry + 0,  fg);
+                    put_u64_le(d_entry + 8,  fu);
+                    put_u64_le(d_entry + 16, fd);
+                    put_u64_le(d_entry + 24, ag);
+                    put_u64_le(d_entry + 32, au);
+                    put_u64_le(d_entry + 40, ad);
+                }
+            }
+
+            std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+            GGML_ASSERT(out.good());
+            out.write((const char *) lnk.data(), (std::streamsize) lnk.size());
+            GGML_ASSERT(out.good());
+        };
+
+        const std::string f32_good_lnk   = (dir / "f32_good.k3lnk").string();
+        const std::string f32_bad_l0_lnk = (dir / "f32_bad_l0.k3lnk").string();
+        const std::string f32_bad_l1_lnk = (dir / "f32_bad_l1.k3lnk").string();
+        write_f32_k3lnk(f32_good_lnk,   256, 256, 256, 256);
+        write_f32_k3lnk(f32_bad_l0_lnk, 128, 512, 128, 512);
+        write_f32_k3lnk(f32_bad_l1_lnk, 256, 256, 128, 512);
+
+        verify_k3lnk_model_loads_and_decodes(base_f32_path, f32_good_lnk, true);
+        expect_load_fail_gguf(base_f32_path, f32_bad_l0_lnk, true);
+        expect_load_fail_gguf(base_f32_path, f32_bad_l1_lnk, true);
+    }
 
     // Embedded remote worker endpoints in .k3lnk must be ignored without LLAMA_EXPERT_STORE_K3LNK_WORKERS=1.
     {

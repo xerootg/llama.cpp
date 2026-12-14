@@ -4236,10 +4236,20 @@ struct llama_moe_cache::impl {
                 GGML_ASSERT(p0 == 0 || (p0 == 1 && e0->sizes[0] == 0));
                 for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                     const size_t sp = ip + p0;
+                    const int64_t exp_ne0 = sp == 2 ? (int64_t) e0->ffn_rows    : (int64_t) e0->hidden_cols;
+                    const int64_t exp_ne1 = sp == 2 ? (int64_t) e0->hidden_cols : (int64_t) e0->ffn_rows;
+                    const bool dims_mismatch = store.is_k3lnk &&
+                        (g.ref[ip]->ne[0] != exp_ne0 || g.ref[ip]->ne[1] != exp_ne1 || g.ref[ip]->ne[3] != 1);
                     if (g.ref[ip]->ne[2] != (int64_t) store.n_expert ||
-                        e0->sizes[sp] != g.ref[ip]->nb[2] || e0->types[sp] != (int32_t) g.ref[ip]->type) {
-                        throw std::runtime_error(format("expert store: layer %d tensor %s does not match its record (%" PRId64 " vs %u experts, %zu vs %zu bytes per expert, type %d vs %d)",
-                            g.layers[0], g.ref[ip]->name, g.ref[ip]->ne[2], store.n_expert, (size_t) g.ref[ip]->nb[2], e0->sizes[sp], (int) g.ref[ip]->type, e0->types[sp]));
+                        e0->sizes[sp] != g.ref[ip]->nb[2] || e0->types[sp] != (int32_t) g.ref[ip]->type ||
+                        dims_mismatch) {
+                        throw std::runtime_error(format("expert store: layer %d tensor %s does not match its record (%" PRId64 "x%" PRId64 "x%" PRId64 " vs %" PRId64 "x%" PRId64 "x%u, %zu vs %zu bytes per expert, type %d vs %d)",
+                            g.layers[0], g.ref[ip]->name,
+                            g.ref[ip]->ne[0], g.ref[ip]->ne[1], g.ref[ip]->ne[2],
+                            store.is_k3lnk ? exp_ne0 : g.ref[ip]->ne[0],
+                            store.is_k3lnk ? exp_ne1 : g.ref[ip]->ne[1],
+                            store.n_expert,
+                            (size_t) g.ref[ip]->nb[2], e0->sizes[sp], (int) g.ref[ip]->type, e0->types[sp]));
                     }
                     g.part_off.push_back(off);
                     off += e0->sizes[sp];
@@ -4284,7 +4294,33 @@ struct llama_moe_cache::impl {
                     byte_layers.c_str(), byte_parts.c_str(), g.slot_stride, g.byte_stride ? "bytes" : "block padded", byte_reason.c_str());
                 for (int32_t il : g.layers) {
                     const expert_store_entry * e = store.find(il);
-                    if (e->record_size != g.record_size || memcmp(e->sizes, e0->sizes, sizeof(e->sizes)) != 0 || memcmp(e->types, e0->types, sizeof(e->types)) != 0) {
+                    GGML_ASSERT(e != nullptr);
+                    bool layer_dims_mismatch = false;
+                    if (store.is_k3lnk) {
+                        if (e->hidden_cols != e0->hidden_cols || e->ffn_rows != e0->ffn_rows) {
+                            layer_dims_mismatch = true;
+                        } else {
+                            const auto layer_experts = llama_moe_cache_layer_experts(model.layers[il]);
+                            if (layer_experts.size() != g.ref.size()) {
+                                layer_dims_mismatch = true;
+                            } else {
+                                for (size_t ip = 0; ip < layer_experts.size(); ++ip) {
+                                    const size_t sp = ip + p0;
+                                    const int64_t exp_ne0 = sp == 2 ? (int64_t) e->ffn_rows    : (int64_t) e->hidden_cols;
+                                    const int64_t exp_ne1 = sp == 2 ? (int64_t) e->hidden_cols : (int64_t) e->ffn_rows;
+                                    if (layer_experts[ip]->ne[0] != exp_ne0 ||
+                                        layer_experts[ip]->ne[1] != exp_ne1 ||
+                                        layer_experts[ip]->ne[2] != (int64_t) store.n_expert ||
+                                        layer_experts[ip]->ne[3] != 1) {
+                                        layer_dims_mismatch = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (e->record_size != g.record_size || memcmp(e->sizes, e0->sizes, sizeof(e->sizes)) != 0 ||
+                        memcmp(e->types, e0->types, sizeof(e->types)) != 0 || layer_dims_mismatch) {
                         throw std::runtime_error(format("expert store: layer %d has a different record layout than layer %d of its group", il, g.layers[0]));
                     }
                 }
