@@ -14,7 +14,7 @@
 #include <string.h>
 
 #ifndef KT_FN
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__MUSACC__) || defined(GGML_USE_MUSA)
 #define KT_FN __host__ __device__ static __inline__
 #else
 #define KT_FN static inline

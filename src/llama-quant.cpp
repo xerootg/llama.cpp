@@ -232,6 +232,7 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     float * f32_output,
     std::vector<std::thread> & workers,
     const size_t nelements,
+    const int64_t n_per_row,
     const int nthread
 ) {
     const ggml_type_traits * qtype = ggml_get_type_traits(type);
@@ -241,6 +242,36 @@ static void llama_tensor_dequantize_impl(ggml_type type,
         }
     } else if (type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
         throw std::runtime_error(format("cannot dequantize/convert tensor type %s", ggml_type_name(type)));
+    }
+
+    if (qtype->row_meta_size > 0) {
+        GGML_ASSERT(n_per_row > 0 && nelements % (size_t) n_per_row == 0);
+        const size_t nrows = nelements / (size_t) n_per_row;
+        const size_t row_bytes = ggml_row_size(type, n_per_row);
+        if (nthread < 2 || nrows < 2) {
+            for (size_t r = 0; r < nrows; ++r) {
+                qtype->to_float((const uint8_t *) data + r * row_bytes, f32_output + r * (size_t) n_per_row, n_per_row);
+            }
+            return;
+        }
+        const int nthread_use = (int) std::min<size_t>((size_t) nthread, nrows);
+        const size_t rows_per_thread = nrows / nthread_use;
+        const size_t spare_rows = nrows - rows_per_thread * nthread_use;
+        size_t in_buff_offs = 0;
+        size_t out_buff_offs = 0;
+        for (int tnum = 0; tnum < nthread_use; ++tnum) {
+            const size_t thr_rows = rows_per_thread + (tnum == nthread_use - 1 ? spare_rows : 0);
+            workers.emplace_back([qtype, n_per_row, row_bytes](const uint8_t * inbuf, float * outbuf, size_t n_r) {
+                for (size_t r = 0; r < n_r; ++r) {
+                    qtype->to_float(inbuf + r * row_bytes, outbuf + r * (size_t) n_per_row, n_per_row);
+                }
+            }, (const uint8_t *) data + in_buff_offs, f32_output + out_buff_offs, thr_rows);
+            in_buff_offs += thr_rows * row_bytes;
+            out_buff_offs += thr_rows * (size_t) n_per_row;
+        }
+        for (auto & w : workers) { w.join(); }
+        workers.clear();
+        return;
     }
 
     if (nthread < 2) {
@@ -3726,7 +3757,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                         if (f32_conv_buf.size() < (size_t) nelements_cur) {
                             f32_conv_buf.resize(nelements_cur);
                         }
-                        llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
+                        llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, n_per_row, nthread);
                         f32_data = (const float *) f32_conv_buf.data();
                     }
 

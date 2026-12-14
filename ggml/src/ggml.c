@@ -1351,7 +1351,10 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         }
     }
     else {
-        nbytes = type_traits[tensor->type].row_meta_size + tensor->ne[0]*tensor->nb[0]/blck_size;
+        nbytes = type_traits[tensor->type].row_meta_size +
+            ((size_t)tensor->ne[0] % blck_size == 0
+                ? ((size_t)tensor->ne[0] / blck_size) * tensor->nb[0]
+                : (size_t)tensor->ne[0] * tensor->nb[0] / blck_size);
         for (int i = 1; i < GGML_MAX_DIMS; ++i) {
             nbytes += (tensor->ne[i] - 1)*tensor->nb[i];
         }
@@ -1379,11 +1382,12 @@ size_t ggml_type_size(enum ggml_type type) {
 size_t ggml_row_size(enum ggml_type type, int64_t ne) {
     assert(type >= 0);
     assert(type < GGML_TYPE_COUNT);
-    assert(ne % ggml_blck_size(type) == 0);
+    const int64_t blck_size = ggml_blck_size(type);
+    assert(ne % blck_size == 0);
     if (ne == 0) {
         return 0;
     }
-    return type_traits[type].row_meta_size + ggml_type_size(type)*ne/ggml_blck_size(type);
+    return type_traits[type].row_meta_size + ((size_t)(ne / blck_size))*ggml_type_size(type);
 }
 
 const char * ggml_type_name(enum ggml_type type) {
@@ -1911,6 +1915,14 @@ static struct ggml_tensor * ggml_new_tensor_impl(
     // a view stays inside its source, over the bytes its strides actually reach
     const size_t view_size = ggml_nbytes(result);
     GGML_ASSERT(view_src == NULL || view_size == 0 || view_size + view_offs <= ggml_nbytes(view_src));
+    if (view_src != NULL && view_size > 0 && type_traits[type].row_meta_size > 0) {
+        const size_t row_bytes = ggml_row_size(type, result->ne[0]);
+        GGML_ASSERT(result->nb[1] >= row_bytes);
+        if (type_traits[view_src->type].row_meta_size > 0) {
+            GGML_ASSERT(result->ne[0] == view_src->ne[0]);
+            GGML_ASSERT(!ggml_is_contiguous(view_src) || view_offs % row_bytes == 0);
+        }
+    }
 
     ctx->n_objects++;
 
@@ -4039,6 +4051,7 @@ struct ggml_tensor * ggml_permute(
     GGML_ASSERT(axis1 != axis2);
     GGML_ASSERT(axis1 != axis3);
     GGML_ASSERT(axis2 != axis3);
+    GGML_ASSERT(type_traits[a->type].row_meta_size == 0 || axis0 == 0);
 
     struct ggml_tensor * result = ggml_view_tensor(ctx, a);
     ggml_format_name(result, "%s (permuted)", a->name);
@@ -4080,6 +4093,7 @@ struct ggml_tensor * ggml_permute(
 struct ggml_tensor * ggml_transpose(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
+    GGML_ASSERT(type_traits[a->type].row_meta_size == 0);
     struct ggml_tensor * result = ggml_view_tensor(ctx, a);
     ggml_format_name(result, "%s (transposed)", a->name);
 

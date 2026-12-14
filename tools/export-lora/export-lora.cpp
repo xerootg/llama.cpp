@@ -323,7 +323,15 @@ struct lora_merge_ctx {
             auto nels = ggml_nelements(inp_base);
             const auto * qtype = ggml_get_type_traits(base->type);
             std::vector<uint8_t> dequant_buf(nels * sizeof(float));
-            qtype->to_float(read_buf.data(), (float *)dequant_buf.data(), nels);
+            if (qtype->row_meta_size > 0) {
+                const int64_t nrows = ggml_nrows(base);
+                const size_t row_bytes = ggml_row_size(base->type, base->ne[0]);
+                for (int64_t r = 0; r < nrows; ++r) {
+                    qtype->to_float(read_buf.data() + (size_t) r * row_bytes, (float *) dequant_buf.data() + (size_t) r * base->ne[0], base->ne[0]);
+                }
+            } else {
+                qtype->to_float(read_buf.data(), (float *)dequant_buf.data(), nels);
+            }
             ggml_backend_tensor_set(inp_base, dequant_buf.data(), 0, dequant_buf.size());
         } else {
             ggml_backend_tensor_set(inp_base, read_buf.data(), 0, ggml_nbytes(inp_base));

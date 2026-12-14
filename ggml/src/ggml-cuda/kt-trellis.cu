@@ -146,6 +146,7 @@ __device__ static float kt_dot_row_4warp(int ty, const uint8_t * row, int ncols,
             tmp = kt_add_dev(tmp, smem[w - 1][threadIdx.x]);
         }
     }
+    __syncthreads();
     for (int off = 16; off > 0; off >>= 1) {
         const float peer = ggml_cuda_shfl_xor(tmp, off, 32);
         tmp = kt_add_dev(tmp, peer);

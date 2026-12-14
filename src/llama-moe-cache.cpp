@@ -664,8 +664,13 @@ struct expert_store {
                 close(hfd);
                 return false;
             }
+            if (total_file_bytes < 192ULL) {
+                err = "invalid .k3lnk dimensions or file length";
+                close(hfd);
+                return false;
+            }
             const uint64_t total_records_u64 = (uint64_t) n_layers * (uint64_t) n_expert;
-            if (total_records_u64 > SIZE_MAX / 48) {
+            if (total_records_u64 > SIZE_MAX / 80) {
                 err = ".k3lnk resident count overflow";
                 close(hfd);
                 return false;
@@ -676,6 +681,14 @@ struct expert_store {
             const size_t residents_bytes = total_records * 32;
             const size_t digests_bytes   = total_records * 48;
             const uint64_t layers_off    = 192ULL;
+            if ((uint64_t) layers_bytes > total_file_bytes - layers_off ||
+                (uint64_t) workers_bytes > total_file_bytes - layers_off - (uint64_t) layers_bytes ||
+                (uint64_t) residents_bytes > total_file_bytes - layers_off - (uint64_t) layers_bytes - (uint64_t) workers_bytes ||
+                (uint64_t) digests_bytes > total_file_bytes - layers_off - (uint64_t) layers_bytes - (uint64_t) workers_bytes - (uint64_t) residents_bytes) {
+                err = ".k3lnk metadata exceeds file or overlaps arenas";
+                close(hfd);
+                return false;
+            }
             const uint64_t workers_off   = layers_off + layers_bytes;
             const uint64_t residents_off = workers_off + workers_bytes;
             const uint64_t digests_off   = residents_off + residents_bytes;
@@ -4160,6 +4173,10 @@ struct llama_moe_cache::impl {
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
+        if (use_store && store.n_expert != model.hparams.n_expert) {
+            throw std::runtime_error(format("expert store: expert count mismatch (store has %u, model has %u)",
+                store.n_expert, model.hparams.n_expert));
+        }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         for (size_t il = 0; il < model.layers.size(); ++il) {
@@ -4219,9 +4236,10 @@ struct llama_moe_cache::impl {
                 GGML_ASSERT(p0 == 0 || (p0 == 1 && e0->sizes[0] == 0));
                 for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                     const size_t sp = ip + p0;
-                    if (e0->sizes[sp] != g.ref[ip]->nb[2] || e0->types[sp] != (int32_t) g.ref[ip]->type) {
-                        throw std::runtime_error(format("expert store: layer %d tensor %s does not match its record (%zu vs %zu bytes per expert, type %d vs %d)",
-                            g.layers[0], g.ref[ip]->name, (size_t) g.ref[ip]->nb[2], e0->sizes[sp], (int) g.ref[ip]->type, e0->types[sp]));
+                    if (g.ref[ip]->ne[2] != (int64_t) store.n_expert ||
+                        e0->sizes[sp] != g.ref[ip]->nb[2] || e0->types[sp] != (int32_t) g.ref[ip]->type) {
+                        throw std::runtime_error(format("expert store: layer %d tensor %s does not match its record (%" PRId64 " vs %u experts, %zu vs %zu bytes per expert, type %d vs %d)",
+                            g.layers[0], g.ref[ip]->name, g.ref[ip]->ne[2], store.n_expert, (size_t) g.ref[ip]->nb[2], e0->sizes[sp], (int) g.ref[ip]->type, e0->types[sp]));
                     }
                     g.part_off.push_back(off);
                     off += e0->sizes[sp];

@@ -380,6 +380,56 @@ static void test_gguf_wire_roundtrip(const std::filesystem::path & dir) {
         GGML_ASSERT(memcmp(t3->data, w3.data(), w3.size()) == 0);
         GGML_ASSERT(memcmp(t4->data, w4.data(), w4.size()) == 0);
     }
+
+    if constexpr (sizeof(size_t) >= 8) {
+        auto write_raw_1tensor_gguf = [](const std::string & out_path, uint32_t wire_type, uint64_t ne0, uint64_t ne1) {
+            std::vector<uint8_t> raw;
+            auto push_bytes = [&](const void * p, size_t n) {
+                const auto * b = (const uint8_t *) p;
+                raw.insert(raw.end(), b, b + n);
+            };
+            auto push_u32 = [&](uint32_t v) { uint8_t b[4]; put_u32_le(b, v); push_bytes(b, 4); };
+            auto push_u64 = [&](uint64_t v) { uint8_t b[8]; put_u64_le(b, v); push_bytes(b, 8); };
+            push_bytes("GGUF", 4);
+            push_u32(3); // version
+            push_u64(1); // n_tensors
+            push_u64(0); // n_kv
+            push_u64(8); // name len
+            push_bytes("bad.tens", 8);
+            push_u32(2); // n_dims
+            push_u64(ne0);
+            push_u64(ne1);
+            push_u32(wire_type);
+            push_u64(0); // offset
+            while (raw.size() % 32 != 0) {
+                raw.push_back(0);
+            }
+            std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
+            GGML_ASSERT(f.good());
+            f.write((const char *) raw.data(), (std::streamsize) raw.size());
+            GGML_ASSERT(f.good());
+        };
+
+        // Row size overflow check must reject > SIZE_MAX rows before any size_t multiplication can wrap.
+        const std::string ovf_f32 = (dir / "overflow_f32.gguf").string();
+        write_raw_1tensor_gguf(ovf_f32, 0 /* GGML_TYPE_F32 */, (1ULL << 62), 1);
+        gguf_context_ptr g_ovf(gguf_init_from_file(ovf_f32.c_str(), {true, nullptr}));
+        GGML_ASSERT(g_ovf == nullptr);
+
+        // Q4_K (type_size=144, blck_size=256) with ne[0]=2^60 previously wrapped 144*2^60 to 0 in ggml_row_size.
+        const std::string nowrap_q4k = (dir / "nowrap_q4k.gguf").string();
+        write_raw_1tensor_gguf(nowrap_q4k, 12 /* GGML_TYPE_Q4_K */, (1ULL << 60), 2);
+        gguf_context_ptr g_q4k(gguf_init_from_file(nowrap_q4k.c_str(), {true, nullptr}));
+        GGML_ASSERT(g_q4k != nullptr);
+        GGML_ASSERT(gguf_get_tensor_size(g_q4k.get(), 0) == (size_t) 2 * (((size_t) 1 << 60) / 256) * 144);
+
+        // IQ3_KT (wire=154, type_size=100, blck_size=256, row_meta=4) with ne[0]=2^62 previously wrapped 100*2^62 to 0.
+        const std::string nowrap_iq3 = (dir / "nowrap_iq3_kt.gguf").string();
+        write_raw_1tensor_gguf(nowrap_iq3, 154 /* GGML_TYPE_IQ3_KT */, (1ULL << 62), 1);
+        gguf_context_ptr g_iq3(gguf_init_from_file(nowrap_iq3.c_str(), {true, nullptr}));
+        GGML_ASSERT(g_iq3 != nullptr);
+        GGML_ASSERT(gguf_get_tensor_size(g_iq3.get(), 0) == (size_t) 4 + (((size_t) 1 << 62) / 256) * 100);
+    }
 }
 
 static std::vector<float> make_exact_q8k_activations(int ncols, int nrows, uint32_t seed) {
@@ -535,7 +585,7 @@ static void run_cpu_op_check(ggml_backend_t cpu, ggml_type gtype, int wire_ty) {
 
 static void test_cpu_ops() {
     printf("[3/5] Checking CPU SIMD/portable vector dot, GET_ROWS, CPY/DUP, OUT_PROD...\n");
-    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     GGML_ASSERT(cpu != nullptr);
     run_cpu_op_check(cpu, GGML_TYPE_IQ3_KT, KT_IQ3);
     run_cpu_op_check(cpu, GGML_TYPE_IQ4_KT, KT_IQ4);
@@ -548,6 +598,7 @@ struct K3LnkBuildOpts {
     int corrupt_layer = -1;
     int corrupt_expert = -1;
     bool corrupt_anchor = false;
+    uint32_t store_n_expert = 0;
 };
 
 static std::vector<uint8_t> hash_kt_matrix_meta(int wire_ty, const uint8_t * data, uint32_t ncols, uint32_t nrows,
@@ -611,11 +662,13 @@ static void create_minimal_moe_gguf_and_k3lnk(
     }
 
     // Rewrite with KT expert matrices if requested and compute expert payload bytes for .k3lnk.
+    const uint32_t eff_n_expert = opts.store_n_expert != 0 ? opts.store_n_expert : n_expert;
+    const uint32_t max_experts  = std::max(n_expert, eff_n_expert);
     std::vector<std::vector<uint8_t>> kt_gate(n_layer), kt_up(n_layer), kt_down(n_layer);
     for (uint32_t l = 0; l < n_layer; ++l) {
-        kt_gate[l] = make_synthetic_kt_matrix(KT_IQ3, (int) n_embd, (int) (n_ff * n_expert), 7000 + l * 10 + 0);
-        kt_up[l]   = make_synthetic_kt_matrix(KT_IQ3, (int) n_embd, (int) (n_ff * n_expert), 7000 + l * 10 + 1);
-        kt_down[l] = make_synthetic_kt_matrix(KT_IQ4, (int) n_ff,   (int) (n_embd * n_expert), 7000 + l * 10 + 2);
+        kt_gate[l] = make_synthetic_kt_matrix(KT_IQ3, (int) n_embd, (int) (n_ff * max_experts), 7000 + l * 10 + 0);
+        kt_up[l]   = make_synthetic_kt_matrix(KT_IQ3, (int) n_embd, (int) (n_ff * max_experts), 7000 + l * 10 + 1);
+        kt_down[l] = make_synthetic_kt_matrix(KT_IQ4, (int) n_ff,   (int) (n_embd * max_experts), 7000 + l * 10 + 2);
     }
 
     if (!std::filesystem::exists(gguf_path)) {
@@ -668,7 +721,7 @@ static void create_minimal_moe_gguf_and_k3lnk(
     const size_t d_bytes = kt_row_bytes(KT_IQ4, n_ff) * n_embd;
     const size_t rec_len = g_bytes + u_bytes + d_bytes;
 
-    const size_t total_records = (size_t) n_layer * n_expert;
+    const size_t total_records = (size_t) n_layer * eff_n_expert;
     const size_t meta_bytes = 192 + (size_t) n_layer * 80 + total_records * (32 + 48);
     const uint64_t dev_off  = align_up_u64(meta_bytes, 64);
 
@@ -677,8 +730,8 @@ static void create_minimal_moe_gguf_and_k3lnk(
     std::vector<uint8_t>  rec_tiers(total_records, 0);
     uint64_t dev_sz = 0, host_sz = 0, nvme_sz = 0;
     for (size_t flat = 0; flat < total_records; ++flat) {
-        const uint32_t ex = (uint32_t) (flat % n_expert);
-        rec_tiers[flat] = (ex == 0 || ex == 2) ? 0 : (ex == 1 ? 1 : 3);
+        const uint32_t ex = (uint32_t) (flat % eff_n_expert);
+        rec_tiers[flat] = (ex != 1 && ex != 3) ? 0 : (ex == 1 ? 1 : 3);
         if (rec_tiers[flat] == 0) dev_sz += rec_len;
         else if (rec_tiers[flat] == 1) host_sz += rec_len;
         else nvme_sz += rec_len;
@@ -700,7 +753,7 @@ static void create_minimal_moe_gguf_and_k3lnk(
     put_u64_le(lnk.data() + 8, 0x123456789abcdef0ULL); // seed in link_key[0..8]
     memcpy(lnk.data() + 72, "llama", 5);
     put_u32_le(lnk.data() + 104, n_layer);
-    put_u32_le(lnk.data() + 108, n_expert);
+    put_u32_le(lnk.data() + 108, eff_n_expert);
     put_u32_le(lnk.data() + 112, 0); // n_workers
     lnk[116] = opts.kernel_layout;
     lnk[117] = 0;
@@ -731,8 +784,8 @@ static void create_minimal_moe_gguf_and_k3lnk(
     uint8_t * rp = lp;
     uint8_t * dp = lp + total_records * 32;
     for (uint32_t l = 0; l < n_layer; ++l) {
-        for (uint32_t ex = 0; ex < n_expert; ++ex) {
-            const size_t flat = (size_t) l * n_expert + ex;
+        for (uint32_t ex = 0; ex < eff_n_expert; ++ex) {
+            const size_t flat = (size_t) l * eff_n_expert + ex;
             uint8_t * r_entry = rp + flat * 32;
             put_u16_le(r_entry + 0, (uint16_t) l);
             put_u16_le(r_entry + 2, (uint16_t) ex);
@@ -779,6 +832,7 @@ static void create_minimal_moe_gguf_and_k3lnk(
     GGML_ASSERT(out.good());
 }
 
+#if defined(__linux__)
 static void verify_k3lnk_model_loads_and_decodes(const std::string & gguf_path, const std::string & k3lnk_path, bool full_verify) {
     set_env_var("LLAMA_EXPERT_STORE", k3lnk_path.c_str());
     if (full_verify) {
@@ -815,6 +869,7 @@ static void verify_k3lnk_model_loads_and_decodes(const std::string & gguf_path, 
     unset_env_var("LLAMA_EXPERT_STORE_VERIFY");
     unset_env_var("LLAMA_EXPERT_STORE");
 }
+#endif
 
 static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
     printf("[4/5] Checking --k3lnk/--verify-store CLI parsing and .k3lnk verification/preload/decode...\n");
@@ -841,16 +896,35 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
 
     const std::string gguf_path  = (dir / "kt_moe.gguf").string();
     const std::string valid_lnk  = (dir / "valid.k3lnk").string();
+    create_minimal_moe_gguf_and_k3lnk(dir, gguf_path, valid_lnk, {});
+
+    auto make_patched_copy = [&](const std::string & src, const std::string & dst, auto patch_fn) {
+        std::ifstream in(src, std::ios::binary | std::ios::ate);
+        GGML_ASSERT(in.good());
+        const size_t sz = (size_t) in.tellg();
+        in.seekg(0);
+        std::vector<uint8_t> buf(sz);
+        in.read((char *) buf.data(), (std::streamsize) sz);
+        GGML_ASSERT(in.good());
+        patch_fn(buf);
+        std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+        GGML_ASSERT(out.good());
+        out.write((const char *) buf.data(), (std::streamsize) sz);
+        GGML_ASSERT(out.good());
+    };
+
+#if defined(__linux__)
     const std::string corr_anc   = (dir / "corrupt_anchor.k3lnk").string();
     const std::string corr_non   = (dir / "corrupt_nonanchor.k3lnk").string();
     const std::string bad_kern   = (dir / "noncanon_kernel.k3lnk").string();
     const std::string bad_res    = (dir / "noncanon_res.k3lnk").string();
+    const std::string bad_nexp   = (dir / "bad_nexp.k3lnk").string();
 
-    create_minimal_moe_gguf_and_k3lnk(dir, gguf_path, valid_lnk, {});
     create_minimal_moe_gguf_and_k3lnk(dir, gguf_path, corr_anc, {0, 0, 0, 0, true});
     create_minimal_moe_gguf_and_k3lnk(dir, gguf_path, corr_non, {0, 0, 0, 0, false});
     create_minimal_moe_gguf_and_k3lnk(dir, gguf_path, bad_kern, {1, 0, -1, -1, false});
     create_minimal_moe_gguf_and_k3lnk(dir, gguf_path, bad_res,  {0, 1, -1, -1, false});
+    create_minimal_moe_gguf_and_k3lnk(dir, gguf_path, bad_nexp, {0, 0, -1, -1, false, 5});
 
     // Valid load: spot-check + warm preload + llama_decode, then full sweep + decode.
     verify_k3lnk_model_loads_and_decodes(gguf_path, valid_lnk, false);
@@ -877,27 +951,14 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
         GGML_ASSERT(rejected);
     };
 
-    // Anchor corruption fails spot check; non-anchor corruption fails full sweep; non-canonical layout & bad geometry rejected.
+    // Anchor corruption fails spot check; non-anchor corruption fails full sweep; non-canonical layout, bad geometry & mismatched n_expert rejected.
     expect_load_fail(corr_anc, false);
     expect_load_fail(corr_non, true);
     expect_load_fail(bad_kern, false);
     expect_load_fail(bad_res, false);
+    expect_load_fail(bad_nexp, false);
 
-    // Reject malformed .k3lnk geometry (zero ffn_rows) and record_size overflow, plus corrupt multi-row GGUF under mmap.
-    auto make_patched_copy = [&](const std::string & src, const std::string & dst, auto patch_fn) {
-        std::ifstream in(src, std::ios::binary | std::ios::ate);
-        GGML_ASSERT(in.good());
-        const size_t sz = (size_t) in.tellg();
-        in.seekg(0);
-        std::vector<uint8_t> buf(sz);
-        in.read((char *) buf.data(), (std::streamsize) sz);
-        GGML_ASSERT(in.good());
-        patch_fn(buf);
-        std::ofstream out(dst, std::ios::binary | std::ios::trunc);
-        GGML_ASSERT(out.good());
-        out.write((const char *) buf.data(), (std::streamsize) sz);
-        GGML_ASSERT(out.good());
-    };
+    // Reject malformed .k3lnk geometry (zero ffn_rows) and record_size overflow.
     const std::string bad_geom = (dir / "bad_geom.k3lnk").string();
     make_patched_copy(valid_lnk, bad_geom, [](std::vector<uint8_t> & buf) {
         put_u32_le(buf.data() + 192 + 20, 0); // layer 0 ffn_rows = 0
@@ -910,6 +971,9 @@ static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
         put_u64_le(buf.data() + 192 + 48, UINT64_MAX); // layer 0 record_size overflow
     });
     expect_load_fail(bad_ovf, false);
+#else
+    printf("  (skipping Linux-only expert_store .k3lnk runtime checks on this platform)\n");
+#endif
 
     const std::string bad_row_gguf = (dir / "bad_row_mmap.gguf").string();
     size_t corrupt_off = 0;
@@ -975,6 +1039,36 @@ static void run_cuda_exact_for_type(ggml_backend_t cuda, ggml_type gtype, int wi
             ref[r] = host_ref_mmvq(wire_ty, w_all.data() + (size_t) r * rb, ncols, y_sub.data(), 4);
         }
         GGML_ASSERT(check_exact_bytes("cuda_mmvq_4w", got.data(), ref.data(), nrows) == 0);
+
+        // 1b. Fused 4-warp Dense MMVQ (gate + up + SWIGLU_CLAMP): exercises kt_dot_row_4warp back-to-back smem barrier.
+        ggml_context_ptr ctxg(ggml_init({ 12 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+        ggml_tensor * wg = ggml_new_tensor_2d(ctxg.get(), gtype, ncols, nrows);
+        ggml_tensor * wu = ggml_new_tensor_2d(ctxg.get(), gtype, ncols, nrows);
+        ggml_tensor * yg = ggml_new_tensor_2d(ctxg.get(), GGML_TYPE_F32, ncols, 1);
+        ggml_tensor * mg = ggml_mul_mat(ctxg.get(), wg, yg);
+        ggml_tensor * mu = ggml_mul_mat(ctxg.get(), wu, yg);
+        ggml_tensor * fg = ggml_swiglu_clamp(ctxg.get(), mg, mu, 7.0f);
+        ggml_backend_buffer_ptr bufg(ggml_backend_alloc_ctx_tensors(ctxg.get(), cuda));
+        const uint8_t * wg_ptr = w_all.data();
+        const uint8_t * wu_ptr = w_all.data() + (size_t) nrows * rb;
+        ggml_backend_tensor_set(wg, wg_ptr, 0, (size_t) nrows * rb);
+        ggml_backend_tensor_set(wu, wu_ptr, 0, (size_t) nrows * rb);
+        ggml_backend_tensor_set(yg, y_f32.data(), 0, y_f32.size() * sizeof(float));
+
+        ggml_cgraph * gfg = ggml_new_graph(ctxg.get());
+        ggml_build_forward_expand(gfg, fg);
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gfg) == GGML_STATUS_SUCCESS);
+
+        std::vector<float> got_glu(nrows);
+        ggml_backend_tensor_get(fg, got_glu.data(), 0, got_glu.size() * sizeof(float));
+        for (int r = 0; r < nrows; ++r) {
+            const float rg = host_ref_mmvq(wire_ty, wg_ptr + (size_t) r * rb, ncols, y_sub.data(), 4);
+            const float ru = host_ref_mmvq(wire_ty, wu_ptr + (size_t) r * rb, ncols, y_sub.data(), 4);
+            const float gv = std::fmin(rg, 7.0f);
+            const float uv = std::fmax(std::fmin(ru, 7.0f), -7.0f);
+            const float exp_val = (gv / (1.0f + std::exp(-gv))) * uv;
+            GGML_ASSERT(std::fabs(got_glu[r] - exp_val) <= 1e-4f * std::max(1.0f, std::fabs(exp_val)));
+        }
     }
 
     // 2. 1-warp MoE MMVQ (ne12 = 3, with invalid -1 slot + SWIGLU_CLAMP fusion / zero_slot)
@@ -1289,10 +1383,15 @@ int main(int argc, char ** argv) {
     }
 
     if (argc == 4 && strcmp(argv[1], "--verify-external-k3lnk") == 0) {
+#if defined(__linux__)
         printf("Verifying external .k3lnk '%s' with GGUF '%s'...\n", argv[2], argv[3]);
         verify_k3lnk_model_loads_and_decodes(argv[3], argv[2], true);
         printf("External .k3lnk verification OK.\n");
         return 0;
+#else
+        fprintf(stderr, "--verify-external-k3lnk is only supported on Linux.\n");
+        return 1;
+#endif
     }
 
     TempDirGuard dir_guard;
