@@ -2405,6 +2405,18 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
  *              otherwise false.
  */
 static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    if (!ggml_op_is_empty(op->op)) {
+        if (op->type == GGML_TYPE_IQ3_KT || op->type == GGML_TYPE_IQ4_KT) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] != nullptr &&
+                (op->src[i]->type == GGML_TYPE_IQ3_KT || op->src[i]->type == GGML_TYPE_IQ4_KT)) {
+                return false;
+            }
+        }
+    }
+
     if (ggml_get_src_scale(op, 0)) {
         return false;
     }

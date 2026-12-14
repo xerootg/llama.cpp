@@ -32,6 +32,9 @@ static void ggml_compute_forward_dup_same_cont(
     if (ggml_get_type_traits(src0->type)->row_meta_size > 0) {
         GGML_ASSERT(src0->ne[0] == dst->ne[0]);
         const size_t row_bytes = ggml_row_size(src0->type, src0->ne[0]);
+        if (row_bytes == 0) {
+            return;
+        }
         const int64_t nr = ggml_nrows(src0);
         const int64_t dr = (nr + nth - 1) / nth;
         const int64_t r0 = dr * ith;
@@ -513,6 +516,9 @@ static void ggml_compute_forward_dup_from_q(
         GGML_ASSERT(nb10 == sizeof(float));
         const bool same_shape = (ne00 == ne10 && ne01 == ne11 && ne02 == ne12 && ne03 == ne13);
         GGML_ASSERT(same_shape || ggml_is_contiguous(dst));
+        if (ne00 == 0) {
+            return;
+        }
         const int ith = params->ith;
         const int nth = params->nth;
         const int64_t nr = ne01 * ne02 * ne03;

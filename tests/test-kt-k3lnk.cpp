@@ -19,10 +19,12 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -400,7 +402,7 @@ static void test_gguf_wire_roundtrip(const std::filesystem::path & dir) {
     }
 
     if constexpr (sizeof(size_t) >= 8) {
-        auto write_raw_1tensor_gguf = [](const std::string & out_path, uint32_t wire_type, uint64_t ne0, uint64_t ne1) {
+        auto write_raw_dims_gguf = [](const std::string & out_path, uint32_t wire_type, std::initializer_list<uint64_t> dims) {
             std::vector<uint8_t> raw;
             auto push_bytes = [&](const void * p, size_t n) {
                 const auto * b = (const uint8_t *) p;
@@ -414,9 +416,10 @@ static void test_gguf_wire_roundtrip(const std::filesystem::path & dir) {
             push_u64(0); // n_kv
             push_u64(8); // name len
             push_bytes("bad.tens", 8);
-            push_u32(2); // n_dims
-            push_u64(ne0);
-            push_u64(ne1);
+            push_u32((uint32_t) dims.size()); // n_dims
+            for (uint64_t d : dims) {
+                push_u64(d);
+            }
             push_u32(wire_type);
             push_u64(0); // offset
             while (raw.size() % 32 != 0) {
@@ -426,6 +429,9 @@ static void test_gguf_wire_roundtrip(const std::filesystem::path & dir) {
             GGML_ASSERT(f.good());
             f.write((const char *) raw.data(), (std::streamsize) raw.size());
             GGML_ASSERT(f.good());
+        };
+        auto write_raw_1tensor_gguf = [&](const std::string & out_path, uint32_t wire_type, uint64_t ne0, uint64_t ne1) {
+            write_raw_dims_gguf(out_path, wire_type, {ne0, ne1});
         };
 
         // Row size overflow check must reject > SIZE_MAX rows before any size_t multiplication can wrap.
@@ -443,10 +449,28 @@ static void test_gguf_wire_roundtrip(const std::filesystem::path & dir) {
 
         // IQ3_KT (wire=154, type_size=100, blck_size=256, row_meta=4) with ne[0]=2^62 previously wrapped 100*2^62 to 0.
         const std::string nowrap_iq3 = (dir / "nowrap_iq3_kt.gguf").string();
-        write_raw_1tensor_gguf(nowrap_iq3, 154 /* GGML_TYPE_IQ3_KT */, (1ULL << 62), 1);
+        write_raw_1tensor_gguf(nowrap_iq3, 154 /* GGML_GGUF_TYPE_IQ3_KT */, (1ULL << 62), 1);
         gguf_context_ptr g_iq3(gguf_init_from_file(nowrap_iq3.c_str(), {true, nullptr}));
         GGML_ASSERT(g_iq3 != nullptr);
         GGML_ASSERT(gguf_get_tensor_size(g_iq3.get(), 0) == (size_t) 4 + (((size_t) 1 << 62) / 256) * 100);
+
+        // Zero-width 4D shape (0, 2^32, 2^32, 0) must not invoke signed int64 overflow in ggml_nrows.
+        const std::pair<const char *, uint32_t> zero_cases[] = {
+            { "zero_width_iq3_kt.gguf", 154 /* GGML_GGUF_TYPE_IQ3_KT */ },
+            { "zero_width_f32.gguf",      0 /* GGML_TYPE_F32 */ },
+        };
+        for (const auto & zc : zero_cases) {
+            const std::string zpath = (dir / zc.first).string();
+            write_raw_dims_gguf(zpath, zc.second, {0ULL, (1ULL << 32), (1ULL << 32), 0ULL});
+            ggml_context * zctx_raw = nullptr;
+            gguf_context_ptr gz(gguf_init_from_file(zpath.c_str(), {true, &zctx_raw}));
+            ggml_context_ptr zctx(zctx_raw);
+            GGML_ASSERT(gz != nullptr && zctx != nullptr);
+            GGML_ASSERT(gguf_get_tensor_size(gz.get(), 0) == 0);
+            ggml_tensor * zt = ggml_get_tensor(zctx.get(), "bad.tens");
+            GGML_ASSERT(zt != nullptr);
+            GGML_ASSERT(ggml_is_contiguously_allocated(zt));
+        }
     }
 }
 

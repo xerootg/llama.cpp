@@ -750,7 +750,6 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
             // check that the size of the tensor in bytes is representable
             const uint64_t nblocks_row = uint64_t(info.t.ne[0] / blck_size);
-            const uint64_t nrows       = uint64_t(ggml_nrows(&info.t));
             if (ok && (type_size == 0 || nblocks_row > (SIZE_MAX - row_meta) / type_size)) {
                 GGML_LOG_ERROR("%s: tensor '%s' with shape (%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") has a row size in bytes > %zu\n",
                     __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], SIZE_MAX);
@@ -758,6 +757,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 break;
             }
             const uint64_t row_bytes = info.t.ne[0] == 0 ? 0 : uint64_t(row_meta) + nblocks_row * uint64_t(type_size);
+            const uint64_t nrows     = row_bytes == 0 ? 0 : uint64_t(ggml_nrows(&info.t));
             if (ok && row_bytes > 0 && nrows > SIZE_MAX / row_bytes) {
                 GGML_LOG_ERROR("%s: tensor '%s' with shape (%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") has a size in bytes > %zu\n",
                     __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], SIZE_MAX);

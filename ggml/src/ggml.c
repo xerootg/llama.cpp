@@ -1586,6 +1586,9 @@ bool ggml_is_contiguously_allocated(const struct ggml_tensor * tensor) {
         if (blck_size <= 0 || tensor->ne[0] % blck_size != 0) {
             return false;
         }
+        if (tensor->ne[0] == 0) {
+            return ggml_nbytes(tensor) == 0;
+        }
         return ggml_nbytes(tensor) == (size_t) ggml_nrows(tensor) * ggml_row_size(tensor->type, tensor->ne[0]);
     }
     return ggml_nbytes(tensor) == ggml_nelements(tensor) * ggml_type_size(tensor->type)/ggml_blck_size(tensor->type);
