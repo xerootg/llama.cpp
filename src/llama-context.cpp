@@ -4156,6 +4156,13 @@ struct llama_io_stream_pieces {
         return tensors.empty();
     }
 
+    // small pieces (e.g. one-cell rows of a transposed V) are many, so the count is bounded too, not only the bytes
+    bool full() const {
+        return tensors.size() >= max_count;
+    }
+
+    static constexpr size_t max_count = 64u << 10;
+
     void clear() {
         tensors.clear();
         offsets.clear();
@@ -4187,7 +4194,7 @@ public:
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         size_written += size;
         while (size > 0) {
-            if (buf_len == buf.size()) {
+            if (buf_len == buf.size() || pieces.full()) {
                 flush();
             }
             const size_t n = std::min(size, buf.size() - buf_len);
@@ -4245,7 +4252,7 @@ public:
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         size_read += size;
         while (size > 0) {
-            if (buf_len == buf.size()) {
+            if (buf_len == buf.size() || pieces.full()) {
                 flush();
             }
             const size_t n = std::min(size, buf.size() - buf_len);

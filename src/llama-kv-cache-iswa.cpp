@@ -272,6 +272,11 @@ void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     }
 }
 
+void llama_kv_cache_iswa::state_clear(llama_seq_id seq_id) {
+    kv_base->state_clear(seq_id);
+    kv_swa ->state_clear(seq_id);
+}
+
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {
     return kv_base.get();
 }

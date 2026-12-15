@@ -90,6 +90,9 @@ public:
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
 
+    // drop the sequence from both caches and zero its cells (undo of a failed state_read)
+    void state_clear(llama_seq_id seq_id);
+
 private:
     const bool unified;
 

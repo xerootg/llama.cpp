@@ -164,7 +164,15 @@ void llama_kv_cache_msa::state_write(llama_io_write_i & io, llama_seq_id seq_id,
 
 void llama_kv_cache_msa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     kv_base->state_read(io, seq_id, flags);
-    kv_idx ->state_read(io, seq_id, flags);
+
+    try {
+        kv_idx->state_read(io, seq_id, flags);
+    } catch (...) {
+        // the base part is already restored - undo it, so that a failed restore leaves nothing behind
+        kv_base->state_clear(seq_id);
+
+        throw;
+    }
 }
 
 llama_kv_cache * llama_kv_cache_msa::get_base() const {

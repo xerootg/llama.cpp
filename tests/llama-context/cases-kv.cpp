@@ -640,6 +640,96 @@ struct case_state_stream : ctx_test {
     }
 };
 
+// a streamed restore that fails on the last bytes must zero all that it wrote, in every part of a composite memory
+// the tensor data is set to NaN, and the free cells stay in the KV view of the next sequence: a cell that is not zeroed gives NaN logits
+struct case_state_stream_failure_nan : ctx_test {
+    const char * name() const override { return "snan"; }
+
+    const char * description() const override {
+        return "a streamed restore of NaN tensor data that fails on the last bytes does not change the logits of another sequence";
+    }
+
+    case_result run(model_run & mr) const override {
+        // unified, so that the cells of seq 0 are in the KV view of seq 1; no flash attention, as it skips the masked cells
+        ctx_opts opts;
+        opts.n_ctx      = 256;
+        opts.n_seq_max  = 2;
+        opts.kv_unified = 1;
+        opts.fa         = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+        auto ctx = mr.ctx(opts);
+        if (!ctx) {
+            return case_result::fail();
+        }
+
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        if (mem == nullptr) {
+            TLOG_INF("no memory to test\n");
+            return case_result::pass();
+        }
+
+        const size_t n = std::min<size_t>(16, mr.tokens.size() / 2);
+        CTX_REQUIRE(n >= 2, "the prompt is too short");
+
+        const llama_tokens tokens_a(mr.tokens.begin(),     mr.tokens.begin() + n);
+        const llama_tokens tokens_b(mr.tokens.begin() + n, mr.tokens.begin() + 2*n);
+        const llama_tokens tokens_verify(mr.tokens.begin(), mr.tokens.begin() + n/2);
+
+        llama_memory_clear(mem, true);
+
+        std::vector<float> baseline;
+        if (!decode_tokens(ctx.get(), tokens_verify, 1) || !get_current_logits(ctx.get(), baseline)) {
+            return case_result::fail();
+        }
+
+        // the same positions with other tokens: the bytes that differ are tensor data
+        std::vector<uint8_t> state_a;
+        std::vector<uint8_t> state_b;
+
+        llama_memory_clear(mem, true);
+        if (!decode_tokens(ctx.get(), tokens_a, 0) || !get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_a)) {
+            return case_result::fail();
+        }
+
+        llama_memory_clear(mem, true);
+        if (!decode_tokens(ctx.get(), tokens_b, 0) || !get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_b)) {
+            return case_result::fail();
+        }
+
+        llama_memory_clear(mem, true);
+
+        if (state_a.size() != state_b.size()) {
+            TLOG_INF("the state size depends on the tokens, skip\n");
+            return case_result::pass();
+        }
+
+        size_t n_nan = 0;
+        for (size_t i = 0; i < state_a.size(); ++i) {
+            if (state_a[i] != state_b[i]) {
+                state_a[i] = 0xff;
+                n_nan++;
+            }
+        }
+        CTX_REQUIRE(n_nan > 0, "the states of different tokens are equal");
+
+        stream_reader rd { state_a, 0, true };
+        CTX_REQUIRE(llama_state_seq_set_data_stream(ctx.get(), stream_read, &rd, STREAM_BUF_SIZE, 0, LLAMA_STATE_SEQ_FLAGS_NONE) == 0,
+                "a read that fails on the last bytes did not fail the restore");
+        CTX_REQUIRE(llama_memory_seq_pos_max(mem, 0) == -1, "the sequence is not empty after a failed streamed restore");
+
+        std::vector<float> logits;
+        if (!decode_tokens(ctx.get(), tokens_verify, 1) || !get_current_logits(ctx.get(), logits)) {
+            return case_result::fail();
+        }
+
+        const logits_diff diff = compare_logits(baseline.data(), logits.data(), logits.size());
+        CTX_REQUIRE(diff.n_nan == 0 && diff.diff_max <= 1e-6f,
+                "the logits changed after a failed streamed restore (max diff = " + std::to_string(diff.diff_max) + ", nan = " + std::to_string(diff.n_nan) + ")");
+
+        return case_result::pass();
+    }
+};
+
 // a KV state saved with attention rotation enabled must restore only into a context with the
 // same setting
 // note: rotation is only active for quantized KV caches with a head size that is a multiple of
@@ -969,6 +1059,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_stream>());
+    cases.push_back(std::make_unique<case_state_stream_failure_nan>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());

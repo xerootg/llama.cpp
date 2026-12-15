@@ -72,6 +72,9 @@ public:
     llama_kv_cache * get_mla() const;
     llama_kv_cache * get_lid() const;
 
+    // drop the sequence from both caches and zero its cells (undo of a failed state_read)
+    void state_clear(llama_seq_id seq_id);
+
 private:
     // we keep indexer KV cache hparams instance here as llama_kv_cache stores only reference to it
     llama_hparams hparams_lid;
