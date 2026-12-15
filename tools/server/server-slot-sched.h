@@ -98,13 +98,13 @@ struct server_prompt_cache_disk {
         uint64_t      seq  = 0; // insertion order, from the file name
     };
 
-    server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, const std::string & key, bool has_mtmd);
+    server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, size_t queue_max, const std::string & key, bool has_mtmd);
     ~server_prompt_cache_disk();
 
     // read the dir, delete the files that cannot be used; returns the number of entries
     size_t index();
 
-    // write on the writer thread; blocks when the queue is full
+    // write on the writer thread, or on the calling thread if queue_max == 0; blocks when the queue is full
     void spill(server_prompt_cache_state && state);
 
     // write on the calling thread, after the queued writes are done; returns false if not written
@@ -129,6 +129,7 @@ struct server_prompt_cache_disk {
     const std::string dir;
     const size_t      limit_size;   // in bytes, 0 = no limit
     const double      min_free_pct; // keep this part of the file system free
+    const size_t      queue_max;    // entries that wait for the writer
     const std::string key;
     const bool        has_mtmd;
 
@@ -165,6 +166,9 @@ struct server_prompt_cache {
     // nullptr if disabled
     std::unique_ptr<server_prompt_cache_disk> disk;
 
+    // no RAM tier: every saved entry goes to the disk tier, a disk hit is freed after the restore
+    bool ram_off = false;
+
     // in bytes, 0 = no limit
     size_t limit_size = 0;
 
@@ -193,9 +197,16 @@ struct server_prompt_cache {
     // write all entries to the disk tier, on the calling thread
     void flush_to_disk();
 
+    // call after the state of the last alloc() is filled: an entry that does not fit in RAM goes to the disk tier
+    void on_saved();
+
 private:
     // remove the oldest entry, move it to the disk tier if there is one
     void evict_front();
+
+    bool is_over_ram(size_t size) const {
+        return ram_off || (limit_size > 0 && size > limit_size);
+    }
 };
 
 // what the scheduler needs to know about a slot

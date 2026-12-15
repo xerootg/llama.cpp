@@ -575,6 +575,8 @@ struct server_slot {
             return false;
         }
 
+        prompt_cache.on_saved();
+
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         return true;
@@ -1851,13 +1853,25 @@ private:
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
+        bool cache_forced_off = false;
         if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.cache_ram_explicit) {
             SRV_INF("%s", "decision model: prompt cache disabled by default, use `--cache-ram N` to enable it\n");
             params_base.cache_ram_mib    = 0;
             params_base.cache_idle_slots = false;
+            cache_forced_off = true;
         }
 
-        if (params_base.cache_ram_mib != 0) {
+        const char * env_disk = getenv("LLAMA_PROMPT_CACHE_DISK");
+        const bool disk_only = params_base.cache_ram_mib == 0 && !cache_forced_off && env_disk != nullptr && env_disk[0] != '\0';
+
+        if (disk_only) {
+            SRV_INF("%s", "prompt cache: RAM tier disabled (--cache-ram 0), disk tier only\n");
+
+            prompt_cache = std::make_unique<server_prompt_cache>(0, n_ctx);
+            prompt_cache->ram_off = true;
+
+            init_prompt_cache_disk();
+        } else if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
@@ -1920,7 +1934,7 @@ private:
         metrics.init();
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
+            if (!prompt_cache) {
                 SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
@@ -2089,6 +2103,7 @@ private:
 
     // env LLAMA_PROMPT_CACHE_DISK=<dir> enables the disk tier of the prompt cache
     // LLAMA_PROMPT_CACHE_DISK_MIB=<cap>, LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT=<part of the file system to keep free>
+    // LLAMA_PROMPT_CACHE_DISK_QUEUE=<entries that wait for the writer, 0 = write on the caller>
     void init_prompt_cache_disk() {
         const char * dir = getenv("LLAMA_PROMPT_CACHE_DISK");
         if (dir == nullptr || dir[0] == '\0' || !prompt_cache) {
@@ -2100,6 +2115,9 @@ private:
 
         const char * env_pct = getenv("LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT");
         const double min_free_pct = env_pct ? std::clamp(atof(env_pct), 0.0, 100.0) : 20.0;
+
+        const char * env_queue = getenv("LLAMA_PROMPT_CACHE_DISK_QUEUE");
+        const size_t queue_max = env_queue ? (size_t) std::max(0, atoi(env_queue)) : 2;
 
         // a state blob can only be restored into the same model and slot layout
         std::string key;
@@ -2115,12 +2133,12 @@ private:
                     slots.empty() ? 0 : slots[0].n_ctx, ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v), mctx != nullptr);
         }
 
-        prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(dir, (size_t) cap_mib * 1024ull * 1024ull, min_free_pct, key, mctx != nullptr);
+        prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(dir, (size_t) cap_mib * 1024ull * 1024ull, min_free_pct, queue_max, key, mctx != nullptr);
 
         const size_t n = prompt_cache->disk->index();
 
-        SRV_INF("prompt cache disk: dir = %s, cap = %lld MiB, min free = %.0f%%, %zu entries indexed (%.3f GiB)\n",
-                dir, cap_mib, min_free_pct, n, prompt_cache->disk->size() / (1024.0 * 1024.0 * 1024.0));
+        SRV_INF("prompt cache disk: dir = %s, cap = %lld MiB, min free = %.0f%%, queue = %zu, %zu entries indexed (%.3f GiB)\n",
+                dir, cap_mib, min_free_pct, queue_max, n, prompt_cache->disk->size() / (1024.0 * 1024.0 * 1024.0));
     }
 
     // save the idle slots to the prompt cache, then write the whole cache to disk

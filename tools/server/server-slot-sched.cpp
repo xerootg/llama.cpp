@@ -4,6 +4,8 @@
 #include "llama.h"
 #include "log.h"
 
+#include "hash/xxhash/xxhash.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
@@ -115,8 +117,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
+    // on_saved() moves it to the disk tier
+    const bool to_disk = disk && is_over_ram(state_size_new);
+
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
+    if (!to_disk && limit_size > 0 && state_size_new > limit_size) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return nullptr;
@@ -135,7 +140,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    if (limit_size > 0) {
+    if (limit_size > 0 && !to_disk) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
@@ -263,6 +268,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, disk_seq);
 
+    // keep one large buffer at a time: wait for the queued writes first
+    if (disk_seq != 0 && ram_off) {
+        disk->drain();
+    }
+
     // a bad disk entry is deleted by take(), then look again
     while (disk_seq != 0) {
         server_prompt_cache_state state;
@@ -328,6 +338,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 }
 
 void server_prompt_cache::update() {
+    while (ram_off && !states.empty()) {
+        evict_front();
+    }
+
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
@@ -372,6 +386,20 @@ void server_prompt_cache::evict_front() {
     states.pop_front();
 }
 
+void server_prompt_cache::on_saved() {
+    if (!disk || states.empty() || !is_over_ram(states.back().size())) {
+        return;
+    }
+
+    if (states.back().prompt.lora.empty()) {
+        disk->spill(std::move(states.back()));
+    } else {
+        SRV_TRC("%s", " - prompt cache entry has lora, not spilled to disk\n");
+    }
+
+    states.pop_back();
+}
+
 void server_prompt_cache::flush_to_disk() {
     if (!disk) {
         return;
@@ -396,7 +424,7 @@ namespace {
 
 constexpr uint32_t PCD_MAGIC     = 0x4443504c; // "LPCD"
 constexpr uint32_t PCD_MAGIC_END = 0x444e4550; // "PEND"
-constexpr uint32_t PCD_VERSION   = 2;
+constexpr uint32_t PCD_VERSION   = 3;
 
 // the file is written and read in blocks of PCD_ALIGN, the end is padded with zeros
 constexpr size_t PCD_ALIGN     = 4096;
@@ -414,6 +442,9 @@ struct pcd_ckpt_meta {
     uint64_t  size_tgt;
     uint64_t  size_dft;
     uint64_t  size_spec;
+    uint64_t  hash_tgt;
+    uint64_t  hash_dft;
+    uint64_t  hash_spec;
 };
 
 // what is in front of the state blobs
@@ -422,6 +453,8 @@ struct pcd_header {
     std::vector<llama_token>   tokens; // server_tokens::serialize()
     uint64_t                   size_main = 0;
     uint64_t                   size_drft = 0;
+    uint64_t                   hash_main = 0; // XXH3-64 of each blob
+    uint64_t                   hash_drft = 0;
     std::vector<pcd_ckpt_meta> ckpts;
 
     // the file size that the header asks for, with the padding
@@ -446,6 +479,8 @@ struct pcd_file {
     size_t    buf_pos = 0;     // read: next byte in buf
     size_t    buf_len = 0;     // read: valid bytes in buf; write: bytes in buf
     uint64_t  offs    = 0;     // logical offset
+
+    XXH3_state_t * hst = nullptr; // hash of the bytes between hash_begin() and hash_end()
 
     pcd_file(const std::string & path, bool write, size_t buf_size) : writing(write) {
 #ifdef _WIN32
@@ -494,6 +529,24 @@ struct pcd_file {
 #else
         free(buf);
 #endif
+        if (hst) {
+            XXH3_freeState(hst);
+        }
+    }
+
+    void hash_begin() {
+        if (!hst) {
+            hst = XXH3_createState();
+            GGML_ASSERT(hst);
+        }
+        XXH3_64bits_reset(hst);
+    }
+
+    uint64_t hash_end() {
+        const uint64_t res = XXH3_64bits_digest(hst);
+        XXH3_freeState(hst);
+        hst = nullptr;
+        return res;
     }
 
     bool ok() const {
@@ -568,6 +621,9 @@ struct pcd_file {
 
     bool write(const void * p, size_t n) {
         const uint8_t * src = (const uint8_t *) p;
+        if (hst) {
+            XXH3_64bits_update(hst, p, n);
+        }
         while (n > 0 && err == 0) {
             const size_t k = std::min(n, buf_cap - buf_len);
             memcpy(buf + buf_len, src, k);
@@ -613,6 +669,9 @@ struct pcd_file {
             }
             const size_t k = std::min(n, buf_len - buf_pos);
             memcpy(dst, buf + buf_pos, k);
+            if (hst) {
+                XXH3_64bits_update(hst, dst, k);
+            }
             buf_pos += k;
             dst     += k;
             n       -= k;
@@ -638,6 +697,8 @@ constexpr uint32_t PCD_MAX_CKPTS = 1u << 16;
 
 // returns false if the file is not a valid entry with this key; offs_blobs: offset of the first state blob
 bool pcd_read_header(pcd_file & file, const std::string & key, pcd_header & hdr, uint64_t & offs_blobs) {
+    file.hash_begin();
+
     uint32_t magic = 0;
     uint32_t version = 0;
     if (!file.read_val(magic) || magic != PCD_MAGIC || !file.read_val(version) || version != PCD_VERSION) {
@@ -655,19 +716,27 @@ bool pcd_read_header(pcd_file & file, const std::string & key, pcd_header & hdr,
 
     uint64_t n_tok = 0;
     uint32_t n_ckpt = 0;
-    if (!file.read_val(n_tok) || n_tok > PCD_MAX_TOKS || !file.read_val(hdr.size_main) || !file.read_val(hdr.size_drft) || !file.read_val(n_ckpt) || n_ckpt > PCD_MAX_CKPTS) {
+    if (!file.read_val(n_tok) || n_tok > PCD_MAX_TOKS || !file.read_val(hdr.size_main) || !file.read_val(hdr.size_drft) || !file.read_val(n_ckpt) || n_ckpt > PCD_MAX_CKPTS ||
+        !file.read_val(hdr.hash_main) || !file.read_val(hdr.hash_drft)) {
         return false;
     }
 
     hdr.ckpts.resize(n_ckpt);
     for (auto & c : hdr.ckpts) {
-        if (!file.read_val(c.n_tokens) || !file.read_val(c.pos_min) || !file.read_val(c.pos_max) || !file.read_val(c.size_tgt) || !file.read_val(c.size_dft) || !file.read_val(c.size_spec)) {
+        if (!file.read_val(c.n_tokens) || !file.read_val(c.pos_min) || !file.read_val(c.pos_max) || !file.read_val(c.size_tgt) || !file.read_val(c.size_dft) || !file.read_val(c.size_spec) ||
+            !file.read_val(c.hash_tgt) || !file.read_val(c.hash_dft) || !file.read_val(c.hash_spec)) {
             return false;
         }
     }
 
     hdr.tokens.resize(n_tok);
     if (!file.read(hdr.tokens.data(), n_tok * sizeof(llama_token))) {
+        return false;
+    }
+
+    const uint64_t hash = file.hash_end();
+    uint64_t hash_file = 0;
+    if (!file.read_val(hash_file) || hash_file != hash) {
         return false;
     }
 
@@ -710,8 +779,8 @@ void pcd_remove_file(const std::string & path) {
 
 } // namespace
 
-server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, const std::string & key, bool has_mtmd)
-    : dir(dir), limit_size(limit_size), min_free_pct(min_free_pct), key(key), has_mtmd(has_mtmd) {
+server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, size_t queue_max, const std::string & key, bool has_mtmd)
+    : dir(dir), limit_size(limit_size), min_free_pct(min_free_pct), queue_max(queue_max), key(key), has_mtmd(has_mtmd) {
     writer = std::thread([this]() { writer_loop(); });
 }
 
@@ -817,9 +886,16 @@ void server_prompt_cache_disk::remove_locked(std::list<entry>::iterator it) {
 }
 
 void server_prompt_cache_disk::spill(server_prompt_cache_state && state) {
+    if (queue_max == 0) {
+        drain();
+        const server_prompt_cache_state tmp = std::move(state);
+        write(tmp);
+        return;
+    }
+
     {
         std::unique_lock<std::mutex> lock(mtx_queue);
-        cv_queue.wait(lock, [this]() { return queue.size() < 2; });
+        cv_queue.wait(lock, [this]() { return queue.size() < queue_max; });
         queue.push_back(std::move(state));
     }
     cv_queue.notify_all();
@@ -940,10 +1016,16 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state) {
     pcd_header hdr;
     hdr.size_main = size_main;
     hdr.size_drft = size_drft;
+    hdr.hash_main = XXH3_64bits(state.data.main.data(), size_main);
+    hdr.hash_drft = XXH3_64bits(state.data.drft.data(), size_drft);
     for (const auto & c : state.prompt.checkpoints) {
-        hdr.ckpts.push_back({ c->n_tokens, c->pos_min, c->pos_max, c->data_tgt.size(), c->data_dft.size(), c->data_spec.size() });
+        hdr.ckpts.push_back({
+            c->n_tokens, c->pos_min, c->pos_max,
+            c->data_tgt.size(), c->data_dft.size(), c->data_spec.size(),
+            XXH3_64bits(c->data_tgt.data(), c->data_tgt.size()), XXH3_64bits(c->data_dft.data(), c->data_dft.size()), XXH3_64bits(c->data_spec.data(), c->data_spec.size()),
+        });
     }
-    const uint64_t offs_blobs = 3*sizeof(uint32_t) + key_len + 3*sizeof(uint64_t) + sizeof(uint32_t) + n_ckpt*(sizeof(int64_t) + 2*sizeof(llama_pos) + 3*sizeof(uint64_t)) + packed.size();
+    const uint64_t offs_blobs = 3*sizeof(uint32_t) + key_len + 3*sizeof(uint64_t) + sizeof(uint32_t) + 2*sizeof(uint64_t) + n_ckpt*(sizeof(int64_t) + 2*sizeof(llama_pos) + 6*sizeof(uint64_t)) + packed.size() + sizeof(uint64_t);
     const uint64_t size_file  = hdr.file_size(offs_blobs);
 
     if (!make_room(size_file)) {
@@ -964,20 +1046,27 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state) {
     int  err    = 0;
     {
         pcd_file file(path_tmp, true, PCD_BUF_LARGE);
+        file.hash_begin();
 
         ok = file.ok() &&
              file.write_val(PCD_MAGIC) && file.write_val(PCD_VERSION) &&
              file.write_val(key_len) && file.write(key.data(), key_len) &&
-             file.write_val(n_tok) && file.write_val(size_main) && file.write_val(size_drft) && file.write_val(n_ckpt);
+             file.write_val(n_tok) && file.write_val(size_main) && file.write_val(size_drft) && file.write_val(n_ckpt) &&
+             file.write_val(hdr.hash_main) && file.write_val(hdr.hash_drft);
 
         for (const auto & c : hdr.ckpts) {
             ok = ok && file.write_val(c.n_tokens) && file.write_val(c.pos_min) && file.write_val(c.pos_max) &&
-                 file.write_val(c.size_tgt) && file.write_val(c.size_dft) && file.write_val(c.size_spec);
+                 file.write_val(c.size_tgt) && file.write_val(c.size_dft) && file.write_val(c.size_spec) &&
+                 file.write_val(c.hash_tgt) && file.write_val(c.hash_dft) && file.write_val(c.hash_spec);
         }
 
-        GGML_ASSERT(!ok || file.tell() + packed.size() == offs_blobs);
-
         ok = ok && file.write(packed.data(), packed.size());
+
+        const uint64_t hash = file.hash_end();
+        ok = ok && file.write_val(hash);
+
+        GGML_ASSERT(!ok || file.tell() == offs_blobs);
+
         ok = ok && file.write(state.data.main.data(), size_main) && file.write(state.data.drft.data(), size_drft);
 
         for (const auto & c : state.prompt.checkpoints) {
@@ -1080,8 +1169,9 @@ bool server_prompt_cache_disk::take(uint64_t seq, server_prompt_cache_state & ou
         entries.erase(it);
     }
 
-    bool ok     = false;
-    bool direct = false;
+    bool   ok     = false;
+    bool   direct = false;
+    double t_hash = 0.0;
     try {
         pcd_file file(path, false, PCD_BUF_LARGE);
         direct = file.direct;
@@ -1123,6 +1213,29 @@ bool server_prompt_cache_disk::take(uint64_t seq, server_prompt_cache_state & ou
 
         uint32_t magic_end = 0;
         ok = ok && file.read_val(magic_end) && magic_end == PCD_MAGIC_END;
+
+        if (ok) {
+            const int64_t t_hash_start = ggml_time_us();
+
+            bool match = XXH3_64bits(out.data.main.data(), out.data.main.size()) == hdr.hash_main &&
+                         XXH3_64bits(out.data.drft.data(), out.data.drft.size()) == hdr.hash_drft;
+
+            auto it_ckpt = out.prompt.checkpoints.begin();
+            for (const auto & m : hdr.ckpts) {
+                const auto & c = **it_ckpt++;
+                match = match &&
+                    XXH3_64bits(c.data_tgt.data(),  c.data_tgt.size())  == m.hash_tgt &&
+                    XXH3_64bits(c.data_dft.data(),  c.data_dft.size())  == m.hash_dft &&
+                    XXH3_64bits(c.data_spec.data(), c.data_spec.size()) == m.hash_spec;
+            }
+
+            t_hash = (ggml_time_us() - t_hash_start) / 1e6;
+
+            if (!match) {
+                SRV_WRN("prompt cache disk: checksum mismatch in %s\n", path.c_str());
+                ok = false;
+            }
+        }
     } catch (const std::exception & e) {
         SRV_WRN("prompt cache disk: %s: %s\n", path.c_str(), e.what());
         ok = false;
@@ -1139,8 +1252,9 @@ bool server_prompt_cache_disk::take(uint64_t seq, server_prompt_cache_state & ou
     out.from_disk = true;
 
     const double t = (ggml_time_us() - t_start) / 1e6;
-    SRV_INF("prompt cache disk: restored %zu tokens, %zu checkpoints, %.3f MiB from %s in %.3f s (%.2f GB/s, %s)\n",
-            out.prompt.tokens.size(), out.prompt.checkpoints.size(), out.size() / (1024.0 * 1024.0), path.c_str(), t, out.size() / 1e9 / std::max(t, 1e-6), direct ? "direct" : "buffered");
+    SRV_INF("prompt cache disk: restored %zu tokens, %zu checkpoints, %.3f MiB from %s in %.3f s (%.2f GB/s, %s; checksum %.3f s, %.1f GB/s)\n",
+            out.prompt.tokens.size(), out.prompt.checkpoints.size(), out.size() / (1024.0 * 1024.0), path.c_str(), t, out.size() / 1e9 / std::max(t, 1e-6), direct ? "direct" : "buffered",
+            t_hash, out.size() / 1e9 / std::max(t_hash, 1e-6));
 
     return true;
 }
