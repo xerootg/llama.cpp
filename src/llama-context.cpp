@@ -854,8 +854,10 @@ void llama_context::sched_reserve() {
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
     for (auto & res : gf_res_prev) {
-        res->set_max_nodes(max_nodes);
-        res->reset();
+        if (res) {
+            res->set_max_nodes(max_nodes);
+            res->reset();
+        }
     }
 
     sched_new({
@@ -884,8 +886,9 @@ void llama_context::sched_reserve() {
     GGML_ASSERT(!pp_pend.active && "sched_reserve with a prompt in pieces");
     if (pp_slice_layers > 0) {
         pp_swap();
+        // the prompt scheduler's results start out empty (pp_alt is default-constructed): allocate, do not null
         for (auto & res : gf_res_prev) {
-            res.reset();
+            res = std::make_unique<llm_graph_result>(max_nodes);
         }
         gf_res_prev_active = nullptr;
         sched_new({
@@ -1248,7 +1251,9 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
-            res->reset();
+            if (res) {
+                res->reset();
+            }
         }
         gf_res_prev_active = nullptr;
 
@@ -3542,7 +3547,12 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+    // backstop: a result slot may still be empty (pp_alt before its first sched_reserve)
+    auto & res = gf_res_prev[n_outputs > 0];
+    if (!res) {
+        res = std::make_unique<llm_graph_result>(gf_res_reserve->get_max_nodes());
+    }
+    return res.get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3616,7 +3626,9 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
-        res->reset();
+        if (res) {
+            res->reset();
+        }
     }
     gf_res_prev_active = nullptr;
 
