@@ -20,6 +20,7 @@
 #ifdef _WIN32
 #include <io.h>
 #else
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -119,6 +120,18 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // on_saved() moves it to the disk tier
     const bool to_disk = disk && is_over_ram(state_size_new);
+
+    if (to_disk) {
+        if (disk->contains(prompt.tokens)) {
+            SRV_TRC("%s", " - prompt is already on disk, skipping\n");
+            return nullptr;
+        }
+
+        // keep one large buffer at a time
+        if (ram_off) {
+            disk->drain();
+        }
+    }
 
     // skip over-limit entries to avoid disturbing the cache
     if (!to_disk && limit_size > 0 && state_size_new > limit_size) {
@@ -253,13 +266,11 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    // the caller can retry after it frees KV cells, so an entry from disk is dropped only on the second failure
+    // an entry from disk is dropped on failure, its file is already deleted, so it does not go back to disk
     const auto on_restore_fail = [this](std::list<server_prompt_cache_state>::iterator it) {
-        if (it->from_disk && it->restore_fail) {
-            SRV_WRN("%s", "dropping prompt cache entry from disk, restore failed twice\n");
+        if (it->from_disk) {
+            SRV_WRN("%s", "prompt cache disk: restore failed, entry dropped\n");
             states.erase(it);
-        } else {
-            it->restore_fail = true;
         }
     };
 
@@ -405,15 +416,18 @@ void server_prompt_cache::flush_to_disk() {
         return;
     }
 
-    for (const auto & state : states) {
-        if (state.prompt.lora.empty()) {
-            disk->write_sync(state);
+    disk->drain();
+
+    // newest first, in case the process is killed before the end; the sequence numbers keep the age order
+    uint64_t seq = disk->reserve_seq(states.size()) + states.size();
+    for (auto it = states.rbegin(); it != states.rend(); ++it) {
+        --seq;
+        if (it->prompt.lora.empty()) {
+            disk->write_safe(*it, seq);
         } else {
             SRV_TRC("%s", " - prompt cache entry has lora, not written to disk\n");
         }
     }
-
-    disk->drain();
 }
 
 //
@@ -424,7 +438,7 @@ namespace {
 
 constexpr uint32_t PCD_MAGIC     = 0x4443504c; // "LPCD"
 constexpr uint32_t PCD_MAGIC_END = 0x444e4550; // "PEND"
-constexpr uint32_t PCD_VERSION   = 3;
+constexpr uint32_t PCD_VERSION   = 4;
 
 // the file is written and read in blocks of PCD_ALIGN, the end is padded with zeros
 constexpr size_t PCD_ALIGN     = 4096;
@@ -793,6 +807,35 @@ server_prompt_cache_disk::~server_prompt_cache_disk() {
     if (writer.joinable()) {
         writer.join();
     }
+#ifndef _WIN32
+    if (lock_fd >= 0) {
+        ::close(lock_fd);
+    }
+#endif
+}
+
+bool server_prompt_cache_disk::lock_dir() {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        SRV_WRN("prompt cache disk: cannot create %s: %s\n", dir.c_str(), ec.message().c_str());
+        return false;
+    }
+#ifndef _WIN32
+    const std::string path = (std::filesystem::path(dir) / ".lock").string();
+    lock_fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd < 0) {
+        SRV_WRN("prompt cache disk: cannot open %s: %s\n", path.c_str(), strerror(errno));
+        return false;
+    }
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        SRV_WRN("prompt cache disk: %s is in use by another process\n", dir.c_str());
+        ::close(lock_fd);
+        lock_fd = -1;
+        return false;
+    }
+#endif
+    return true;
 }
 
 size_t server_prompt_cache_disk::index() {
@@ -806,8 +849,22 @@ size_t server_prompt_cache_disk::index() {
     std::vector<entry> found;
     size_t n_bad = 0;
 
-    for (const auto & de : std::filesystem::directory_iterator(dir, ec)) {
-        if (!de.is_regular_file()) {
+    std::filesystem::directory_iterator it_dir(dir, ec);
+    if (ec) {
+        SRV_ERR("prompt cache disk: cannot read %s: %s\n", dir.c_str(), ec.message().c_str());
+        return 0;
+    }
+
+    for (; it_dir != std::filesystem::directory_iterator(); it_dir.increment(ec)) {
+        if (ec) {
+            SRV_WRN("prompt cache disk: cannot read %s: %s\n", dir.c_str(), ec.message().c_str());
+            break;
+        }
+
+        const auto & de = *it_dir;
+
+        std::error_code ec_de;
+        if (!de.is_regular_file(ec_de) || ec_de) {
             continue;
         }
 
@@ -825,7 +882,10 @@ size_t server_prompt_cache_disk::index() {
             continue;
         }
 
-        const uint64_t size = de.file_size();
+        const uint64_t size = de.file_size(ec_de);
+        if (ec_de) {
+            continue;
+        }
 
         pcd_header hdr;
         uint64_t offs_blobs = 0;
@@ -889,7 +949,7 @@ void server_prompt_cache_disk::spill(server_prompt_cache_state && state) {
     if (queue_max == 0) {
         drain();
         const server_prompt_cache_state tmp = std::move(state);
-        write(tmp);
+        write_safe(tmp, 0);
         return;
     }
 
@@ -908,7 +968,35 @@ void server_prompt_cache_disk::drain() {
 
 bool server_prompt_cache_disk::write_sync(const server_prompt_cache_state & state) {
     drain();
-    return write(state);
+    return write_safe(state, 0);
+}
+
+bool server_prompt_cache_disk::write_safe(const server_prompt_cache_state & state, uint64_t seq) {
+    try {
+        return write(state, seq);
+    } catch (const std::exception & e) {
+        SRV_WRN("prompt cache disk: write failed: %s, entry dropped\n", e.what());
+    } catch (...) {
+        SRV_WRN("%s", "prompt cache disk: write failed, entry dropped\n");
+    }
+    return false;
+}
+
+uint64_t server_prompt_cache_disk::reserve_seq(size_t n) {
+    std::lock_guard<std::mutex> lock(mtx);
+    const uint64_t res = seq_next;
+    seq_next += n;
+    return res;
+}
+
+bool server_prompt_cache_disk::contains(const server_tokens & tokens) const {
+    std::lock_guard<std::mutex> lock(mtx);
+    for (const auto & e : entries) {
+        if ((size_t) e.tokens.get_common_prefix(tokens) == tokens.size()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void server_prompt_cache_disk::writer_loop() {
@@ -926,7 +1014,7 @@ void server_prompt_cache_disk::writer_loop() {
         }
         cv_queue.notify_all();
 
-        write(state);
+        write_safe(state, 0);
 
         // free the memory before the next entry is taken
         state = server_prompt_cache_state();
@@ -959,31 +1047,38 @@ bool server_prompt_cache_disk::make_room(uint64_t size_new) {
         }
     }
 
-    while (true) {
-        std::error_code ec;
-        const auto sp = std::filesystem::space(dir, ec);
-        if (ec) {
-            SRV_WRN("prompt cache disk: cannot get free space of %s: %s\n", dir.c_str(), ec.message().c_str());
-            return true;
-        }
+    std::error_code ec;
+    auto sp = std::filesystem::space(dir, ec);
+    if (ec) {
+        SRV_WRN("prompt cache disk: cannot get free space of %s: %s\n", dir.c_str(), ec.message().c_str());
+        return true;
+    }
 
-        const double floor = sp.capacity * (min_free_pct / 100.0);
-        if ((double) sp.available >= (double) size_new + floor) {
-            return true;
-        }
+    const double floor = sp.capacity * (min_free_pct / 100.0);
+    if ((double) sp.available >= (double) size_new + floor) {
+        return true;
+    }
 
-        if (entries.empty()) {
-            SRV_WRN("prompt cache disk: not enough free space for %.3f MiB (free %.3f MiB, min free %.0f%%), entry dropped\n",
-                    size_new / (1024.0 * 1024.0), sp.available / (1024.0 * 1024.0), min_free_pct);
-            return false;
-        }
-
+    // free what the index sizes say is needed, once: some file systems show freed space late
+    const double need = (double) size_new + floor - (double) sp.available;
+    double freed = 0.0;
+    while (!entries.empty() && freed < need) {
         SRV_INF("prompt cache disk: free space low, deleting oldest entry (%zu tokens, %.3f MiB)\n", entries.front().tokens.size(), entries.front().size / (1024.0 * 1024.0));
+        freed += entries.front().size;
         remove_locked(entries.begin());
     }
+
+    sp = std::filesystem::space(dir, ec);
+    if (ec || (double) sp.available < (double) size_new + floor) {
+        SRV_WRN("prompt cache disk: not enough free space for %.3f MiB (free %.3f MiB, min free %.0f%%), entry dropped\n",
+                size_new / (1024.0 * 1024.0), (ec ? 0 : sp.available) / (1024.0 * 1024.0), min_free_pct);
+        return false;
+    }
+
+    return true;
 }
 
-bool server_prompt_cache_disk::write(const server_prompt_cache_state & state) {
+bool server_prompt_cache_disk::write(const server_prompt_cache_state & state, uint64_t seq_req) {
     const int64_t t_start = ggml_time_us();
 
     const auto & tokens = state.prompt.tokens;
@@ -1032,8 +1127,8 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state) {
         return false;
     }
 
-    uint64_t seq = 0;
-    {
+    uint64_t seq = seq_req;
+    if (seq == 0) {
         std::lock_guard<std::mutex> lock(mtx);
         seq = seq_next++;
     }
@@ -1044,7 +1139,7 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state) {
     bool ok     = false;
     bool direct = false;
     int  err    = 0;
-    {
+    try {
         pcd_file file(path_tmp, true, PCD_BUF_LARGE);
         file.hash_begin();
 
@@ -1077,6 +1172,9 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state) {
 
         direct = file.direct;
         err    = file.err;
+    } catch (...) {
+        pcd_remove_file(path_tmp);
+        throw;
     }
 
     std::error_code ec;
@@ -1115,7 +1213,11 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state) {
             }
         }
 
-        entries.push_back({ tokens.clone(), path, size, seq });
+        auto it_pos = entries.end();
+        while (it_pos != entries.begin() && std::prev(it_pos)->seq > seq) {
+            --it_pos;
+        }
+        entries.insert(it_pos, { tokens.clone(), path, size, seq });
     }
 
     const double t = (ggml_time_us() - t_start) / 1e6;

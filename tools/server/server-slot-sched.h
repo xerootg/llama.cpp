@@ -73,9 +73,8 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
-    // read from the disk tier; a second failed restore drops it
-    bool from_disk    = false;
-    bool restore_fail = false;
+    // read from the disk tier, a failed restore drops it
+    bool from_disk = false;
 
     size_t size() const {
         size_t res = data.size();
@@ -101,6 +100,9 @@ struct server_prompt_cache_disk {
     server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, size_t queue_max, const std::string & key, bool has_mtmd);
     ~server_prompt_cache_disk();
 
+    // take an exclusive lock on the dir, false if another process holds it
+    bool lock_dir();
+
     // read the dir, delete the files that cannot be used; returns the number of entries
     size_t index();
 
@@ -112,6 +114,15 @@ struct server_prompt_cache_disk {
 
     // wait for the queued writes
     void drain();
+
+    // write on the calling thread, log and drop on any error; seq == 0: next sequence number
+    bool write_safe(const server_prompt_cache_state & state, uint64_t seq);
+
+    // reserve n sequence numbers, returns the first
+    uint64_t reserve_seq(size_t n);
+
+    // an entry on disk starts with all of `tokens`
+    bool contains(const server_tokens & tokens) const;
 
     // the best entry for tokens_new that beats f_keep_best and f_sim_best, 0 if none
     uint64_t find_better(const server_tokens & tokens_new, float & f_keep_best, float & f_sim_best, int & lcp) const;
@@ -134,7 +145,7 @@ struct server_prompt_cache_disk {
     const bool        has_mtmd;
 
 private:
-    bool write(const server_prompt_cache_state & state);
+    bool write(const server_prompt_cache_state & state, uint64_t seq_req);
 
     // delete the oldest entries for the cap and the free space floor; false if there is still no room
     bool make_room(uint64_t size_new);
@@ -146,6 +157,7 @@ private:
     mutable std::mutex mtx;
     std::list<entry>   entries; // oldest first
     uint64_t           seq_next = 1;
+    int                lock_fd  = -1;
 
     std::mutex                           mtx_queue;
     std::condition_variable              cv_queue;
