@@ -82,6 +82,9 @@ struct server_context {
     // this function will block main thread until termination
     void start_loop();
 
+    // write the prompt cache to its disk tier, if enabled; call after start_loop() returns
+    void save_prompt_cache();
+
     // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
