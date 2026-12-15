@@ -1866,6 +1866,8 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+
+            init_prompt_cache_disk();
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -2083,6 +2085,72 @@ private:
                 }
             }
         }
+    }
+
+    // env LLAMA_PROMPT_CACHE_DISK=<dir> enables the disk tier of the prompt cache
+    // LLAMA_PROMPT_CACHE_DISK_MIB=<cap>, LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT=<part of the file system to keep free>
+    void init_prompt_cache_disk() {
+        const char * dir = getenv("LLAMA_PROMPT_CACHE_DISK");
+        if (dir == nullptr || dir[0] == '\0' || !prompt_cache) {
+            return;
+        }
+
+        const char * env_mib = getenv("LLAMA_PROMPT_CACHE_DISK_MIB");
+        const long long cap_mib = env_mib ? std::max(0LL, atoll(env_mib)) : 153600LL;
+
+        const char * env_pct = getenv("LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT");
+        const double min_free_pct = env_pct ? std::clamp(atof(env_pct), 0.0, 100.0) : 20.0;
+
+        // a state blob can only be restored into the same model and slot layout
+        std::string key;
+        {
+            char buf[256];
+            llama_model_desc(model_tgt, buf, sizeof(buf));
+            key += string_format("tgt=%s;n_params=%" PRIu64 ";size=%" PRIu64, buf, llama_model_n_params(model_tgt), llama_model_size(model_tgt));
+            if (model_dft) {
+                llama_model_desc(model_dft, buf, sizeof(buf));
+                key += string_format(";dft=%s;n_params=%" PRIu64 ";size=%" PRIu64, buf, llama_model_n_params(model_dft), llama_model_size(model_dft));
+            }
+            key += string_format(";n_ctx_slot=%d;type_k=%s;type_v=%s;mtmd=%d",
+                    slots.empty() ? 0 : slots[0].n_ctx, ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v), mctx != nullptr);
+        }
+
+        prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(dir, (size_t) cap_mib * 1024ull * 1024ull, min_free_pct, key, mctx != nullptr);
+
+        const size_t n = prompt_cache->disk->index();
+
+        SRV_INF("prompt cache disk: dir = %s, cap = %lld MiB, min free = %.0f%%, %zu entries indexed (%.3f GiB)\n",
+                dir, cap_mib, min_free_pct, n, prompt_cache->disk->size() / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    // save the idle slots to the prompt cache, then write the whole cache to disk
+    void save_prompt_cache_to_disk() {
+        if (!prompt_cache || !prompt_cache->disk) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        const size_t n_start       = prompt_cache->disk->n_written;
+        const size_t n_bytes_start = prompt_cache->disk->n_bytes_written;
+
+        // the slot states are gone while sleeping, the RAM entries are still valid
+        if (!sleeping) {
+            for (auto & slot : slots) {
+                if (!slot.is_processing() && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
+            }
+        }
+
+        prompt_cache->flush_to_disk();
+
+        const size_t n       = prompt_cache->disk->n_written - n_start;
+        const size_t n_bytes = prompt_cache->disk->n_bytes_written - n_bytes_start;
+
+        prompt_cache->disk.reset();
+
+        SRV_INF("prompt cache disk: saved %zu entries, %.3f GB in %.2f s\n", n, n_bytes / 1e9, (ggml_time_us() - t_start) / 1e6);
     }
 
     // call only when the task is sure to launch on the slot
@@ -6123,6 +6191,10 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+}
+
+void server_context::save_prompt_cache() {
+    impl->save_prompt_cache_to_disk();
 }
 
 void server_context::terminate() {

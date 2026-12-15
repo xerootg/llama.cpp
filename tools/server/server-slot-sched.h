@@ -3,8 +3,15 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
@@ -66,6 +73,10 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    // read from the disk tier; a second failed restore drops it
+    bool from_disk    = false;
+    bool restore_fail = false;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -77,6 +88,72 @@ struct server_prompt_cache_state {
     }
 };
 
+// prompt cache entries on disk, one file per entry
+// the RAM cache spills to it instead of dropping entries, and looks in it on a miss
+struct server_prompt_cache_disk {
+    struct entry {
+        server_tokens tokens;
+        std::string   path;
+        size_t        size = 0; // file size in bytes
+        uint64_t      seq  = 0; // insertion order, from the file name
+    };
+
+    server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, const std::string & key, bool has_mtmd);
+    ~server_prompt_cache_disk();
+
+    // read the dir, delete the files that cannot be used; returns the number of entries
+    size_t index();
+
+    // write on the writer thread; blocks when the queue is full
+    void spill(server_prompt_cache_state && state);
+
+    // write on the calling thread, after the queued writes are done; returns false if not written
+    bool write_sync(const server_prompt_cache_state & state);
+
+    // wait for the queued writes
+    void drain();
+
+    // the best entry for tokens_new that beats f_keep_best and f_sim_best, 0 if none
+    uint64_t find_better(const server_tokens & tokens_new, float & f_keep_best, float & f_sim_best, int & lcp) const;
+
+    // read the entry into `out` and delete the file (also on failure)
+    bool take(uint64_t seq, server_prompt_cache_state & out, const llama_context * ctx);
+
+    size_t size() const;
+    size_t n_entries() const;
+
+    // totals of the files written
+    std::atomic<size_t> n_written       = 0;
+    std::atomic<size_t> n_bytes_written = 0;
+
+    const std::string dir;
+    const size_t      limit_size;   // in bytes, 0 = no limit
+    const double      min_free_pct; // keep this part of the file system free
+    const std::string key;
+    const bool        has_mtmd;
+
+private:
+    bool write(const server_prompt_cache_state & state);
+
+    // delete the oldest entries for the cap and the free space floor; false if there is still no room
+    bool make_room(uint64_t size_new);
+
+    void remove_locked(std::list<entry>::iterator it);
+
+    void writer_loop();
+
+    mutable std::mutex mtx;
+    std::list<entry>   entries; // oldest first
+    uint64_t           seq_next = 1;
+
+    std::mutex                           mtx_queue;
+    std::condition_variable              cv_queue;
+    std::deque<server_prompt_cache_state> queue;
+    bool                                 writing = false;
+    bool                                 stop    = false;
+    std::thread                          writer;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -84,6 +161,9 @@ struct server_prompt_cache {
     }
 
     std::list<server_prompt_cache_state> states;
+
+    // nullptr if disabled
+    std::unique_ptr<server_prompt_cache_disk> disk;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -100,7 +180,8 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+    // disk_seq: != 0 when the best entry is in the disk tier, then the result is states.end()
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, uint64_t & disk_seq) const;
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
@@ -108,6 +189,13 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
+
+    // write all entries to the disk tier, on the calling thread
+    void flush_to_disk();
+
+private:
+    // remove the oldest entry, move it to the disk tier if there is one
+    void evict_front();
 };
 
 // what the scheduler needs to know about a slot
