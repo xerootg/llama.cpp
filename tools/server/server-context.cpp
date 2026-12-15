@@ -557,28 +557,9 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-
-        const size_t cur_size = cur_size_tgt + cur_size_dft;
-
-        SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
-                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
-
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
-        if (cur == nullptr) {
+        if (!prompt_cache.save(prompt, ctx_tgt, ctx_dft, id)) {
             return false;
         }
-
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-        if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
-            SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
-            prompt_cache.states.pop_back();
-            return false;
-        }
-
-        prompt_cache.on_saved();
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
@@ -2109,6 +2090,7 @@ private:
     // env LLAMA_PROMPT_CACHE_DISK=<dir> enables the disk tier of the prompt cache
     // LLAMA_PROMPT_CACHE_DISK_MIB=<cap>, LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT=<part of the file system to keep free>
     // LLAMA_PROMPT_CACHE_DISK_QUEUE=<entries that wait for the writer, 0 = write on the caller>
+    // LLAMA_PROMPT_CACHE_DISK_STREAM_MIB=<a slot state of this size or more that goes to disk is written from the slot, on the caller, without a copy in RAM; 0 = all>
     void init_prompt_cache_disk() {
         const char * dir = getenv("LLAMA_PROMPT_CACHE_DISK");
         if (dir == nullptr || dir[0] == '\0' || !prompt_cache) {
@@ -2123,6 +2105,9 @@ private:
 
         const char * env_queue = getenv("LLAMA_PROMPT_CACHE_DISK_QUEUE");
         const size_t queue_max = env_queue ? (size_t) std::max(0, atoi(env_queue)) : 2;
+
+        const char * env_stream = getenv("LLAMA_PROMPT_CACHE_DISK_STREAM_MIB");
+        const long long stream_min_mib = env_stream ? std::max(0LL, atoll(env_stream)) : 256LL;
 
         // a state blob can only be restored into the same model and slot layout
         const auto model_id = [](const llama_model * model) {
@@ -2171,7 +2156,7 @@ private:
         key += string_format(";rope=%d,%g,%g;yarn=%g,%g,%g,%g,%d", (int) params_base.rope_scaling_type, params_base.rope_freq_base, params_base.rope_freq_scale,
                 params_base.yarn_ext_factor, params_base.yarn_attn_factor, params_base.yarn_beta_fast, params_base.yarn_beta_slow, params_base.yarn_orig_ctx);
 
-        prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(dir, (size_t) cap_mib * 1024ull * 1024ull, min_free_pct, queue_max, key, mctx != nullptr);
+        prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(dir, (size_t) cap_mib * 1024ull * 1024ull, min_free_pct, queue_max, (size_t) stream_min_mib * 1024ull * 1024ull, key, mctx != nullptr);
 
         if (!prompt_cache->disk->lock_dir()) {
             SRV_WRN("%s", "prompt cache disk: disabled\n");
@@ -2184,8 +2169,8 @@ private:
 
         const size_t n = prompt_cache->disk->index();
 
-        SRV_INF("prompt cache disk: dir = %s, cap = %lld MiB, min free = %.0f%%, queue = %zu, %zu entries indexed (%.3f GiB)\n",
-                dir, cap_mib, min_free_pct, queue_max, n, prompt_cache->disk->size() / (1024.0 * 1024.0 * 1024.0));
+        SRV_INF("prompt cache disk: dir = %s, cap = %lld MiB, min free = %.0f%%, queue = %zu, stream from %lld MiB, %zu entries indexed (%.3f GiB)\n",
+                dir, cap_mib, min_free_pct, queue_max, stream_min_mib, n, prompt_cache->disk->size() / (1024.0 * 1024.0 * 1024.0));
     }
 
     // save the idle slots to the prompt cache, then write the whole cache to disk

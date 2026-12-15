@@ -99,24 +99,90 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+bool server_prompt_cache::has_prompt(const server_prompt & prompt) const {
+    for (const auto & state : states) {
+        const int cur_lcp_len = state.prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
+        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(state.prompt.lora, prompt.lora)) {
+            return true;
         }
     }
 
-    // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
+    return false;
+}
+
+void server_prompt_cache::erase_prefixes(const server_prompt & prompt) {
+    for (auto it = states.begin(); it != states.end();) {
+        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+
+        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+
+            it = states.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+static size_t checkpoints_size(const server_prompt & prompt) {
+    size_t res = 0;
     for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
+        res += ckpt->size();
+    }
+    return res;
+}
+
+bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+    const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+    SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
+            (int) prompt.tokens.size(), (size_tgt + size_dft) / (1024.0 * 1024.0), size_dft / (1024.0 * 1024.0));
+
+    // a large state that the RAM tier would not keep goes from the slot to the file, without a copy in RAM
+    if (disk && is_over_ram(size_tgt + size_dft + checkpoints_size(prompt)) && size_tgt + size_dft >= disk->stream_min) {
+        if (!prompt.lora.empty()) {
+            SRV_TRC("%s", " - prompt cache entry has lora, not written to disk\n");
+            return false;
+        }
+
+        if (has_prompt(prompt) || disk->contains(prompt.tokens)) {
+            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+            return false;
+        }
+
+        erase_prefixes(prompt);
+
+        return disk->write_stream(prompt, ctx_tgt, ctx_dft, id_slot);
     }
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    auto * cur = alloc(prompt, size_tgt, size_dft);
+    if (cur == nullptr) {
+        return false;
+    }
+
+    const size_t n_tgt =           llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), size_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+    const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), size_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    if (n_tgt != size_tgt || n_dft != size_dft) {
+        SRV_ERR("%s", "failed to save complete prompt state\n");
+        states.pop_back();
+        return false;
+    }
+
+    on_saved();
+
+    return true;
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    // first check if the current state is contained fully in the cache
+    if (has_prompt(prompt)) {
+        SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+        return nullptr;
+    }
+
+    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size(prompt);
 
     // on_saved() moves it to the disk tier
     const bool to_disk = disk && is_over_ram(state_size_new);
@@ -140,18 +206,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    // remove any cached prompts that are fully contained in the current prompt
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            it = states.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    erase_prefixes(prompt);
 
     if (limit_size > 0 && !to_disk) {
         // make room before allocating the new vectors to avoid breaching the limit
@@ -266,32 +321,31 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    // an entry from disk is dropped on failure, its file is already deleted, so it does not go back to disk
-    const auto on_restore_fail = [this](std::list<server_prompt_cache_state>::iterator it) {
-        if (it->from_disk) {
-            SRV_WRN("%s", "prompt cache disk: restore failed, entry dropped\n");
-            states.erase(it);
-        }
-    };
-
     int lcp_best = 0;
     uint64_t disk_seq = 0;
 
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, disk_seq);
 
-    // keep one large buffer at a time: wait for the queued writes first
-    if (disk_seq != 0 && ram_off) {
-        disk->drain();
-    }
-
     // a bad disk entry is deleted by take(), then look again
     while (disk_seq != 0) {
-        server_prompt_cache_state state;
-        if (disk->take(disk_seq, state, ctx_tgt)) {
-            states.push_back(std::move(state));
-            it_found = std::prev(states.cend());
-            break;
+        server_prompt prompt_disk;
+        bool applied = false;
+        if (disk->take(disk_seq, prompt_disk, ctx_tgt, ctx_dft, id_slot, applied)) {
+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
+            if (lcp_best == (int) prompt_disk.tokens.size()) {
+                SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+            }
+
+            prompt = std::move(prompt_disk);
+
+            return true;
         }
+
+        // the slot state no longer matches its prompt
+        if (applied) {
+            return false;
+        }
+
         it_found = find_better(prompt, tokens_new, lora_new, lcp_best, disk_seq);
     }
 
@@ -308,7 +362,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
-                on_restore_fail(it_best);
 
                 return false;
             }
@@ -324,7 +377,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
                     SRV_WRN("failed to restore state with size %zu\n", size);
-                    on_restore_fail(it_best);
 
                     return false;
                 }
@@ -438,7 +490,7 @@ namespace {
 
 constexpr uint32_t PCD_MAGIC     = 0x4443504c; // "LPCD"
 constexpr uint32_t PCD_MAGIC_END = 0x444e4550; // "PEND"
-constexpr uint32_t PCD_VERSION   = 4;
+constexpr uint32_t PCD_VERSION   = 5;
 
 // the file is written and read in blocks of PCD_ALIGN, the end is padded with zeros
 constexpr size_t PCD_ALIGN     = 4096;
@@ -456,26 +508,22 @@ struct pcd_ckpt_meta {
     uint64_t  size_tgt;
     uint64_t  size_dft;
     uint64_t  size_spec;
-    uint64_t  hash_tgt;
-    uint64_t  hash_dft;
-    uint64_t  hash_spec;
 };
 
 // what is in front of the state blobs
+// each blob is followed by its XXH3-64, so that a blob can be written while it is read from the context
 struct pcd_header {
     std::string                key;
     std::vector<llama_token>   tokens; // server_tokens::serialize()
     uint64_t                   size_main = 0;
     uint64_t                   size_drft = 0;
-    uint64_t                   hash_main = 0; // XXH3-64 of each blob
-    uint64_t                   hash_drft = 0;
     std::vector<pcd_ckpt_meta> ckpts;
 
     // the file size that the header asks for, with the padding
     uint64_t file_size(uint64_t offs_blobs) const {
-        uint64_t res = offs_blobs + size_main + size_drft + sizeof(uint32_t);
+        uint64_t res = offs_blobs + size_main + size_drft + 2*sizeof(uint64_t) + sizeof(uint32_t);
         for (const auto & c : ckpts) {
-            res += c.size_tgt + c.size_dft + c.size_spec;
+            res += c.size_tgt + c.size_dft + c.size_spec + 3*sizeof(uint64_t);
         }
         return pcd_pad(res);
     }
@@ -730,15 +778,13 @@ bool pcd_read_header(pcd_file & file, const std::string & key, pcd_header & hdr,
 
     uint64_t n_tok = 0;
     uint32_t n_ckpt = 0;
-    if (!file.read_val(n_tok) || n_tok > PCD_MAX_TOKS || !file.read_val(hdr.size_main) || !file.read_val(hdr.size_drft) || !file.read_val(n_ckpt) || n_ckpt > PCD_MAX_CKPTS ||
-        !file.read_val(hdr.hash_main) || !file.read_val(hdr.hash_drft)) {
+    if (!file.read_val(n_tok) || n_tok > PCD_MAX_TOKS || !file.read_val(hdr.size_main) || !file.read_val(hdr.size_drft) || !file.read_val(n_ckpt) || n_ckpt > PCD_MAX_CKPTS) {
         return false;
     }
 
     hdr.ckpts.resize(n_ckpt);
     for (auto & c : hdr.ckpts) {
-        if (!file.read_val(c.n_tokens) || !file.read_val(c.pos_min) || !file.read_val(c.pos_max) || !file.read_val(c.size_tgt) || !file.read_val(c.size_dft) || !file.read_val(c.size_spec) ||
-            !file.read_val(c.hash_tgt) || !file.read_val(c.hash_dft) || !file.read_val(c.hash_spec)) {
+        if (!file.read_val(c.n_tokens) || !file.read_val(c.pos_min) || !file.read_val(c.pos_max) || !file.read_val(c.size_tgt) || !file.read_val(c.size_dft) || !file.read_val(c.size_spec)) {
             return false;
         }
     }
@@ -757,6 +803,75 @@ bool pcd_read_header(pcd_file & file, const std::string & key, pcd_header & hdr,
     offs_blobs = file.tell();
 
     return true;
+}
+
+// a blob: file.hash_begin(), the bytes, then pcd_blob_end()
+bool pcd_blob_end_write(pcd_file & file) {
+    const uint64_t hash = file.hash_end();
+    return file.write_val(hash);
+}
+
+bool pcd_blob_end_read(pcd_file & file) {
+    const uint64_t hash = file.hash_end();
+    uint64_t hash_file = 0;
+    return file.read_val(hash_file) && hash_file == hash;
+}
+
+bool pcd_write_blob(pcd_file & file, const void * src, size_t size) {
+    file.hash_begin();
+    return file.write(src, size) && pcd_blob_end_write(file);
+}
+
+bool pcd_read_blob(pcd_file & file, void * dst, size_t size) {
+    file.hash_begin();
+    return file.read(dst, size) && pcd_blob_end_read(file);
+}
+
+// a sequence state that goes between a context and the file through the callbacks of the streamed state API
+struct pcd_stream {
+    pcd_file & file;
+    uint64_t   left; // bytes of the blob not yet written or read
+    bool       hash_ok = false;
+};
+
+bool pcd_stream_write(void * user_data, const void * src, size_t size) {
+    auto & st = *(pcd_stream *) user_data;
+    if (size > st.left) {
+        return false;
+    }
+    st.left -= size;
+    return st.file.write(src, size);
+}
+
+bool pcd_stream_read(void * user_data, void * dst, size_t size) {
+    auto & st = *(pcd_stream *) user_data;
+    if (size > st.left || !st.file.read(dst, size)) {
+        return false;
+    }
+    st.left -= size;
+    // check the hash before the last bytes are taken: on a mismatch the restore fails and the context drops the sequence
+    if (st.left == 0) {
+        st.hash_ok = pcd_blob_end_read(st.file);
+        return st.hash_ok;
+    }
+    return true;
+}
+
+bool pcd_write_state(pcd_file & file, llama_context * ctx, int32_t id_slot, uint64_t size) {
+    pcd_stream st { file, size };
+    file.hash_begin();
+    const size_t n = llama_state_seq_get_data_stream(ctx, pcd_stream_write, &st, 0, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+    return n == size && st.left == 0 && pcd_blob_end_write(file);
+}
+
+bool pcd_read_state(pcd_file & file, llama_context * ctx, int32_t id_slot, uint64_t size) {
+    if (size == 0) {
+        return pcd_read_blob(file, nullptr, 0);
+    }
+    pcd_stream st { file, size };
+    file.hash_begin();
+    const size_t n = llama_state_seq_set_data_stream(ctx, pcd_stream_read, &st, 0, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+    return n == size && st.hash_ok;
 }
 
 std::string pcd_name(uint64_t seq) {
@@ -793,8 +908,8 @@ void pcd_remove_file(const std::string & path) {
 
 } // namespace
 
-server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, size_t queue_max, const std::string & key, bool has_mtmd)
-    : dir(dir), limit_size(limit_size), min_free_pct(min_free_pct), queue_max(queue_max), key(key), has_mtmd(has_mtmd) {
+server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, size_t queue_max, size_t stream_min, const std::string & key, bool has_mtmd)
+    : dir(dir), limit_size(limit_size), min_free_pct(min_free_pct), queue_max(queue_max), stream_min(stream_min), key(key), has_mtmd(has_mtmd) {
     writer = std::thread([this]() { writer_loop(); });
 }
 
@@ -966,14 +1081,27 @@ void server_prompt_cache_disk::drain() {
     cv_queue.wait(lock, [this]() { return queue.empty() && !writing; });
 }
 
-bool server_prompt_cache_disk::write_sync(const server_prompt_cache_state & state) {
+bool server_prompt_cache_disk::write_stream(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     drain();
-    return write_safe(state, 0);
+
+    state_src src;
+    src.ctx_tgt = ctx_tgt;
+    src.ctx_dft = ctx_dft;
+    src.id_slot = id_slot;
+
+    return write(prompt, src, 0);
 }
 
 bool server_prompt_cache_disk::write_safe(const server_prompt_cache_state & state, uint64_t seq) {
+    state_src src;
+    src.data = &state.data;
+
+    return write(state.prompt, src, seq);
+}
+
+bool server_prompt_cache_disk::write(const server_prompt & prompt, const state_src & src, uint64_t seq) {
     try {
-        return write(state, seq);
+        return write_file(prompt, src, seq);
     } catch (const std::exception & e) {
         SRV_WRN("prompt cache disk: write failed: %s, entry dropped\n", e.what());
     } catch (...) {
@@ -1078,10 +1206,10 @@ bool server_prompt_cache_disk::make_room(uint64_t size_new) {
     return true;
 }
 
-bool server_prompt_cache_disk::write(const server_prompt_cache_state & state, uint64_t seq_req) {
+bool server_prompt_cache_disk::write_file(const server_prompt & prompt, const state_src & src, uint64_t seq_req) {
     const int64_t t_start = ggml_time_us();
 
-    const auto & tokens = state.prompt.tokens;
+    const auto & tokens = prompt.tokens;
 
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -1102,25 +1230,23 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state, ui
     }
     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
 
+    const auto size_ctx = [&](llama_context * ctx) -> uint64_t {
+        return ctx ? llama_state_seq_get_size_ext(ctx, src.id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    };
+
     const uint32_t key_len   = key.size();
     const uint64_t n_tok     = packed.size() / sizeof(llama_token);
-    const uint32_t n_ckpt    = state.prompt.checkpoints.size();
-    const uint64_t size_main = state.data.main.size();
-    const uint64_t size_drft = state.data.drft.size();
+    const uint32_t n_ckpt    = prompt.checkpoints.size();
+    const uint64_t size_main = src.data ? src.data->main.size() : size_ctx(src.ctx_tgt);
+    const uint64_t size_drft = src.data ? src.data->drft.size() : size_ctx(src.ctx_dft);
 
     pcd_header hdr;
     hdr.size_main = size_main;
     hdr.size_drft = size_drft;
-    hdr.hash_main = XXH3_64bits(state.data.main.data(), size_main);
-    hdr.hash_drft = XXH3_64bits(state.data.drft.data(), size_drft);
-    for (const auto & c : state.prompt.checkpoints) {
-        hdr.ckpts.push_back({
-            c->n_tokens, c->pos_min, c->pos_max,
-            c->data_tgt.size(), c->data_dft.size(), c->data_spec.size(),
-            XXH3_64bits(c->data_tgt.data(), c->data_tgt.size()), XXH3_64bits(c->data_dft.data(), c->data_dft.size()), XXH3_64bits(c->data_spec.data(), c->data_spec.size()),
-        });
+    for (const auto & c : prompt.checkpoints) {
+        hdr.ckpts.push_back({ c->n_tokens, c->pos_min, c->pos_max, c->data_tgt.size(), c->data_dft.size(), c->data_spec.size() });
     }
-    const uint64_t offs_blobs = 3*sizeof(uint32_t) + key_len + 3*sizeof(uint64_t) + sizeof(uint32_t) + 2*sizeof(uint64_t) + n_ckpt*(sizeof(int64_t) + 2*sizeof(llama_pos) + 6*sizeof(uint64_t)) + packed.size() + sizeof(uint64_t);
+    const uint64_t offs_blobs = 3*sizeof(uint32_t) + key_len + 3*sizeof(uint64_t) + sizeof(uint32_t) + n_ckpt*(sizeof(int64_t) + 2*sizeof(llama_pos) + 3*sizeof(uint64_t)) + packed.size() + sizeof(uint64_t);
     const uint64_t size_file  = hdr.file_size(offs_blobs);
 
     if (!make_room(size_file)) {
@@ -1146,13 +1272,11 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state, ui
         ok = file.ok() &&
              file.write_val(PCD_MAGIC) && file.write_val(PCD_VERSION) &&
              file.write_val(key_len) && file.write(key.data(), key_len) &&
-             file.write_val(n_tok) && file.write_val(size_main) && file.write_val(size_drft) && file.write_val(n_ckpt) &&
-             file.write_val(hdr.hash_main) && file.write_val(hdr.hash_drft);
+             file.write_val(n_tok) && file.write_val(size_main) && file.write_val(size_drft) && file.write_val(n_ckpt);
 
         for (const auto & c : hdr.ckpts) {
             ok = ok && file.write_val(c.n_tokens) && file.write_val(c.pos_min) && file.write_val(c.pos_max) &&
-                 file.write_val(c.size_tgt) && file.write_val(c.size_dft) && file.write_val(c.size_spec) &&
-                 file.write_val(c.hash_tgt) && file.write_val(c.hash_dft) && file.write_val(c.hash_spec);
+                 file.write_val(c.size_tgt) && file.write_val(c.size_dft) && file.write_val(c.size_spec);
         }
 
         ok = ok && file.write(packed.data(), packed.size());
@@ -1162,10 +1286,16 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state, ui
 
         GGML_ASSERT(!ok || file.tell() == offs_blobs);
 
-        ok = ok && file.write(state.data.main.data(), size_main) && file.write(state.data.drft.data(), size_drft);
+        if (src.data) {
+            ok = ok && pcd_write_blob(file, src.data->main.data(), size_main) && pcd_write_blob(file, src.data->drft.data(), size_drft);
+        } else {
+            ok = ok && pcd_write_state(file, src.ctx_tgt, src.id_slot, size_main) &&
+                 (src.ctx_dft ? pcd_write_state(file, src.ctx_dft, src.id_slot, size_drft) : pcd_write_blob(file, nullptr, 0));
+        }
 
-        for (const auto & c : state.prompt.checkpoints) {
-            ok = ok && file.write(c->data_tgt.data(), c->data_tgt.size()) && file.write(c->data_dft.data(), c->data_dft.size()) && file.write(c->data_spec.data(), c->data_spec.size());
+        for (const auto & c : prompt.checkpoints) {
+            ok = ok && pcd_write_blob(file, c->data_tgt.data(), c->data_tgt.size()) && pcd_write_blob(file, c->data_dft.data(), c->data_dft.size()) &&
+                 pcd_write_blob(file, c->data_spec.data(), c->data_spec.size());
         }
 
         ok = ok && file.write_val(PCD_MAGIC_END) && file.finish();
@@ -1221,8 +1351,9 @@ bool server_prompt_cache_disk::write(const server_prompt_cache_state & state, ui
     }
 
     const double t = (ggml_time_us() - t_start) / 1e6;
-    SRV_INF("prompt cache disk: wrote %s, %zu tokens, %zu checkpoints, %.3f MiB in %.3f s (%.2f GB/s, %s), removed %zu obsolete\n",
-            pcd_name(seq).c_str(), tokens.size(), state.prompt.checkpoints.size(), size / (1024.0 * 1024.0), t, size / 1e9 / std::max(t, 1e-6), direct ? "direct" : "buffered", n_removed);
+    SRV_INF("prompt cache disk: wrote %s, %zu tokens, %zu checkpoints, %.3f MiB in %.3f s (%.2f GB/s, %s%s), removed %zu obsolete\n",
+            pcd_name(seq).c_str(), tokens.size(), prompt.checkpoints.size(), size / (1024.0 * 1024.0), t, size / 1e9 / std::max(t, 1e-6), direct ? "direct" : "buffered",
+            src.data ? "" : ", from the slot", n_removed);
 
     return true;
 }
@@ -1256,8 +1387,10 @@ uint64_t server_prompt_cache_disk::find_better(const server_tokens & tokens_new,
     return res;
 }
 
-bool server_prompt_cache_disk::take(uint64_t seq, server_prompt_cache_state & out, const llama_context * ctx) {
+bool server_prompt_cache_disk::take(uint64_t seq, server_prompt & out, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool & applied) {
     const int64_t t_start = ggml_time_us();
+
+    applied = false;
 
     std::string path;
     {
@@ -1271,9 +1404,9 @@ bool server_prompt_cache_disk::take(uint64_t seq, server_prompt_cache_state & ou
         entries.erase(it);
     }
 
-    bool   ok     = false;
-    bool   direct = false;
-    double t_hash = 0.0;
+    bool     ok     = false;
+    bool     direct = false;
+    uint64_t size   = 0;
     try {
         pcd_file file(path, false, PCD_BUF_LARGE);
         direct = file.direct;
@@ -1282,20 +1415,20 @@ bool server_prompt_cache_disk::take(uint64_t seq, server_prompt_cache_state & ou
         uint64_t offs_blobs = 0;
 
         std::error_code ec;
-        const uint64_t size = std::filesystem::file_size(path, ec);
+        size = std::filesystem::file_size(path, ec);
 
         ok = !ec && file.ok() && pcd_read_header(file, key, hdr, offs_blobs) && hdr.file_size(offs_blobs) == size;
 
         if (ok) {
-            out = server_prompt_cache_state();
-            out.prompt.tokens = server_tokens::deserialize(hdr.tokens, has_mtmd);
-            ok = !out.prompt.tokens.empty() && out.prompt.tokens.validate(ctx);
+            out = server_prompt();
+            out.tokens = server_tokens::deserialize(hdr.tokens, has_mtmd);
+            ok = !out.tokens.empty() && out.tokens.validate(ctx_tgt) && (hdr.size_drft == 0 || ctx_dft != nullptr);
         }
 
         if (ok) {
-            out.data.main.resize(hdr.size_main);
-            out.data.drft.resize(hdr.size_drft);
-            ok = file.read(out.data.main.data(), hdr.size_main) && file.read(out.data.drft.data(), hdr.size_drft);
+            applied = true;
+            ok = pcd_read_state(file, ctx_tgt, id_slot, hdr.size_main) &&
+                 (hdr.size_drft == 0 ? pcd_read_blob(file, nullptr, 0) : pcd_read_state(file, ctx_dft, id_slot, hdr.size_drft));
         }
 
         for (const auto & m : hdr.ckpts) {
@@ -1309,35 +1442,12 @@ bool server_prompt_cache_disk::take(uint64_t seq, server_prompt_cache_state & ou
             ckpt->data_tgt.resize(m.size_tgt);
             ckpt->data_dft.resize(m.size_dft);
             ckpt->data_spec.resize(m.size_spec);
-            ok = file.read(ckpt->data_tgt.data(), m.size_tgt) && file.read(ckpt->data_dft.data(), m.size_dft) && file.read(ckpt->data_spec.data(), m.size_spec);
-            out.prompt.checkpoints.push_back(std::move(ckpt));
+            ok = pcd_read_blob(file, ckpt->data_tgt.data(), m.size_tgt) && pcd_read_blob(file, ckpt->data_dft.data(), m.size_dft) && pcd_read_blob(file, ckpt->data_spec.data(), m.size_spec);
+            out.checkpoints.push_back(std::move(ckpt));
         }
 
         uint32_t magic_end = 0;
         ok = ok && file.read_val(magic_end) && magic_end == PCD_MAGIC_END;
-
-        if (ok) {
-            const int64_t t_hash_start = ggml_time_us();
-
-            bool match = XXH3_64bits(out.data.main.data(), out.data.main.size()) == hdr.hash_main &&
-                         XXH3_64bits(out.data.drft.data(), out.data.drft.size()) == hdr.hash_drft;
-
-            auto it_ckpt = out.prompt.checkpoints.begin();
-            for (const auto & m : hdr.ckpts) {
-                const auto & c = **it_ckpt++;
-                match = match &&
-                    XXH3_64bits(c.data_tgt.data(),  c.data_tgt.size())  == m.hash_tgt &&
-                    XXH3_64bits(c.data_dft.data(),  c.data_dft.size())  == m.hash_dft &&
-                    XXH3_64bits(c.data_spec.data(), c.data_spec.size()) == m.hash_spec;
-            }
-
-            t_hash = (ggml_time_us() - t_hash_start) / 1e6;
-
-            if (!match) {
-                SRV_WRN("prompt cache disk: checksum mismatch in %s\n", path.c_str());
-                ok = false;
-            }
-        }
     } catch (const std::exception & e) {
         SRV_WRN("prompt cache disk: %s: %s\n", path.c_str(), e.what());
         ok = false;
@@ -1346,17 +1456,14 @@ bool server_prompt_cache_disk::take(uint64_t seq, server_prompt_cache_state & ou
     pcd_remove_file(path);
 
     if (!ok) {
-        SRV_WRN("prompt cache disk: failed to read %s, deleted\n", path.c_str());
-        out = server_prompt_cache_state();
+        SRV_WRN("prompt cache disk: failed to read %s (bad file, checksum mismatch or restore error), deleted\n", path.c_str());
+        out = server_prompt();
         return false;
     }
 
-    out.from_disk = true;
-
     const double t = (ggml_time_us() - t_start) / 1e6;
-    SRV_INF("prompt cache disk: restored %zu tokens, %zu checkpoints, %.3f MiB from %s in %.3f s (%.2f GB/s, %s; checksum %.3f s, %.1f GB/s)\n",
-            out.prompt.tokens.size(), out.prompt.checkpoints.size(), out.size() / (1024.0 * 1024.0), path.c_str(), t, out.size() / 1e9 / std::max(t, 1e-6), direct ? "direct" : "buffered",
-            t_hash, out.size() / 1e9 / std::max(t_hash, 1e-6));
+    SRV_INF("prompt cache disk: restored %zu tokens, %zu checkpoints, %.3f MiB from %s in %.3f s (%.2f GB/s, %s)\n",
+            out.tokens.size(), out.checkpoints.size(), size / (1024.0 * 1024.0), path.c_str(), t, size / 1e9 / std::max(t, 1e-6), direct ? "direct" : "buffered");
 
     return true;
 }

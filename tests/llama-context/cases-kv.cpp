@@ -20,6 +20,35 @@
 #include <vector>
 
 //
+// streamed state
+//
+
+// an odd size splits the tensor data into many pieces
+static constexpr size_t STREAM_BUF_SIZE = 61;
+
+static bool stream_write(void * user_data, const void * src, size_t size) {
+    auto & out = *(std::vector<uint8_t> *) user_data;
+    out.insert(out.end(), (const uint8_t *) src, (const uint8_t *) src + size);
+    return true;
+}
+
+struct stream_reader {
+    const std::vector<uint8_t> & data;
+    size_t pos       = 0;
+    bool   fail_last = false; // fail the read that would take the last bytes
+};
+
+static bool stream_read(void * user_data, void * dst, size_t size) {
+    auto & rd = *(stream_reader *) user_data;
+    if (size > rd.data.size() - rd.pos || (rd.fail_last && rd.pos + size == rd.data.size())) {
+        return false;
+    }
+    memcpy(dst, rd.data.data() + rd.pos, size);
+    rd.pos += size;
+    return true;
+}
+
+//
 // reference run
 //
 
@@ -474,6 +503,14 @@ struct case_state_restore_failure : ctx_test {
 
                 return nread == 0;
             }},
+            { "stream", [&]() {
+                std::vector<uint8_t> state;
+                GGML_ASSERT(get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state));
+
+                stream_reader rd { state, 0, true };
+
+                return llama_state_seq_set_data_stream(ctx.get(), stream_read, &rd, STREAM_BUF_SIZE, 0, LLAMA_STATE_SEQ_FLAGS_NONE) == 0;
+            }},
             { "device", [&]() {
                 std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
                 GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == state.size());
@@ -524,6 +561,80 @@ struct case_state_restore_failure : ctx_test {
 
             TLOG_TRC("%s: %s: logits match (max diff = %g)\n", __func__, name, (double) diff.diff_max);
         }
+
+        return case_result::pass();
+    }
+};
+
+// the streamed state API gives the bytes of the buffered one and restores them
+struct case_state_stream : ctx_test {
+    const char * name() const override { return "strm"; }
+
+    const char * description() const override {
+        return "save and restore through the streamed state API with a small buffer; a read that fails on the last bytes leaves the sequence empty";
+    }
+
+    case_result run(model_run & mr) const override {
+        // seq 0 is not in the last stream, so its state ends with the empty streams of the other sequences
+        ctx_opts opts;
+        opts.n_ctx      = 256;
+        opts.n_seq_max  = 2;
+        opts.kv_unified = 0;
+
+        auto ctx = mr.ctx(opts);
+        if (!ctx) {
+            return case_result::fail();
+        }
+
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        if (mem == nullptr) {
+            TLOG_INF("no memory to test\n");
+            return case_result::pass();
+        }
+
+        const llama_pos n = std::min<llama_pos>(32, mr.tokens.size());
+        CTX_REQUIRE(n >= 2, "the prompt is too short");
+
+        if (!decode_seq(ctx.get(), mr.tokens, 0, n - 1, 0, false)) {
+            return case_result::fail();
+        }
+
+        std::vector<uint8_t> state;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            return case_result::fail();
+        }
+
+        std::vector<uint8_t> streamed;
+        const size_t n_written = llama_state_seq_get_data_stream(ctx.get(), stream_write, &streamed, STREAM_BUF_SIZE, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+        CTX_REQUIRE(n_written == streamed.size(), "the streamed save returned a wrong size");
+        CTX_REQUIRE(blobs_equal(state, streamed), "the streamed save differs from llama_state_seq_get_data");
+
+        std::vector<float> logits_ref;
+        if (!decode_one(ctx.get(), mr.tokens[n - 1], n - 1, 0) || !get_current_logits(ctx.get(), logits_ref)) {
+            return case_result::fail();
+        }
+
+        if (!seq_rm(ctx.get(), 0)) {
+            return case_result::fail();
+        }
+
+        stream_reader rd { streamed };
+        const size_t n_read = llama_state_seq_set_data_stream(ctx.get(), stream_read, &rd, STREAM_BUF_SIZE, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+        CTX_REQUIRE(n_read == streamed.size() && rd.pos == streamed.size(), "the streamed restore failed");
+
+        std::vector<float> logits;
+        if (!decode_one(ctx.get(), mr.tokens[n - 1], n - 1, 0) || !get_current_logits(ctx.get(), logits)) {
+            return case_result::fail();
+        }
+
+        const logits_diff diff = compare_logits(logits_ref.data(), logits.data(), logits.size());
+        CTX_REQUIRE(diff.n_nan == 0 && diff.diff_max <= 1e-6f,
+                "the logits after the streamed restore differ (max diff = " + std::to_string(diff.diff_max) + ")");
+
+        stream_reader rd_fail { streamed, 0, true };
+        CTX_REQUIRE(llama_state_seq_set_data_stream(ctx.get(), stream_read, &rd_fail, STREAM_BUF_SIZE, 0, LLAMA_STATE_SEQ_FLAGS_NONE) == 0,
+                "a read that fails on the last bytes did not fail the restore");
+        CTX_REQUIRE(llama_memory_seq_pos_max(mem, 0) == -1, "the sequence is not empty after a failed streamed restore");
 
         return case_result::pass();
     }
@@ -857,6 +968,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_roundtrip>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
+    cases.push_back(std::make_unique<case_state_stream>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());

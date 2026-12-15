@@ -4138,6 +4138,160 @@ private:
     std::vector<uint8_t> temp_buffer;
 };
 
+// the pieces of tensor data that one host buffer holds, copied with one batched call
+struct llama_io_stream_pieces {
+    std::vector<ggml_tensor *> tensors;
+    std::vector<size_t> offsets;      // in the tensor
+    std::vector<size_t> sizes;
+    std::vector<size_t> data_offsets; // in the host buffer
+
+    void add(ggml_tensor * tensor, size_t offset, size_t size, size_t data_offset) {
+        tensors.push_back(tensor);
+        offsets.push_back(offset);
+        sizes.push_back(size);
+        data_offsets.push_back(data_offset);
+    }
+
+    bool empty() const {
+        return tensors.empty();
+    }
+
+    void clear() {
+        tensors.clear();
+        offsets.clear();
+        sizes.clear();
+        data_offsets.clear();
+    }
+};
+
+static constexpr size_t LLAMA_STATE_STREAM_BUF_SIZE = 16u << 20;
+
+// gives the state to a callback through a host buffer of fixed size, a large tensor range is split into pieces
+class llama_io_write_stream : public llama_io_write_i {
+public:
+    llama_io_write_stream(llama_state_write_callback cb, void * user_data, size_t buf_size) : cb(cb), user_data(user_data), buf(buf_size) {}
+
+    void write(const void * src, size_t size) override {
+        if (size > buf.size() - buf_len) {
+            flush();
+        }
+        if (size > buf.size()) {
+            emit(src, size);
+        } else {
+            memcpy(buf.data() + buf_len, src, size);
+            buf_len += size;
+        }
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        size_written += size;
+        while (size > 0) {
+            if (buf_len == buf.size()) {
+                flush();
+            }
+            const size_t n = std::min(size, buf.size() - buf_len);
+            pieces.add(tensor, offset, n, buf_len);
+            buf_len += n;
+            offset  += n;
+            size    -= n;
+        }
+    }
+
+    // give the buffered bytes to the callback
+    void flush() {
+        if (!pieces.empty()) {
+            std::vector<const ggml_tensor *> tensors(pieces.tensors.begin(), pieces.tensors.end());
+            ggml_backend_tensor_get_n(tensors.data(), buf.data(), pieces.offsets.data(), pieces.sizes.data(), pieces.data_offsets.data(), tensors.size());
+            pieces.clear();
+        }
+        if (buf_len > 0) {
+            emit(buf.data(), buf_len);
+            buf_len = 0;
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_written;
+    }
+
+private:
+    void emit(const void * src, size_t size) {
+        if (!cb(user_data, src, size)) {
+            throw std::runtime_error("the state write callback failed");
+        }
+    }
+
+    llama_state_write_callback cb;
+    void * user_data;
+
+    std::vector<uint8_t> buf;
+    size_t buf_len = 0;
+    size_t size_written = 0;
+
+    llama_io_stream_pieces pieces;
+};
+
+// takes the state from a callback through a host buffer of fixed size, the tensor data is set when the buffer is full
+class llama_io_read_stream : public llama_io_read_i {
+public:
+    llama_io_read_stream(llama_state_read_callback cb, void * user_data, size_t buf_size) : cb(cb), user_data(user_data), buf(buf_size) {}
+
+    void read(void * dst, size_t size) override {
+        pull(dst, size);
+        size_read += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        size_read += size;
+        while (size > 0) {
+            if (buf_len == buf.size()) {
+                flush();
+            }
+            const size_t n = std::min(size, buf.size() - buf_len);
+            pull(buf.data() + buf_len, n);
+            pieces.add(tensor, offset, n, buf_len);
+            buf_len += n;
+            offset  += n;
+            size    -= n;
+        }
+    }
+
+    // set the tensor data that is in the buffer
+    void flush() {
+        if (!pieces.empty()) {
+            ggml_backend_tensor_set_n(pieces.tensors.data(), buf.data(), pieces.offsets.data(), pieces.sizes.data(), pieces.data_offsets.data(), pieces.tensors.size());
+            pieces.clear();
+        }
+        buf_len = 0;
+    }
+
+    void discard() override {
+        pieces.clear();
+        buf_len = 0;
+    }
+
+    size_t n_bytes() override {
+        return size_read;
+    }
+
+private:
+    void pull(void * dst, size_t size) {
+        if (size > 0 && !cb(user_data, dst, size)) {
+            throw std::runtime_error("the state read callback failed");
+        }
+    }
+
+    llama_state_read_callback cb;
+    void * user_data;
+
+    std::vector<uint8_t> buf;
+    size_t buf_len = 0;
+    size_t size_read = 0;
+
+    llama_io_stream_pieces pieces;
+};
+
 class llama_io_write_device : public llama_io_write_i {
 public:
     llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
@@ -4556,6 +4710,66 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_data_stream(llama_seq_id seq_id, llama_state_write_callback write, void * user_data, size_t buf_size, llama_state_seq_flags flags) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        LLAMA_LOG_ERROR("%s: LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported\n", __func__);
+        return 0;
+    }
+
+    llama_io_write_stream io(write, user_data, buf_size > 0 ? buf_size : LLAMA_STATE_STREAM_BUF_SIZE);
+
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+
+        state_seq_write_data(io, seq_id, flags);
+        io.flush();
+
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_set_data_stream(llama_seq_id seq_id, llama_state_read_callback read, void * user_data, size_t buf_size, llama_state_seq_flags flags) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        LLAMA_LOG_ERROR("%s: LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported\n", __func__);
+        return 0;
+    }
+
+    llama_io_read_stream io(read, user_data, buf_size > 0 ? buf_size : LLAMA_STATE_STREAM_BUF_SIZE);
+
+    bool changed = false;
+
+    try {
+        uint32_t magic_read;
+        io.read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+
+        llama_seq_id seq_id_read;
+        io.read(&seq_id_read, sizeof(seq_id_read));
+
+        changed = true;
+        state_seq_read_data(io, seq_id, flags);
+        io.flush();
+
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
+        io.discard();
+
+        // the tensor data is set while the state is read, so a late failure (such as a bad checksum at the end) can find a part of it restored
+        if (changed && memory) {
+            memory->seq_rm(seq_id, -1, -1);
+        }
+
         return 0;
     }
 }
@@ -5695,6 +5909,18 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+size_t llama_state_seq_get_data_stream(llama_context * ctx, llama_state_write_callback write, void * user_data, size_t buf_size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data_stream(seq_id, write, user_data, buf_size, flags);
+}
+
+size_t llama_state_seq_set_data_stream(llama_context * ctx, llama_state_read_callback read, void * user_data, size_t buf_size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
+    return ctx->state_seq_set_data_stream(seq_id, read, user_data, buf_size, flags);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

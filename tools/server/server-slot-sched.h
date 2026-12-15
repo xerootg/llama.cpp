@@ -73,9 +73,6 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
-    // read from the disk tier, a failed restore drops it
-    bool from_disk = false;
-
     size_t size() const {
         size_t res = data.size();
 
@@ -97,7 +94,7 @@ struct server_prompt_cache_disk {
         uint64_t      seq  = 0; // insertion order, from the file name
     };
 
-    server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, size_t queue_max, const std::string & key, bool has_mtmd);
+    server_prompt_cache_disk(const std::string & dir, size_t limit_size, double min_free_pct, size_t queue_max, size_t stream_min, const std::string & key, bool has_mtmd);
     ~server_prompt_cache_disk();
 
     // take an exclusive lock on the dir, false if another process holds it
@@ -109,8 +106,9 @@ struct server_prompt_cache_disk {
     // write on the writer thread, or on the calling thread if queue_max == 0; blocks when the queue is full
     void spill(server_prompt_cache_state && state);
 
-    // write on the calling thread, after the queued writes are done; returns false if not written
-    bool write_sync(const server_prompt_cache_state & state);
+    // write the state of the slot `id_slot` from the contexts to a file, on the calling thread, after the queued writes are done
+    // the state is not copied to RAM, so the slot must not change until this returns; returns false if not written
+    bool write_stream(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     // wait for the queued writes
     void drain();
@@ -127,8 +125,10 @@ struct server_prompt_cache_disk {
     // the best entry for tokens_new that beats f_keep_best and f_sim_best, 0 if none
     uint64_t find_better(const server_tokens & tokens_new, float & f_keep_best, float & f_sim_best, int & lcp) const;
 
-    // read the entry into `out` and delete the file (also on failure)
-    bool take(uint64_t seq, server_prompt_cache_state & out, const llama_context * ctx);
+    // restore the entry into the slot `id_slot` and delete the file (also on failure); out: the prompt of the entry
+    // the state goes from the file to the contexts without a copy in RAM
+    // applied: the slot state was changed, also when false is returned - then the slot must be cleared
+    bool take(uint64_t seq, server_prompt & out, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool & applied);
 
     size_t size() const;
     size_t n_entries() const;
@@ -141,11 +141,24 @@ struct server_prompt_cache_disk {
     const size_t      limit_size;   // in bytes, 0 = no limit
     const double      min_free_pct; // keep this part of the file system free
     const size_t      queue_max;    // entries that wait for the writer
+    const size_t      stream_min;   // in bytes, write_stream() is used for states of this size or more
     const std::string key;
     const bool        has_mtmd;
 
 private:
-    bool write(const server_prompt_cache_state & state, uint64_t seq_req);
+    // where write() gets the state blobs: host copies, or the contexts of a slot
+    struct state_src {
+        const server_prompt_data * data = nullptr;
+
+        llama_context * ctx_tgt = nullptr;
+        llama_context * ctx_dft = nullptr;
+        int32_t         id_slot = -1;
+    };
+
+    // log and drop on any error
+    bool write(const server_prompt & prompt, const state_src & src, uint64_t seq_req);
+
+    bool write_file(const server_prompt & prompt, const state_src & src, uint64_t seq_req);
 
     // delete the oldest entries for the cap and the free space floor; false if there is still no room
     bool make_room(uint64_t size_new);
@@ -191,7 +204,9 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // save the state of the slot `id_slot`; returns false if not saved
+    // a large state that goes to the disk tier is written from the contexts on the calling thread, else it is copied to RAM first
+    bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -209,10 +224,18 @@ struct server_prompt_cache {
     // write all entries to the disk tier, on the calling thread
     void flush_to_disk();
 
+private:
+    // an entry with the same lora config holds all of `prompt`
+    bool has_prompt(const server_prompt & prompt) const;
+
+    // remove the entries that are fully contained in `prompt`, they are obsolete
+    void erase_prefixes(const server_prompt & prompt);
+
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+
     // call after the state of the last alloc() is filled: an entry that does not fit in RAM goes to the disk tier
     void on_saved();
 
-private:
     // remove the oldest entry, move it to the disk tier if there is one
     void evict_front();
 
