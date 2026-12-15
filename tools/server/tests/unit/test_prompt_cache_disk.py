@@ -12,8 +12,11 @@ PROMPT_B = "The sun was hot and the sky was blue. Tom went to the beach with his
 
 
 @pytest.fixture(autouse=True)
-def create_server():
+def create_server(monkeypatch):
     global server
+    # the default keeps 20% of the file system free; a CI runner's temp drive can be fuller than that
+    # (the Windows runner: about 25 GiB free of 150), then every write is refused and these tests fail
+    monkeypatch.setenv("LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT", "0")
     server = ServerPreset.tinyllama2()
     server.n_slots = 1
     server.cache_ram = 0  # disk tier only
@@ -58,6 +61,20 @@ def test_prompt_cache_disk_restore(tmp_path, monkeypatch, stream_mib):
 
     # the restored file is deleted, prompt B is now on disk
     assert len(disk_files(tmp_path)) == 1
+
+
+def test_prompt_cache_disk_min_free(tmp_path, monkeypatch):
+    global server
+    # no file system has 100% free: the entry is dropped and the request still succeeds
+    monkeypatch.setenv("LLAMA_PROMPT_CACHE_DISK", str(tmp_path))
+    monkeypatch.setenv("LLAMA_PROMPT_CACHE_DISK_QUEUE", "0")
+    monkeypatch.setenv("LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT", "100")
+    server.start()
+
+    complete(PROMPT_A)
+    complete(PROMPT_B)
+    assert disk_files(tmp_path) == []
+    assert glob.glob(os.path.join(tmp_path, "pc-*.tmp")) == []
 
 
 def test_prompt_cache_disk_corrupt(tmp_path, monkeypatch):
