@@ -1202,7 +1202,14 @@ llama_model_glm5_next::graph::build_dsa_layer(
         sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
 
         // the selection replaces the kq_mask: split it into the streams of the K view
-        const int64_t n_stream = k->ne[3];
+        // patch 0058: with holes the view spans more streams than the ubatch has sequences, split by the sequences
+        // and the padding below fills the hole streams
+        const int64_t ns = k->ne[3];
+        int64_t n_stream = ns;
+        if (inp_kpool->stream_pad != nullptr) {
+            GGML_ASSERT(inp_kpool->stream_pad->ne[0] % ns == 0);
+            n_stream = sel->ne[1] / (inp_kpool->stream_pad->ne[0] / ns);
+        }
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     } else {
