@@ -1061,7 +1061,9 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], 0);
     ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], ggml_row_size(rows->type, n_embd_indexer));
 
-    ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
+    // the KT quant recipes store this table quantized (the in-tree quantizer excludes it); the add needs f32
+    ggml_tensor * kpool_ape = ggml_is_quantized(layer.indexer_kpool_ape->type) ? ggml_cast(ctx0, layer.indexer_kpool_ape, GGML_TYPE_F32) : layer.indexer_kpool_ape;
+    ggml_tensor * logits = ggml_add(ctx0, pg, kpool_ape);
     logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, head_dim, n_new]
     // fold the pool axis into rows, soft_max maps ne[2] to CUDA gridDim.y which caps at 65535
     ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_embd_indexer*n_new));
