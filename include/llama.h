@@ -965,6 +965,33 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Callbacks of the streamed state functions below; return false to stop with an error
+    typedef bool (*llama_state_write_callback)(void * user_data, const void * src, size_t size);
+    typedef bool (*llama_state_read_callback)(void * user_data, void * dst, size_t size);
+
+    // Same bytes as llama_state_seq_get_data_ext, given to `write` in order and in pieces
+    // The tensor data goes through a host buffer of buf_size bytes (0 = 16 MiB), so the host memory use does not grow with the state size
+    // LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported
+    // Returns the number of bytes written, 0 on failure
+    LLAMA_API size_t llama_state_seq_get_data_stream(
+            struct llama_context * ctx,
+      llama_state_write_callback   write,
+                            void * user_data,
+                          size_t   buf_size,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    // Restore a state written by llama_state_seq_get_data_stream or llama_state_seq_get_data_ext, `read` must fill exactly `size` bytes per call
+    // A restore that fails part way, also when `read` fails on the last bytes, leaves the sequence empty
+    // Returns the number of bytes read, 0 on failure
+    LLAMA_API size_t llama_state_seq_set_data_stream(
+            struct llama_context * ctx,
+       llama_state_read_callback   read,
+                            void * user_data,
+                          size_t   buf_size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
     //
     // Decoding
     //
