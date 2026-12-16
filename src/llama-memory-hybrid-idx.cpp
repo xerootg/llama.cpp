@@ -271,6 +271,13 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
     }
 }
 
+void llama_memory_hybrid_idx::set_n_ctx_seqs(const std::vector<uint32_t> & n_ctx_seqs) {
+    llama_memory_hybrid::set_n_ctx_seqs(n_ctx_seqs);
+    if (mem_idx) {
+        mem_idx->set_n_ctx_seqs(n_ctx_seqs);
+    }
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
 

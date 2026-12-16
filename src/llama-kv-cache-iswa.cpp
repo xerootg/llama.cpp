@@ -148,6 +148,11 @@ llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
 }
 
+void llama_kv_cache_iswa::set_n_ctx_seqs(const std::vector<uint32_t> & n_ctx_seqs) {
+    kv_base->set_n_ctx_seqs(n_ctx_seqs);
+    kv_swa ->set_n_ctx_seqs(n_ctx_seqs);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_base->memory_breakdown();
     for (const auto & buft_size : kv_swa->memory_breakdown()) {
@@ -260,13 +265,12 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_base->state_read(io, seq_id, flags);
-
     try {
-        kv_swa->state_read(io, seq_id, flags);
+        kv_base->state_read(io, seq_id, flags);
+        kv_swa ->state_read(io, seq_id, flags);
     } catch (...) {
-        // the base part is already restored - undo it, so that a failed restore leaves nothing behind
-        kv_base->state_clear(seq_id);
+        // a failed restore leaves the sequence empty in both caches
+        state_clear(seq_id);
 
         throw;
     }

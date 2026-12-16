@@ -96,6 +96,8 @@ class ServerProcess:
     server_reranking: bool | None = False
     server_metrics: bool | None = False
     kv_unified: bool | None = False
+    ctx_per_slot: List[int] | None = None
+    ctx_per_slot_headroom: int | None = None
     swa_full: bool | None = False
     server_slots: bool | None = False
     pooling: str | None = None
@@ -246,6 +248,10 @@ class ServerProcess:
             server_args.extend(["--ctx-size", self.n_ctx])
         if self.n_slots:
             server_args.extend(["--parallel", self.n_slots])
+        if self.ctx_per_slot:
+            server_args.extend(["--ctx-per-slot", ",".join(str(n) for n in self.ctx_per_slot)])
+        if self.ctx_per_slot_headroom is not None:
+            server_args.extend(["--ctx-per-slot-headroom", self.ctx_per_slot_headroom])
         if self.ctk:
             server_args.extend(["-ctk", self.ctk])
         if self.ctv:

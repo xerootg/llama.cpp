@@ -504,6 +504,11 @@ void llama_memory_recurrent::set_rs_valid(const llama_ubatch & ubatch) {
     }
 }
 
+void llama_memory_recurrent::set_n_ctx_seqs(const std::vector<uint32_t> & n_ctx_seqs) {
+    // the state of a sequence has the same size at any context
+    GGML_UNUSED(n_ctx_seqs);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
     return ctxs_bufs.memory_breakdown();
 }

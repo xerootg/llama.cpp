@@ -295,6 +295,19 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# the sequences with their own context sizes again, with one ubatch over streams that are not contiguous (patch 0058);
+# only glm5-next's graph pads the streams between them
+llama_test(
+    test-llama-context
+    NAME test-llama-context-stream-holes
+    LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/glm5-next-moe.gguf" --test "^ctx_seqs$"
+)
+set_tests_properties(test-llama-context-stream-holes PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;LLAMA_KV_STREAM_HOLES=1"
+)
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

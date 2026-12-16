@@ -138,6 +138,25 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_batch = params.n_ubatch;
         }
 
+        if (!params.ctx_per_slot.empty()) {
+            // one KV stream per slot, each sized to its slot
+            if (params.n_parallel < 0) {
+                params.n_parallel = (int32_t) params.ctx_per_slot.size();
+            }
+            if (params.n_parallel != (int32_t) params.ctx_per_slot.size()) {
+                SRV_ERR("--ctx-per-slot has %zu values, --parallel is %d\n", params.ctx_per_slot.size(), params.n_parallel);
+                return false;
+            }
+            if (params.kv_unified || params.kv_unified_per_slot > 0) {
+                SRV_ERR("%s", "--ctx-per-slot needs a non-unified KV cache (no --kv-unified, no --kv-unified-per-slot)\n");
+                return false;
+            }
+            params.n_ctx = 0;
+            for (const uint32_t n : params.ctx_per_slot) {
+                params.n_ctx += (int32_t) n;
+            }
+        }
+
         if (params.n_parallel < 0) {
             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
 

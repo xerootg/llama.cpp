@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <stdexcept>
 #include <vector>
 
 struct llama_ubatch;
@@ -153,6 +154,13 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
+
+    // give sequence s at most n_ctx_seqs[s] cells (llama_context_params::n_ctx_seqs), called once after construction;
+    // a memory that keeps a context per sequence and cannot size it per sequence refuses
+    virtual void set_n_ctx_seqs(const std::vector<uint32_t> & n_ctx_seqs) {
+        GGML_UNUSED(n_ctx_seqs);
+        throw std::runtime_error("this model's memory does not support a context per sequence");
+    }
 
     //
     // state write/read

@@ -1660,6 +1660,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED_PER_SLOT").set_examples({ LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
+        { "--ctx-per-slot" }, "N0,N1,...",
+        "context size of each slot, one value per slot, instead of -c split evenly (default: unset).\n"
+        "sets --parallel to the number of values; needs a non-unified KV cache. a request goes to the smallest\n"
+        "free slot that fits it, and a conversation that fills its slot moves to a larger free one",
+        [](common_params & params, const std::string & value) {
+            params.ctx_per_slot.clear();
+            for (const auto & v : string_split<std::string>(value, ',')) {
+                const long n = std::stol(v);
+                if (n <= 0) {
+                    throw std::invalid_argument("error: every --ctx-per-slot value must be > 0\n");
+                }
+                params.ctx_per_slot.push_back((uint32_t) n);
+            }
+        }
+    ).set_env("LLAMA_ARG_CTX_PER_SLOT").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
+        { "--ctx-per-slot-headroom" }, "N",
+        string_format("with --ctx-per-slot: tokens a request without n_predict is expected to generate, when picking the slot it fits in (default: %d)", params.ctx_slot_headroom),
+        [](common_params & params, int value) {
+            params.ctx_slot_headroom = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CTX_PER_SLOT_HEADROOM").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
         {"-n", "--predict", "--n-predict"}, "N",
         string_format(
             ex == LLAMA_EXAMPLE_COMPLETION

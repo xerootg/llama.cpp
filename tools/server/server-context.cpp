@@ -567,7 +567,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, n_ctx, ctx_tgt, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1684,6 +1684,7 @@ private:
 
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+        slot_sched.n_ctx_headroom         = params_base.ctx_slot_headroom;
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
@@ -1727,7 +1728,7 @@ private:
 
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
-                params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
+                params_base.n_parallel, n_ctx_slot_max(), params_base.kv_unified ? "true" : "false");
 
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -1774,7 +1775,7 @@ private:
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
-            slot.n_ctx   = n_ctx_slot();
+            slot.n_ctx   = n_ctx_slot(i);
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -2059,7 +2060,7 @@ private:
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
             // patch 0061: a slot with a prompt ubatch in pieces is busy
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing() || slot.pp_pending, slot.t_last_used, &slot.prompt });
+            res.push_back({ slot.id, slot.task.get(), slot.is_processing() || slot.pp_pending, slot.t_last_used, &slot.prompt, false, slot.n_ctx });
         }
         return res;
     }
@@ -2151,8 +2152,9 @@ private:
             const auto mtime     = ec ? 0 : (long long) std::filesystem::last_write_time(path, ec).time_since_epoch().count();
             key += string_format(";file_size=%" PRIu64 ";mtime=%lld", ec ? 0 : (uint64_t) file_size, ec ? 0 : mtime);
         }
+        // the entries can be restored into any slot that has room for them, the key only follows the largest slot
         key += string_format(";n_ctx_slot=%d;type_k=%s;type_v=%s;mtmd=%d",
-                slots.empty() ? 0 : slots[0].n_ctx, ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v), mctx != nullptr);
+                slots.empty() ? 0 : n_ctx_slot_max(), ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v), mctx != nullptr);
         key += string_format(";rope=%d,%g,%g;yarn=%g,%g,%g,%g,%d", (int) params_base.rope_scaling_type, params_base.rope_freq_base, params_base.rope_freq_scale,
                 params_base.yarn_ext_factor, params_base.yarn_attn_factor, params_base.yarn_beta_fast, params_base.yarn_beta_slow, params_base.yarn_orig_ctx);
 
@@ -2287,6 +2289,126 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // the sampler of the slot runs on the backend when the task allows it
+    void set_backend_sampler(const server_slot & slot, const server_task & task) const {
+        const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+
+        bool use_backend_sampling = task.params.sampling.backend_sampling;
+
+        // TODO: getting pre sampling logits is not yet supported with backend sampling
+        use_backend_sampling &= !need_pre_sample_logits;
+
+        // TODO: check verify if this actually works with TTS
+        use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+
+        // TODO: tmp until backend sampling is fully implemented
+        if (use_backend_sampling) {
+            llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+        } else {
+            llama_set_sampler(ctx_tgt, slot.id, nullptr);
+        }
+    }
+
+    // --ctx-per-slot: the free slot dst, larger than src, continues from src's conversation. The cells of a KV stream
+    // are copied by index, so a state only goes to a larger slot. dst's own conversation goes to the prompt cache
+    // first; src keeps its copy as a cached prompt.
+    void copy_prompt_to_larger(const server_slot & src, server_slot & dst) {
+        GGML_ASSERT(dst.n_ctx > src.n_ctx && !dst.is_processing() && !dst.pp_pending);
+
+        if (prompt_cache && dst.prompt_save(*prompt_cache)) {
+            prompt_cache->update();
+        }
+
+        src.copy_prompt_to(dst);
+    }
+
+    // --ctx-per-slot: a generating conversation that fills its slot continues in the smallest larger free slot. The
+    // two slots swap their contents: the task and everything that goes with it move, the slot ids and contexts stay.
+    // Returns false, and changes nothing, when no larger slot is free or the task cannot move.
+    bool move_to_larger_slot(server_slot & slot) {
+        server_slot * dst = larger_free_slot(slot);
+        if (dst == nullptr) {
+            return false;
+        }
+
+        const int id_src = slot.id;
+        const int id_dst = dst->id;
+
+        SLT_INF(slot, "the conversation (%d tokens) fills the slot (n_ctx = %d), it continues in slot %d (n_ctx = %d)\n",
+                slot.prompt.n_tokens(), slot.n_ctx, id_dst, dst->n_ctx);
+
+        copy_prompt_to_larger(slot, *dst);
+
+        // the drafter keeps its own state per sequence
+        if (spec) {
+            std::vector<uint8_t> data_spec;
+            if (common_speculative_get_state(spec.get(), id_src, data_spec)) {
+                common_speculative_set_state(spec.get(), id_dst, data_spec);
+            }
+        }
+
+        // swap the contents, then give each slot back its id and context
+        std::swap(slot, *dst);
+        std::swap(slot.id,    dst->id);
+        std::swap(slot.n_ctx, dst->n_ctx);
+
+        // the backend sampler is registered per sequence
+        llama_set_sampler(ctx_tgt, id_src, nullptr);
+        set_backend_sampler(*dst, *dst->task);
+
+        SLT_DBG(*dst, "%s", "__TEST_TAG_SLOT_MOVED__\n");
+
+        return true;
+    }
+
+    // move every generating conversation that fills its slot to a larger free slot (--ctx-per-slot)
+    // finish_unmoved: the ones that cannot move stop, as a full slot does without --ctx-per-slot (without context shift)
+    void move_outgrown_slots(bool finish_unmoved) {
+        if (params_base.ctx_per_slot.empty()) {
+            return;
+        }
+        for (size_t i = 0; i < slots.size(); i++) {
+            server_slot & slot = slots[i];
+            if (slot.state != SLOT_STATE_GENERATING || slot.prompt.n_tokens() + 1 < slot.n_ctx || move_to_larger_slot(slot)) {
+                continue;
+            }
+            if (finish_unmoved && !params_base.ctx_shift && slot.task && slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+                !slot.task->is_parent() && !slot.task->is_child()) {
+                // a larger slot was free when the last token came, a new task took it since
+                slot.truncated      = true;
+                slot.stop           = STOP_TYPE_LIMIT;
+                slot.has_next_token = false;
+
+                SLT_INF(slot, "no larger slot is free, stopped at the end of the context, n_ctx = %d\n", slot.n_ctx);
+
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
+            }
+        }
+    }
+
+    // the smallest larger free slot a generating conversation can move to, nullptr if none (--ctx-per-slot)
+    // a task that shares its prompt with other slots, or drives its own decode loop, stays where it is
+    server_slot * larger_free_slot(const server_slot & slot) {
+        if (params_base.ctx_per_slot.empty() || !slot.task || slot.state != SLOT_STATE_GENERATING || slot.pp_pending ||
+            slot.task->is_parent() || slot.task->is_child() || slot.audio_stream ||
+            slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+            return nullptr;
+        }
+
+        server_slot * res = nullptr;
+        for (auto & other : slots) {
+            if (other.is_processing() || other.pp_pending || other.n_ctx <= slot.n_ctx) {
+                continue;
+            }
+            if (res == nullptr || other.n_ctx < res->n_ctx || (other.n_ctx == res->n_ctx && other.t_last_used < res->t_last_used)) {
+                res = &other;
+            }
+        }
+        return res;
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
@@ -2405,22 +2527,7 @@ private:
                 return false;
             }
 
-            const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
-
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
-
-            // TODO: getting pre sampling logits is not yet supported with backend sampling
-            use_backend_sampling &= !need_pre_sample_logits;
-
-            // TODO: check verify if this actually works with TTS
-            use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
-
-            // TODO: tmp until backend sampling is fully implemented
-            if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
-            } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
-            }
+            set_backend_sampler(slot, task);
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
@@ -2530,7 +2637,8 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        // --ctx-per-slot: unless a larger slot is free, then pre_decode() moves the conversation there
+        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx && larger_free_slot(slot) == nullptr) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT;
             slot.has_next_token = false;
@@ -2998,9 +3106,9 @@ private:
         return true;
     }
 
-    std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
+    std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot, int32_t n_ctx_need) {
         std::vector<server_slot *> free_slots;
-        for (int id : slot_sched.get_free_slots(get_slot_infos(), n_slots_needed, exclude_id_slot)) {
+        for (int id : slot_sched.get_free_slots(get_slot_infos(), n_slots_needed, exclude_id_slot, n_ctx_need)) {
             free_slots.push_back(get_slot_by_id(id));
         }
         return free_slots;
@@ -3401,6 +3509,9 @@ private:
                     }
 
 
+                    // --ctx-per-slot: a conversation that filled its slot gets a larger free one before a new task can
+                    move_outgrown_slots(false);
+
                     // patch 0055: a lower class takes a slot that holds a top-class conversation only when no other is free
                     auto slot_infos = get_slot_infos();
                     {
@@ -3439,7 +3550,7 @@ private:
                     if (task.is_parent()) {
                         // try getting free slots for all child tasks
                         size_t n_child_tasks = task.child_tasks.size();
-                        child_slots = get_free_slots(n_child_tasks, slot->id);
+                        child_slots = get_free_slots(n_child_tasks, slot->id, slot_sched.n_ctx_need(task));
                         if (child_slots.size() < n_child_tasks) {
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
                             queue_tasks.defer(std::move(task));
@@ -3448,7 +3559,10 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (plan.id_slot_src != -1) {
+                        // --ctx-per-slot: the task's conversation has outgrown the slot that holds it
+                        copy_prompt_to_larger(*get_slot_by_id(plan.id_slot_src), *slot);
+                    } else if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -4468,6 +4582,9 @@ private:
     }
 
     void pre_decode() {
+        // --ctx-per-slot: the conversations that fill their slot move to larger ones
+        move_outgrown_slots(true);
+
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -6093,9 +6210,28 @@ private:
         });
     }
 
-    // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-    int n_ctx_slot() const {
-        int res = llama_n_ctx_seq(ctx_tgt);
+    // the context of each slot, by slot id
+    std::vector<int> slots_n_ctx() const {
+        std::vector<int> res;
+        for (int i = 0; i < params_base.n_parallel; i++) {
+            res.push_back(n_ctx_slot(i));
+        }
+        return res;
+    }
+
+    // the largest slot context
+    int n_ctx_slot_max() const {
+        int res = 0;
+        for (int i = 0; i < params_base.n_parallel; i++) {
+            res = std::max(res, n_ctx_slot(i));
+        }
+        return res;
+    }
+
+    // context size of slot id_slot (its own with --ctx-per-slot), capped by --kv-unified-per-slot and by the training
+    // context of the model
+    int n_ctx_slot(int id_slot) const {
+        int res = llama_n_ctx_of_seq(ctx_tgt, id_slot);
 
         if (params_base.kv_unified_per_slot > 0) {
             res = std::min(res, params_base.kv_unified_per_slot);
@@ -6294,7 +6430,8 @@ server_context_meta server_context::get_meta() const {
         /* has_audio_stream        */ impl->mtmd_cap.audio_stream,
         /* tts_voices              */ std::move(tts_voices),
         /* json_ui_settings        */ impl->json_ui_settings,
-        /* slot_n_ctx              */ impl->n_ctx_slot(),
+        /* slot_n_ctx              */ impl->n_ctx_slot_max(),
+        /* slots_n_ctx             */ impl->params_base.ctx_per_slot.empty() ? std::vector<int>() : impl->slots_n_ctx(),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
         /* chat_params             */ impl->chat_params,
@@ -6770,6 +6907,10 @@ static json get_res_props(const server_context_meta & meta, const common_params 
     }
     if (!meta.tts_voices.empty()) {
         props["voices"] = meta.tts_voices;
+    }
+    // --ctx-per-slot: the context of each slot by id, for routing by size (also in /slots)
+    if (!meta.slots_n_ctx.empty()) {
+        props["slots_n_ctx"] = meta.slots_n_ctx;
     }
     if (params.use_jinja) {
         if (!tmpl_tools.empty()) {
