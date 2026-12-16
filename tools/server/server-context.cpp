@@ -2388,8 +2388,26 @@ private:
         }
     }
 
+    // patch 0055: LLAMA_SLOT_RESERVE=<n> keeps the last n free slots for the top client class, so its request joins
+    // the running batch at the next step instead of waiting for a slot. True when a task of client_priority must not
+    // take a free slot.
+    bool free_slots_reserved_for_top(int32_t client_priority) const {
+        static const int reserve = env_int("LLAMA_SLOT_RESERVE", 0);
+        const auto & cls = client_classes();
+        if (reserve <= 0 || !cls.enabled || client_priority >= cls.top) {
+            return false;
+        }
+        int n_free = 0;
+        for (const auto & s : slots) {
+            n_free += s.is_processing() ? 0 : 1;
+        }
+        return n_free <= reserve;
+    }
+
     // the smallest larger free slot a generating conversation can move to, nullptr if none (--ctx-per-slot)
-    // a task that shares its prompt with other slots, or drives its own decode loop, stays where it is
+    // a task that shares its prompt with other slots, or drives its own decode loop, stays where it is. The move takes
+    // a free slot as a new task would: not one of the slots LLAMA_SLOT_RESERVE keeps for the top client class, and a
+    // slot holding a top-class conversation only when no other larger slot is free (patch 0055).
     server_slot * larger_free_slot(const server_slot & slot) {
         if (params_base.ctx_per_slot.empty() || !slot.task || slot.state != SLOT_STATE_GENERATING || slot.pp_pending ||
             slot.task->is_parent() || slot.task->is_child() || slot.audio_stream ||
@@ -2397,12 +2415,34 @@ private:
             return nullptr;
         }
 
+        const int32_t priority = slot.task->params.client_priority;
+        if (free_slots_reserved_for_top(priority)) {
+            return nullptr;
+        }
+
+        const auto & cls = client_classes();
+        const auto keep_for_top = [&](const server_slot & s) {
+            return cls.enabled && priority < cls.top && s.last_priority >= cls.top && s.prompt.n_tokens() > 0;
+        };
+
         server_slot * res = nullptr;
         for (auto & other : slots) {
             if (other.is_processing() || other.pp_pending || other.n_ctx <= slot.n_ctx) {
                 continue;
             }
-            if (res == nullptr || other.n_ctx < res->n_ctx || (other.n_ctx == res->n_ctx && other.t_last_used < res->t_last_used)) {
+            if (res == nullptr) {
+                res = &other;
+                continue;
+            }
+            const bool keep_other = keep_for_top(other);
+            const bool keep_res   = keep_for_top(*res);
+            if (keep_other != keep_res) {
+                if (!keep_other) {
+                    res = &other;
+                }
+                continue;
+            }
+            if (other.n_ctx < res->n_ctx || (other.n_ctx == res->n_ctx && other.t_last_used < res->t_last_used)) {
                 res = &other;
             }
         }
@@ -3490,22 +3530,10 @@ private:
 
                     const int id_task = task.id;
 
-                    // patch 0055: LLAMA_SLOT_RESERVE=<n> keeps the last n free slots for the top client class, so its
-                    // request joins the running batch at the next step instead of waiting for a slot
-                    {
-                        static const int reserve = env_int("LLAMA_SLOT_RESERVE", 0);
-                        const auto & cls = client_classes();
-                        if (reserve > 0 && cls.enabled && task.params.client_priority < cls.top && task.id_slot == -1) {
-                            int n_free = 0;
-                            for (const auto & s : slots) {
-                                n_free += s.is_processing() ? 0 : 1;
-                            }
-                            if (n_free <= reserve) {
-                                SRV_DBG("slot reserved for the top client class, defer task, id_task = %d\n", id_task);
-                                queue_tasks.defer(std::move(task));
-                                break;
-                            }
-                        }
+                    if (task.id_slot == -1 && free_slots_reserved_for_top(task.params.client_priority)) {
+                        SRV_DBG("slot reserved for the top client class, defer task, id_task = %d\n", id_task);
+                        queue_tasks.defer(std::move(task));
+                        break;
                     }
 
 

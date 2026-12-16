@@ -359,7 +359,8 @@ llama-server -m model.gguf --ctx-per-slot 1048576,204800,204800,204800,204800
 ```
 
 The list sets the number of slots (`--parallel`, if given, must match it), and `-c` is ignored: the context is the sum.
-Each value is rounded up to a multiple of 256. The KV cache must not be unified (one KV stream per slot).
+Each value is rounded up to a multiple of 256. The KV cache must not be unified (one KV stream per slot). A single
+value is one slot of that size, the same as `-c N --parallel 1`.
 
 - **Which slot a request gets.** A request needs its prompt plus `n_predict` tokens, or plus `--ctx-per-slot-headroom`
   (default 4096) when it has no `n_predict`. It goes to the smallest free slot of at least that size (empty slots and
@@ -374,14 +375,18 @@ Each value is rounded up to a multiple of 256. The KV cache must not be unified 
   state go along; the slot ids and sizes stay). The slot it left keeps a copy of the conversation as a cached prompt.
   When no larger slot is free, the request stops at the end of its slot as it does without `--ctx-per-slot`
   (`truncated`, or a context shift with `--context-shift`). A conversation that shares its prompt with other slots
-  (`n_cmpl`) does not move.
+  (`n_cmpl`) does not move. A move takes a free slot as a new request would: with client classes, a lower-class
+  conversation does not move into the slots `LLAMA_SLOT_RESERVE` keeps for the top class, and moves into a slot that
+  holds a top-class conversation only when no other larger slot is free.
 - **The prompt cache** (RAM and disk tiers) and the context checkpoints hold sequence states that restore into any slot
   with room for them. An entry with more tokens than a slot is never restored into that slot; the KV cache also refuses
   such a restore and leaves the slot empty.
 - **Memory.** The KV tensors keep one stride for all streams, the largest size, because a batch views the streams of all
   its sequences at once. With elastic KV (`LLAMA_ELASTIC_KV=1`, a GPU with virtual memory management) each stream maps
   only the cells it uses, at most its own size, so a smaller slot never holds the memory of a larger one. Without it
-  every stream is allocated at the largest size, and the log says so.
+  (no GPU virtual memory management: CPU, Metal, Vulkan, or a build without it) every stream is allocated at the
+  largest size, so `1048576,204800,204800,204800,204800` takes the memory of five 1M slots; the log warns with both
+  sizes. Slot selection and moves still work there, the memory saving does not.
 - **Reporting.** `/slots` gives each slot's `n_ctx`, and `/props` gives the list as `slots_n_ctx` (by slot id), so a load
   balancer can route by size. `default_generation_settings.n_ctx` in `/props` is the largest slot.
 - A model whose memory cannot size its context per sequence (the DeepSeek-style sparse caches, for example) refuses

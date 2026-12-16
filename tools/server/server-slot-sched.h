@@ -285,7 +285,8 @@ struct server_slot_sched {
     int32_t n_ctx_need(const server_task & task) const;
 
     // idle slots that lose the least by being reused: among the slots that fit n_ctx_need (the largest ones when none
-    // does), the smallest first, then empty slots first, then the least recently used ones
+    // does), the slots kept for the top client class last, then the smallest first, then empty slots first, then the
+    // least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot, int32_t n_ctx_need) const;
 
     // lora: the lora config of the task

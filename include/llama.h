@@ -443,6 +443,7 @@ extern "C" {
         // NULL = n_ctx split evenly. When set, n_ctx is ignored (the context's n_ctx becomes the sum) and the KV cache
         // must not be unified. Each KV stream holds only its own sequence's cells; the stream stride is the largest size,
         // so the memory a smaller stream does not use is only saved when the KV buffers are mapped on use (elastic KV).
+        // With n_seq_max == 1 the one value is simply n_ctx.
         const uint32_t * n_ctx_seqs;
     };
 

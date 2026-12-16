@@ -1526,13 +1526,13 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
         return a->t_last_used < b->t_last_used;
     });
 
-    // patch 0055: the slots kept for the top client class go last
-    std::stable_partition(free_slots.begin(), free_slots.end(), [](const server_slot_info * s) { return !s->keep_for_top; });
-
     // the smallest slot that fits, the larger ones stay free for longer conversations
     std::stable_sort(free_slots.begin(), free_slots.end(), [](const server_slot_info * a, const server_slot_info * b) {
         return a->n_ctx < b->n_ctx;
     });
+
+    // patch 0055: the slots kept for the top client class go last, whatever their size
+    std::stable_partition(free_slots.begin(), free_slots.end(), [](const server_slot_info * s) { return !s->keep_for_top; });
 
     free_slots.resize(std::min(free_slots.size(), n_slots_needed));
 

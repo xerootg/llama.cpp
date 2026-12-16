@@ -1078,8 +1078,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             if (elastic_ms) {
                 // patch 0052: copy only the source's mapped cells; the rest of the destination may be the shared
-                // backing chunk, which must not be written
-                const uint32_t nc = elastic_cells_s[ssrc];
+                // backing chunk, which must not be written. A smaller destination stream gets only its own cells,
+                // seq_cp checked that the sequence fits in them (n_ctx_seqs)
+                const uint32_t nc = std::min(elastic_cells_s[ssrc], v_cells[sdst].size());
                 if (elastic_cells_s[sdst] < nc) {
                     elastic_fit_stream(sdst, nc, false, false, "stream copy");
                 }
@@ -1122,7 +1123,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 std::any_of(layers.begin(), layers.end(), [&](const auto & layer) {
                     return hparams.has_rope(layer.il);
                 })) {
-            // the shift graph views every cell (kimi-k3-spark patch 0045: map them all)
+            // the shift graph views every cell of each stream (kimi-k3-spark patch 0045: map them all)
             elastic_fit(get_size(), false, "K-shift");
 
             ggml_backend_sched_reset(sched);
@@ -1613,7 +1614,7 @@ void llama_kv_cache::elastic_fit_used_ms(bool shrink, const char * why) {
 }
 
 bool llama_kv_cache::elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrink, bool may_refuse, const char * why, bool check_avail) {
-    n_cells = std::min(n_cells, get_size());
+    n_cells = std::min(n_cells, v_cells[s].size()); // a stream never maps past its own cells (n_ctx_seqs)
     if (n_cells == elastic_cells_s[s]) {
         return true;
     }
@@ -1670,7 +1671,7 @@ bool llama_kv_cache::elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrin
         mapped += r;
     }
     LLAMA_LOG_INFO("%s: elastic KV %s%s(%s) stream %u: %u -> %u of %u cells, %.1f MiB mapped in all streams (%.1f ms)\n", __func__,
-        elastic_tag, elastic_tag[0] ? " " : "", why, s, old, n_cells, get_size(), mapped/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
+        elastic_tag, elastic_tag[0] ? " " : "", why, s, old, n_cells, v_cells[s].size(), mapped/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
     return true;
 }
 
@@ -1894,14 +1895,23 @@ void llama_kv_cache::set_n_ctx_seqs(const std::vector<uint32_t> & n_ctx_seqs) {
     GGML_ASSERT(n_stream > 1 && n_ctx_seqs.size() == n_stream);
 
     std::string list;
+    uint64_t n_cells = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         // a cache smaller than the context (the SWA window) stays as it is
         v_cells[s].resize(std::min(kv_size, n_ctx_seqs[s]));
         list += (list.empty() ? "" : ",") + std::to_string(v_cells[s].size());
+        n_cells += v_cells[s].size();
     }
 
-    LLAMA_LOG_INFO("%s:%s%s cells per stream = %s (stride %u)%s\n", __func__, elastic_tag[0] ? " " : "", elastic_tag, list.c_str(), kv_size,
-        elastic_ms ? ", each stream maps only its own cells" : ", without elastic KV every stream is allocated at the stride");
+    if (elastic_ms || n_cells == (uint64_t) kv_size*n_stream) {
+        LLAMA_LOG_INFO("%s:%s%s cells per stream = %s (stride %u)\n", __func__, elastic_tag[0] ? " " : "", elastic_tag, list.c_str(), kv_size);
+    } else {
+        // the K/V tensors hold n_stream strides of the largest stream; only elastic KV leaves the unused part unmapped
+        const double mib = total_size()/(1024.0*1024.0);
+        LLAMA_LOG_WARN("%s:%s%s cells per stream = %s, but without elastic KV (LLAMA_ELASTIC_KV=1) every stream is allocated "
+            "at the largest size: %.1f MiB for the %.1f MiB the streams use\n", __func__, elastic_tag[0] ? " " : "", elastic_tag,
+            list.c_str(), mib, mib*n_cells/((double) kv_size*n_stream));
+    }
 }
 
 uint32_t llama_kv_cache::get_n_seq_max() const {
@@ -3016,6 +3026,10 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
     const auto & cparams = lctx->get_cparams();
 
+    // a stream smaller than the stride (n_ctx_seqs) owns only its first cells: the rest of the stride may be unmapped
+    // or the shared backing chunk of elastic KV (patch 0052), so each stream then rotates only its own cells
+    const bool per_stream = std::any_of(v_cells.begin(), v_cells.end(), [&](const auto & cells) { return cells.size() != get_size(); });
+
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
@@ -3023,9 +3037,19 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
+        if (!per_stream) {
+            ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il));
+            continue;
+        }
 
-        ggml_build_forward_expand(gf, cur);
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const uint32_t n = v_cells[s].size();
+
+            ggml_tensor * k     = ggml_view_2d(ctx, layer.k, layer.k->ne[0], n, layer.k->nb[1], s*layer.k->nb[2]);
+            ggml_tensor * shift = ggml_view_1d(ctx, inp->k_shift, n, (size_t) s*get_size()*ggml_element_size(inp->k_shift));
+
+            ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, k, shift, layer.k_rot, il));
+        }
     }
 
     res->add_input(std::move(inp));

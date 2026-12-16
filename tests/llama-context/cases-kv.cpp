@@ -945,8 +945,11 @@ struct case_state_restore_fragmented : ctx_test {
 
 // - a context whose sequences have different sizes (n_ctx_seqs) and a reference with the same, larger size for all
 // - batches that span the small streams and the large one, with a large stream past the end of the small ones
-// - a small sequence copied (seq_cp) and restored into the large stream continues as the reference does
+// - a K-shift of a small stream computes as in the reference
+// - a small sequence copied (seq_cp) and restored into the large stream continues as the reference does, also when a
+//   state is restored into the source stream before the copy reaches the K/V tensors at the next decode
 // - the state of a sequence longer than a small stream is refused there, and leaves that sequence empty
+// - one sequence with its own size is a context of that size
 struct case_ctx_seqs : ctx_test {
     const char * name() const override { return "ctx_seqs"; }
 
@@ -992,6 +995,18 @@ struct case_ctx_seqs : ctx_test {
         CTX_REQUIRE(llama_n_ctx_of_seq(ctx.get(), 0) == n_small && llama_n_ctx_of_seq(ctx.get(), 1) == n_large &&
                     llama_n_ctx_of_seq(ctx.get(), 2) == n_small && llama_n_ctx_seq(ctx.get()) == n_large,
                     "the context of each sequence is not the one asked for");
+
+        // one sequence: a plain context of its size
+        {
+            ctx_opts opts_one = opts;
+            opts_one.n_seq_max  = 1;
+            opts_one.n_ctx_seqs = { n_small };
+            llama_context_ptr ctx_one = mr.ctx(opts_one);
+            CTX_REQUIRE(ctx_one, "a single sequence with its own size did not make a context");
+            CTX_REQUIRE(llama_n_ctx(ctx_one.get()) == n_small && llama_n_ctx_of_seq(ctx_one.get(), 0) == n_small,
+                        "a single sequence did not get its size");
+            CTX_REQUIRE(decode_gen(ctx_one.get(), n_vocab, 0, 0, 16), "failed to decode in a single sequence context");
+        }
 
         // the batch, decoded in both contexts; the logits of its outputs must agree
         const auto decode_both = [&](const std::vector<std::pair<llama_seq_id, llama_pos>> & toks, const char * what) -> case_result {
@@ -1064,8 +1079,29 @@ struct case_ctx_seqs : ctx_test {
         llama_memory_t mem = llama_get_memory(ctx.get());
 
         std::vector<uint8_t> state_small;
-        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_small)) {
+        std::vector<uint8_t> state_other;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_small) ||
+            !get_seq_state(ctx.get(), 2, LLAMA_STATE_SEQ_FLAGS_NONE, state_other)) {
             return case_result::fail();
+        }
+
+        // a K-shift of a small stream: the shift graph rotates each stream's own cells only
+        if (llama_memory_can_shift(mem)) {
+            bool shifted = true;
+            for (llama_context * cur : { ctx.get(), ctx_ref.get() }) {
+                llama_memory_t m = llama_get_memory(cur);
+                shifted = shifted && llama_memory_seq_rm(m, 2, 0, 20);
+                if (shifted) {
+                    llama_memory_seq_add(m, 2, 20, -1, -20);
+                }
+            }
+            if (shifted) {
+                const case_result res = decode_both({ { 2, 81 } }, "a step after a K-shift of a small stream");
+                if (res.status != test_status::PASS) {
+                    return res;
+                }
+                TLOG_INF("%s: a K-shift of a small stream computed as the even split\n", __func__);
+            }
         }
 
         // the reference continues seq 0, the moved copy has to give the same logits
@@ -1086,9 +1122,12 @@ struct case_ctx_seqs : ctx_test {
             return case_result::pass();
         };
 
-        // a copy of the small sequence into the large stream (the server's move to a larger slot)
+        // a copy of the small sequence into the large stream (the server's move to a larger slot); before the next
+        // decode applies the copy, the source stream gets another state (the server reuses the slot it left)
         CTX_REQUIRE(seq_rm(ctx.get(), 1), "failed to clear the large stream");
         llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        CTX_REQUIRE(seq_rm(ctx.get(), 0), "failed to clear the small stream");
+        CTX_REQUIRE(set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_other), "failed to restore into the source stream");
         {
             const case_result res = check_moved("seq_cp");
             if (res.status != test_status::PASS) {

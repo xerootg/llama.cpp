@@ -245,6 +245,10 @@ llama_context::llama_context(
             n = GGML_PAD(n, 256);
             cparams.n_ctx += n;
         }
+        // one sequence: its context is simply n_ctx
+        if (cparams.n_seq_max == 1) {
+            cparams.n_ctx_seqs.clear();
+        }
     }
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
     cparams.rope_freq_scale  = params.rope_freq_scale == 0.0f ? hparams.rope_freq_scale_train : params.rope_freq_scale;
@@ -4962,6 +4966,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 
     if (memory != nullptr) {
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
+        memory_update(false); // see state_seq_write_data
         memory->state_write(io);
     }
 
@@ -4988,6 +4993,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
+        memory_update(false); // see state_seq_write_data
         memory->state_read(io);
     }
 
@@ -4996,6 +5002,10 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        // the K/V data of a pending K-shift or stream copy (seq_cp between KV streams) is written at the next decode,
+        // while the cell metadata has changed already: apply them first, so a save reads the data the cells describe
+        // and a restore is not overwritten later by a copy queued before it
+        memory_update(false);
         memory->state_write(io, seq_id, flags);
     }
 
@@ -5004,6 +5014,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        memory_update(false); // see state_seq_write_data
         memory->state_read(io, seq_id, flags);
     }
 

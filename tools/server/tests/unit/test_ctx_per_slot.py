@@ -28,10 +28,23 @@ def create_server():
     server.server_slots = True
 
 
-def complete(data):
-    res = server.make_request("POST", "/completion", data=data)
+def complete(data, key=None):
+    headers = {"Authorization": f"Bearer {key}"} if key else None
+    res = server.make_request("POST", "/completion", data=data, headers=headers)
     assert res.status_code == 200
     return res.body
+
+
+KEY_TOP = "key-top"
+KEY_LOW = "key-low"
+
+
+@pytest.fixture
+def client_classes(tmp_path, monkeypatch):
+    # two client classes (patch 0055): the top one and a lower one
+    path = tmp_path / "classes.txt"
+    path.write_text(f"{KEY_TOP} 1 top\n{KEY_LOW} 0 low\n")
+    monkeypatch.setenv("LLAMA_CLIENT_CLASSES", str(path))
 
 
 def test_sizes_reported():
@@ -141,3 +154,52 @@ def test_parallel_must_match():
     server.n_slots = 3
     with pytest.raises(Exception):
         server.start(timeout_seconds=10)
+
+
+def test_single_slot():
+    global server
+    # one value: one slot of that size, as -c N --parallel 1
+    server.ctx_per_slot = [N_SMALL]
+    server.start()
+
+    res = server.make_request("GET", "/props")
+    assert res.status_code == 200
+    assert res.body["total_slots"] == 1
+    assert res.body["slots_n_ctx"] == [N_SMALL]
+
+    res = complete({"prompt": "Hi how are you", "n_predict": -1})
+    assert res["id_slot"] == 0
+    assert res["truncated"] is True
+    assert res["timings"]["prompt_n"] + res["timings"]["predicted_n"] == N_SMALL
+
+
+def test_move_keeps_reserved_slot(client_classes, monkeypatch):
+    global server
+    # LLAMA_SLOT_RESERVE=1 keeps the last free slot for the top class: a lower-class conversation that fills its slot
+    # does not move into it, it stops as without --ctx-per-slot
+    monkeypatch.setenv("LLAMA_SLOT_RESERVE", "1")
+    server.start()
+
+    res = complete({"prompt": "Hi how are you", "n_predict": -1}, KEY_LOW)
+    assert res["id_slot"] == 0
+    assert res["truncated"] is True
+    assert res["timings"]["prompt_n"] + res["timings"]["predicted_n"] == N_SMALL
+
+    # the top class moves
+    res = complete({"prompt": "Hello there", "n_predict": -1}, KEY_TOP)
+    assert res["id_slot"] == 1
+    assert res["truncated"] is True
+    assert res["timings"]["cache_n"] + res["timings"]["prompt_n"] + res["timings"]["predicted_n"] == N_LARGE
+
+
+def test_top_class_slot_goes_last(client_classes):
+    global server
+    # a slot that holds a top-class conversation is taken by a lower class only when no other slot is free, even when
+    # it is the smallest that fits (patch 0055)
+    server.start()
+
+    res = complete({"prompt": "Hi how are you", "n_predict": 8}, KEY_TOP)
+    assert res["id_slot"] == 0
+
+    res = complete({"prompt": "Once upon a time there was a little girl named Lily who loved to play", "n_predict": 8}, KEY_LOW)
+    assert res["id_slot"] == 1
