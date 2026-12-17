@@ -7,6 +7,10 @@
 #include <memory>
 #include <vector>
 
+// kimi-k3-spark patch 0058: LLAMA_KV_STREAM_HOLES=1 (exact value, inert when unset) lets one ubatch hold sequences whose
+// KV streams are not contiguous; the model graph then pads the hole streams (glm5-next: build_dsa_layer)
+bool llama_kv_stream_holes();
+
 //
 // llama_memory_hybrid_idx
 //

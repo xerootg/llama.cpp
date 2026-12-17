@@ -2352,8 +2352,13 @@ private:
         std::swap(slot.id,    dst->id);
         std::swap(slot.n_ctx, dst->n_ctx);
 
-        // the backend sampler is registered per sequence
+        // the backend sampler is registered per sequence, and a sampler chain is set up for the backend only once
+        // (its graph belongs to the sequence it was set up for): dst continues with a clone that carries the
+        // sampler state (rng, penalties, grammar) and is set up again for id_dst
         llama_set_sampler(ctx_tgt, id_src, nullptr);
+        if (dst->smpl) {
+            dst->smpl.reset(common_sampler_clone(dst->smpl.get()));
+        }
         set_backend_sampler(*dst, *dst->task);
 
         SLT_DBG(*dst, "%s", "__TEST_TAG_SLOT_MOVED__\n");

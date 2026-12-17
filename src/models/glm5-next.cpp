@@ -284,9 +284,8 @@ public:
         // patch 0058: the stream padding follows the streams the attention views
         std::vector<int32_t> offs;
         const uint32_t ns = mctx->get_attn()->get_stream_offsets(offs);
-        const bool holes = ns != (uint32_t) offs.size();
-        res &= holes == (stream_pad != nullptr);
-        if (holes && stream_pad != nullptr) {
+        res &= stream_maps(ns, offs, params.ubatch.n_tokens) == (stream_pad != nullptr);
+        if (stream_pad != nullptr) {
             res &= stream_pad->ne[0]   == (int64_t) ns*(int64_t) (params.ubatch.n_tokens/offs.size());
             res &= stream_unpad->ne[0] == (int64_t) params.ubatch.n_tokens;
         }
@@ -303,7 +302,16 @@ public:
     // n_new is never below 1, see build_inp_kpool
     ggml_tensor * new_pool_idxs = nullptr; // I32     [kpool*n_new]    members of the pools completed this ubatch
     ggml_tensor * new_pool_rep  = nullptr; // I64     [n_new]          cell to write each new pooled key into
-    // patch 0058, only when the ubatch's attention streams have holes (LLAMA_KV_STREAM_HOLES=1)
+    // patch 0058: the graph carries the padding row maps when the ubatch's attention streams have holes. With
+    // LLAMA_KV_STREAM_HOLES=1 every graph carries them, as identity maps for a ubatch without holes: the graph then
+    // keeps one shape whether a ubatch has holes or not, and the scheduler's worst-case reservation covers every
+    // ubatch. Two shapes made each switch re-plan the compute buffer for the current graph alone, and the next graph
+    // of the other shape with more cells or pools reallocated (GGML_SCHED_DEBUG_REALLOC aborts on that)
+    static bool stream_maps(uint32_t ns, const std::vector<int32_t> & offs, uint32_t n_tokens) {
+        const bool holes = ns != (uint32_t) offs.size();
+        return holes || (llama_kv_stream_holes() && !offs.empty() && n_tokens % offs.size() == 0);
+    }
+
     ggml_tensor * stream_pad    = nullptr; // I32     [ns*n_tps]       token row of each padded-stream row
     ggml_tensor * stream_unpad  = nullptr; // I32     [n_tokens]       padded-stream row of each token
 
@@ -367,11 +375,11 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
     ggml_set_input(inp->new_pool_rep);
 
-    // patch 0058: streams with holes get padding row maps
+    // patch 0058: streams with holes get padding row maps, every ubatch does with LLAMA_KV_STREAM_HOLES=1 (see stream_maps)
     {
         std::vector<int32_t> offs;
         const uint32_t ns = mctx_hyb->get_attn()->get_stream_offsets(offs);
-        if (ns != (uint32_t) offs.size()) {
+        if (llm_graph_input_kpool::stream_maps(ns, offs, n_tokens)) {
             GGML_ASSERT(!offs.empty() && n_tokens % offs.size() == 0);
             const int64_t n_tps = n_tokens / (int64_t) offs.size();
             inp->stream_pad   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) ns*n_tps);

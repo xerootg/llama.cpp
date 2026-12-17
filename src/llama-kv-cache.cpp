@@ -1133,6 +1133,16 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             res->reset();
 
             auto * gf = build_graph_shift(res, lctx);
+
+            // the context reserved its decode graphs, not this one: reserve it first, so its allocation is planned for
+            // it and not treated as a reallocation of the previous graph. The shift graphs of two caches (ISWA, or the
+            // per-stream graph of n_ctx_seqs) can have the same size and different leaves, which a multi-buffer
+            // scheduler took for a reservation that fell short (GGML_SCHED_DEBUG_REALLOC aborts on that)
+            if (!ggml_backend_sched_reserve(sched, gf)) {
+                LLAMA_LOG_ERROR("%s: failed to reserve compute graph for K-shift\n", __func__);
+                return updated;
+            }
+
             if (!ggml_backend_sched_alloc_graph(sched, gf)) {
                 LLAMA_LOG_ERROR("%s: failed to allocate compute graph for K-shift\n", __func__);
                 return updated;
