@@ -233,6 +233,23 @@ llama_context::llama_context(
     cparams.pooling_type      = params.pooling_type;
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
+
+    // a context per sequence: each rounded up like n_ctx_seq, n_ctx is their sum
+    if (params.n_ctx_seqs != nullptr) {
+        cparams.n_ctx_seqs.assign(params.n_ctx_seqs, params.n_ctx_seqs + cparams.n_seq_max);
+        cparams.n_ctx = 0;
+        for (auto & n : cparams.n_ctx_seqs) {
+            if (n == 0) {
+                throw std::runtime_error("n_ctx_seqs: every sequence needs a context > 0");
+            }
+            n = GGML_PAD(n, 256);
+            cparams.n_ctx += n;
+        }
+        // one sequence: its context is simply n_ctx
+        if (cparams.n_seq_max == 1) {
+            cparams.n_ctx_seqs.clear();
+        }
+    }
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
     cparams.rope_freq_scale  = params.rope_freq_scale == 0.0f ? hparams.rope_freq_scale_train : params.rope_freq_scale;
 
@@ -411,7 +428,12 @@ llama_context::llama_context(
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
-    if (cparams.kv_unified) {
+    if (!cparams.n_ctx_seqs.empty()) {
+        if (cparams.kv_unified) {
+            throw std::runtime_error("n_ctx_seqs needs a non-unified KV cache (one stream per sequence)");
+        }
+        cparams.n_ctx_seq = *std::max_element(cparams.n_ctx_seqs.begin(), cparams.n_ctx_seqs.end());
+    } else if (cparams.kv_unified) {
         cparams.n_ctx_seq = cparams.n_ctx;
     } else {
         cparams.n_ctx_seq = cparams.n_ctx / cparams.n_seq_max;
@@ -430,6 +452,13 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: n_seq_max             = %u\n",   __func__, cparams.n_seq_max);
     LLAMA_LOG_INFO("%s: n_ctx                 = %u\n",   __func__, cparams.n_ctx);
     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
+    if (!cparams.n_ctx_seqs.empty()) {
+        std::string list;
+        for (const uint32_t n : cparams.n_ctx_seqs) {
+            list += (list.empty() ? "" : ",") + std::to_string(n);
+        }
+        LLAMA_LOG_INFO("%s: n_ctx_seqs            = %s\n",   __func__, list.c_str());
+    }
     LLAMA_LOG_INFO("%s: n_batch               = %u\n",   __func__, cparams.n_batch);
     LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
@@ -945,7 +974,7 @@ void llama_context::sched_reserve() {
         const char * v_cap = getenv("LLAMA_ELASTIC_KV_PP_CELLS");
         const char * v_fl  = getenv("LLAMA_ELASTIC_KV_FLOOR_CELLS");
         const char * v_ref = getenv("LLAMA_ELASTIC_KV_REFUSE");
-        const uint32_t n_ctx_seq = cparams.n_ctx / std::max<uint32_t>(1, cparams.n_seq_max);
+        const uint32_t n_ctx_seq = cparams.n_ctx_seq;
         pp_cap = v_cap ? (uint32_t) std::max(0, atoi(v_cap)) :
                  (v_fl && v_ref && strcmp(v_ref, "1") == 0) ? (uint32_t) std::max(0, atoi(v_fl)) : 0;
         if (pp_cap >= n_ctx_seq) {
@@ -1097,7 +1126,7 @@ void llama_context::sched_reserve() {
         if (pp_slice_layers > 0) {
             pp_swap();
         }
-        const uint32_t n_ctx_seq = cparams.n_ctx / std::max<uint32_t>(1, cparams.n_seq_max);
+        const uint32_t n_ctx_seq = cparams.n_ctx_seq;
         const double per_cell = full > now ? (double) (full - now)/(double) (n_ctx_seq - pp_cap) : 0.0;
         llama_elastic_kv_set_pp_compute(pp_cap, per_cell, now);
         pp_floor_reserve = true; // patch 0066
@@ -1197,6 +1226,14 @@ uint32_t llama_context::n_ctx() const {
 
 uint32_t llama_context::n_ctx_seq() const {
     return cparams.n_ctx_seq;
+}
+
+uint32_t llama_context::n_ctx_of_seq(llama_seq_id seq_id) const {
+    if (cparams.n_ctx_seqs.empty()) {
+        return cparams.n_ctx_seq;
+    }
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < cparams.n_ctx_seqs.size());
+    return cparams.n_ctx_seqs[seq_id];
 }
 
 uint32_t llama_context::n_batch() const {
@@ -4929,6 +4966,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 
     if (memory != nullptr) {
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
+        memory_update(false); // see state_seq_write_data
         memory->state_write(io);
     }
 
@@ -4955,6 +4993,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
+        memory_update(false); // see state_seq_write_data
         memory->state_read(io);
     }
 
@@ -4963,6 +5002,10 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        // the K/V data of a pending K-shift or stream copy (seq_cp between KV streams) is written at the next decode,
+        // while the cell metadata has changed already: apply them first, so a save reads the data the cells describe
+        // and a restore is not overwritten later by a copy queued before it
+        memory_update(false);
         memory->state_write(io, seq_id, flags);
     }
 
@@ -4971,6 +5014,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        memory_update(false); // see state_seq_write_data
         memory->state_read(io, seq_id, flags);
     }
 
@@ -5320,6 +5364,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.n_ctx_seqs                  =*/ nullptr,
     };
 
     return result;
@@ -5481,6 +5526,10 @@ uint32_t llama_n_ctx(const llama_context * ctx) {
 
 uint32_t llama_n_ctx_seq(const llama_context * ctx) {
     return ctx->n_ctx_seq();
+}
+
+uint32_t llama_n_ctx_of_seq(const llama_context * ctx, llama_seq_id seq_id) {
+    return ctx->n_ctx_of_seq(seq_id);
 }
 
 uint32_t llama_n_batch(const llama_context * ctx) {

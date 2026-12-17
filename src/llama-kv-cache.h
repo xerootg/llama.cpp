@@ -148,6 +148,8 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    void set_n_ctx_seqs(const std::vector<uint32_t> & n_ctx_seqs) override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -302,6 +304,9 @@ private:
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
+    // cells per stream in the K/V tensors (the stride between streams); a stream can use fewer (set_n_ctx_seqs)
+    uint32_t kv_size = 0;
+
     // SWA
     const uint32_t n_swa = 0;
 
@@ -382,7 +387,7 @@ public:
     // does the accounting over all caches of the model, these are its per-cache parts.
     bool     elastic_floor_mode() const { return elastic_ms && elastic_policy().refuse && elastic_policy().floor_cells > 0; }
     uint32_t elastic_stream_of(llama_seq_id seq_id) const { return seq_to_stream[seq_id]; }
-    uint32_t elastic_target(uint32_t n_cells) const;   // cells mapped by a reserve of n_cells
+    uint32_t elastic_target(uint32_t s, uint32_t n_cells) const; // cells of stream s mapped by a reserve of n_cells
     uint32_t elastic_mapped(uint32_t s) const { return elastic_cells_s[s]; }
     size_t   elastic_bytes_per_cell() const { return elastic_cell_bytes; }
     size_t   elastic_floor_deficit(uint32_t s_excl) const; // bytes the other streams need to reach the floor

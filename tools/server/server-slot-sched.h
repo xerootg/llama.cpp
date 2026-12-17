@@ -122,8 +122,8 @@ struct server_prompt_cache_disk {
     // an entry on disk starts with all of `tokens`
     bool contains(const server_tokens & tokens) const;
 
-    // the best entry for tokens_new that beats f_keep_best and f_sim_best, 0 if none
-    uint64_t find_better(const server_tokens & tokens_new, float & f_keep_best, float & f_sim_best, int & lcp) const;
+    // the best entry for tokens_new that beats f_keep_best and f_sim_best and has at most n_ctx tokens, 0 if none
+    uint64_t find_better(const server_tokens & tokens_new, int32_t n_ctx, float & f_keep_best, float & f_sim_best, int & lcp) const;
 
     // restore the entry into the slot `id_slot` and delete the file (also on failure); out: the prompt of the entry
     // the state goes from the file to the contexts without a copy in RAM
@@ -211,13 +211,14 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+    // n_ctx: the context of the slot it goes to, the states with more tokens are skipped (--ctx-per-slot)
     // disk_seq: != 0 when the best entry is in the disk tier, then the result is states.end()
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, uint64_t & disk_seq) const;
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx, int & lcp, uint64_t & disk_seq) const;
 
-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx) const;
 
     // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
 
@@ -257,6 +258,9 @@ struct server_slot_info {
     // kimi-k3-spark patch 0055: the slot holds a top-class conversation and the task is of a lower class: it is
     // taken only when no other slot is free
     bool keep_for_top = false;
+
+    // the slot's context (--ctx-per-slot gives each slot its own)
+    int32_t n_ctx = 0;
 };
 
 struct server_slot_plan {
@@ -265,14 +269,25 @@ struct server_slot_plan {
 
     // save the slot state to the prompt cache, then load the best match for the task
     bool update_cache = false;
+
+    // -1, or a free slot too small for the task that holds its prefix: its state is copied to id_slot first
+    int id_slot_src = -1;
 };
 
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
 
-    // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
-    std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
+    // tokens a task without n_predict is expected to generate, see n_ctx_need()
+    int32_t n_ctx_headroom = 0;
+
+    // the context a task needs: its prompt and what it generates (n_predict, else n_ctx_headroom)
+    int32_t n_ctx_need(const server_task & task) const;
+
+    // idle slots that lose the least by being reused: among the slots that fit n_ctx_need (the largest ones when none
+    // does), the slots kept for the top client class last, then the smallest first, then empty slots first, then the
+    // least recently used ones
+    std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot, int32_t n_ctx_need) const;
 
     // lora: the lora config of the task
     // prompt_cache: nullptr if disabled

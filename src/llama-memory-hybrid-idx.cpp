@@ -108,10 +108,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 // The sequential split would run one ubatch per contiguous run of streams, so each decode step became
                 // several forward passes and the alternating graph shapes kept CUDA graphs from being reused. The
                 // model graph pads the hole streams (glm5-next: build_dsa_layer).
-                static const bool stream_holes = [] {
-                    const char * e = getenv("LLAMA_KV_STREAM_HOLES");
-                    return e != nullptr && strcmp(e, "1") == 0;
-                }();
+                const bool stream_holes = llama_kv_stream_holes();
 
                 // kimi-k3-spark patch 0070: LLAMA_RS_KEEP_TAIL=0 (exact value, inert when unset) splits a batch as
                 // without rollback snapshots, so that a prompt is cut into the same ubatches (and so computes the same
@@ -271,6 +268,13 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
     }
 }
 
+void llama_memory_hybrid_idx::set_n_ctx_seqs(const std::vector<uint32_t> & n_ctx_seqs) {
+    llama_memory_hybrid::set_n_ctx_seqs(n_ctx_seqs);
+    if (mem_idx) {
+        mem_idx->set_n_ctx_seqs(n_ctx_seqs);
+    }
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
 
@@ -412,6 +416,14 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
     return it != cells.end() && it->second == cell && it->first == pos ? it - cells.begin() : -1;
 }
 
+}
+
+bool llama_kv_stream_holes() {
+    static const bool holes = [] {
+        const char * e = getenv("LLAMA_KV_STREAM_HOLES");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return holes;
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;

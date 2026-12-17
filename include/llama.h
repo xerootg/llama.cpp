@@ -438,6 +438,13 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // [EXPERIMENTAL] the context of each sequence: n_seq_max values, each rounded up to a multiple of 256
+        // NULL = n_ctx split evenly. When set, n_ctx is ignored (the context's n_ctx becomes the sum) and the KV cache
+        // must not be unified. Each KV stream holds only its own sequence's cells; the stream stride is the largest size,
+        // so the memory a smaller stream does not use is only saved when the KV buffers are mapped on use (elastic KV).
+        // With n_seq_max == 1 the one value is simply n_ctx.
+        const uint32_t * n_ctx_seqs;
     };
 
     struct llama_model_tensor_override {
@@ -586,6 +593,8 @@ extern "C" {
     //       ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     LLAMA_API uint32_t llama_n_ctx      (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
+    // the context of one sequence: its n_ctx_seqs value, else llama_n_ctx_seq()
+    LLAMA_API uint32_t llama_n_ctx_of_seq(const struct llama_context * ctx, llama_seq_id seq_id);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);

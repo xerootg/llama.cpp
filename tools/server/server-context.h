@@ -37,7 +37,8 @@ struct server_context_meta {
     bool has_audio_stream; // realtime transcription, see mtmd_support_audio_stream()
     std::vector<std::string> tts_voices; // predefined voices of the audio generation model
     json json_ui_settings;
-    int slot_n_ctx;
+    int slot_n_ctx;               // the largest slot context
+    std::vector<int> slots_n_ctx; // the context of each slot, only with --ctx-per-slot
     enum llama_pooling_type pooling_type;
 
     // chat params

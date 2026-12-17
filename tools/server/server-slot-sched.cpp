@@ -252,7 +252,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, uint64_t & disk_seq) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx, int & lcp, uint64_t & disk_seq) const {
     disk_seq = 0;
 
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
@@ -271,6 +271,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+            continue;
+        }
+
+        // a state with more cells than the slot has cannot be restored into it
+        if ((int32_t) it->prompt.tokens.size() > n_ctx) {
+            SRV_TRC("   - prompt with length %7zu, skipping, larger than the slot (%d)\n", it->prompt.tokens.size(), n_ctx);
             continue;
         }
 
@@ -298,7 +304,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     // the disk tier holds only entries without lora
     if (disk && !lora_should_clear_cache({}, lora_new)) {
         int lcp_disk = 0;
-        const uint64_t seq = disk->find_better(tokens_new, f_keep_best, f_sim_best, lcp_disk);
+        const uint64_t seq = disk->find_better(tokens_new, n_ctx, f_keep_best, f_sim_best, lcp_disk);
         if (seq != 0) {
             disk_seq = seq;
             lcp      = lcp_disk;
@@ -313,18 +319,18 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     return it_best;
 }
 
-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx) const {
     int lcp = 0;
     uint64_t disk_seq = 0;
 
-    return find_better(prompt, tokens_new, lora_new, lcp, disk_seq) != states.cend() || disk_seq != 0;
+    return find_better(prompt, tokens_new, lora_new, n_ctx, lcp, disk_seq) != states.cend() || disk_seq != 0;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     int lcp_best = 0;
     uint64_t disk_seq = 0;
 
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, disk_seq);
+    auto it_found = find_better(prompt, tokens_new, lora_new, n_ctx, lcp_best, disk_seq);
 
     // a bad disk entry is deleted by take(), then look again
     while (disk_seq != 0) {
@@ -346,7 +352,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             return false;
         }
 
-        it_found = find_better(prompt, tokens_new, lora_new, lcp_best, disk_seq);
+        it_found = find_better(prompt, tokens_new, lora_new, n_ctx, lcp_best, disk_seq);
     }
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
@@ -1358,12 +1364,17 @@ bool server_prompt_cache_disk::write_file(const server_prompt & prompt, const st
     return true;
 }
 
-uint64_t server_prompt_cache_disk::find_better(const server_tokens & tokens_new, float & f_keep_best, float & f_sim_best, int & lcp) const {
+uint64_t server_prompt_cache_disk::find_better(const server_tokens & tokens_new, int32_t n_ctx, float & f_keep_best, float & f_sim_best, int & lcp) const {
     std::lock_guard<std::mutex> lock(mtx);
 
     uint64_t res = 0;
 
     for (const auto & e : entries) {
+        // a state with more cells than the slot has cannot be restored into it
+        if ((int32_t) e.tokens.size() > n_ctx) {
+            continue;
+        }
+
         const int lcp_cur = e.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / e.tokens.size();
@@ -1486,10 +1497,24 @@ size_t server_prompt_cache_disk::n_entries() const {
 // server_slot_sched
 //
 
-static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
+int32_t server_slot_sched::n_ctx_need(const server_task & task) const {
+    return (int32_t) task.n_tokens() + (task.params.n_predict > 0 ? task.params.n_predict : n_ctx_headroom);
+}
+
+// a slot fits a task that needs n_ctx_need tokens; the largest slots always do, so that a task larger than every slot
+// still gets one (and fails there as it would without --ctx-per-slot), and so that equal slots never filter anything
+static bool slot_fits(const std::vector<server_slot_info> & slots, const server_slot_info & slot, int32_t n_ctx_need) {
+    int32_t n_ctx_max = 0;
+    for (const auto & s : slots) {
+        n_ctx_max = std::max(n_ctx_max, s.n_ctx);
+    }
+    return slot.n_ctx >= n_ctx_need || slot.n_ctx == n_ctx_max;
+}
+
+static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot, int32_t n_ctx_need) {
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
-        if (!slot.is_processing && slot.id != exclude_id_slot) {
+        if (!slot.is_processing && slot.id != exclude_id_slot && slot_fits(slots, slot, n_ctx_need)) {
             free_slots.push_back(&slot);
         }
     }
@@ -1501,7 +1526,12 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
         return a->t_last_used < b->t_last_used;
     });
 
-    // patch 0055: the slots kept for the top client class go last
+    // the smallest slot that fits, the larger ones stay free for longer conversations
+    std::stable_sort(free_slots.begin(), free_slots.end(), [](const server_slot_info * a, const server_slot_info * b) {
+        return a->n_ctx < b->n_ctx;
+    });
+
+    // patch 0055: the slots kept for the top client class go last, whatever their size
     std::stable_partition(free_slots.begin(), free_slots.end(), [](const server_slot_info * s) { return !s->keep_for_top; });
 
     free_slots.resize(std::min(free_slots.size(), n_slots_needed));
@@ -1509,9 +1539,9 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
     return free_slots;
 }
 
-std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const {
+std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot, int32_t n_ctx_need) const {
     std::vector<int> res;
-    for (const auto * slot : get_free_slot_infos(slots, n_slots_needed, exclude_id_slot)) {
+    for (const auto * slot : get_free_slot_infos(slots, n_slots_needed, exclude_id_slot, n_ctx_need)) {
         res.push_back(slot->id);
     }
 
@@ -1521,7 +1551,12 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
     const server_slot_info * ret = nullptr;
 
+    // a free slot too small for the task that holds the most of its prompt
+    const server_slot_info * ret_src = nullptr;
+
     bool update_cache = false;
+
+    const int32_t n_need = n_ctx_need(task);
 
     // if a specific slot is requested, use it (still goes through cache update logic below)
     if (task.id_slot != -1 && !slots.empty()) {
@@ -1548,6 +1583,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // find the slot that has at least n% prompt similarity
     if (slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
+        float f_sim_src  = 0;
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -1580,6 +1616,16 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
 
+            // a slot that is too small for the task: its prefix can still be copied to a larger slot (--ctx-per-slot)
+            if (task.id_slot == -1 && !slot_fits(slots, slot, n_need)) {
+                SLT_TRC(slot, " - too small for the task (%d < %d)\n", slot.n_ctx, n_need);
+                if (f_sim_cur > f_sim_src && f_sim_cur > slot_prompt_similarity) {
+                    f_sim_src = f_sim_cur;
+                    ret_src   = &slot;
+                }
+                continue;
+            }
+
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
@@ -1607,7 +1653,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
-        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        const auto free_slots = get_free_slot_infos(slots, 1, -1, n_need);
 
         if (!free_slots.empty()) {
             ret = free_slots[0];
@@ -1615,11 +1661,26 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
 
             update_cache = true;
+        } else {
+            // every slot that fits is busy: wait for one, the prefix stays where it is
+            ret_src = nullptr;
         }
+    } else {
+        // a slot that fits holds the prefix
+        ret_src = nullptr;
     }
 
     if (ret == nullptr) {
         return {};
+    }
+
+    // the task continues a conversation that has outgrown its slot: the conversation moves to the larger slot
+    if (ret_src != nullptr) {
+        SLT_INF(*ret, "takes the prompt of slot %d, too small for the task (%d < %d tokens)\n", ret_src->id, ret_src->n_ctx, n_need);
+
+        server_slot_plan plan = { ret->id, false };
+        plan.id_slot_src = ret_src->id;
+        return plan;
     }
 
     // cache prompts only for the tasks that reuse them
@@ -1629,7 +1690,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
+    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
 
     return { ret->id, update_cache };
 }

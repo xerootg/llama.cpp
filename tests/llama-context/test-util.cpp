@@ -362,6 +362,9 @@ llama_context_ptr make_ctx(llama_model * model, const common_params & params, co
     if (opts.kv_unified >= 0) {
         cparams.kv_unified = opts.kv_unified != 0;
     }
+    if (!opts.n_ctx_seqs.empty()) {
+        cparams.n_ctx_seqs = opts.n_ctx_seqs.data();
+    }
     if (opts.n_rs_seq) {
         cparams.n_rs_seq = opts.n_rs_seq;
         cparams.n_batch  = std::max(cparams.n_batch,  (uint32_t) (opts.n_rs_seq + 1));
@@ -399,6 +402,15 @@ bool arch_reserves_single_seq(const llama_model * model) {
     const llm_arch arch = llama_arch_from_string(arch_name);
 
     return arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_MINIMAX_01;
+}
+
+bool arch_has_learned_positions(const llama_model * model) {
+    char arch_name[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
+    const llm_arch arch = llama_arch_from_string(arch_name);
+
+    return arch == LLM_ARCH_GPT2 || arch == LLM_ARCH_MPT || arch == LLM_ARCH_STARCODER ||
+           arch == LLM_ARCH_BERT || arch == LLM_ARCH_KOKORO;
 }
 
 //

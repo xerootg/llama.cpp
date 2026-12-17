@@ -114,6 +114,8 @@ struct ctx_opts {
     uint32_t n_rs_seq  = 0; // 0 = from params, n_batch / n_ubatch are raised to fit it
     int      kv_unified = -1; // -1 = from params, 0 = off, 1 = on
 
+    std::vector<uint32_t> n_ctx_seqs; // the context of each sequence, empty = n_ctx split evenly
+
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO; // AUTO = from params
 
     ggml_type type_k = GGML_TYPE_COUNT; // COUNT = from params
@@ -135,6 +137,9 @@ llama_sampler_ptr make_dist_sampler(uint32_t seed);
 // when GGML_SCHED_DEBUG_REALLOC is enabled
 // see [TAG_RESERVE_DIAG_DECAY] in llama-context.cpp
 bool arch_reserves_single_seq(const llama_model * model);
+
+// the model looks up a learned embedding per position, so positions past its training context are out of range
+bool arch_has_learned_positions(const llama_model * model);
 
 //
 // the state of a single model run, handed to every case

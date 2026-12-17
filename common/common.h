@@ -666,6 +666,8 @@ struct common_params {
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+    std::vector<uint32_t> ctx_per_slot;  // context of each slot (--ctx-per-slot), empty = n_ctx split evenly
+    int32_t ctx_slot_headroom   = 4096;  // tokens a request without n_predict is expected to add, for picking a slot by size
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise

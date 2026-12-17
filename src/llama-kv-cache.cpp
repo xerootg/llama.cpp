@@ -107,6 +107,8 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    this->kv_size = kv_size;
+
     const uint32_t n_layer = hparams.n_layer_all;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
@@ -460,7 +462,7 @@ llama_kv_cache::llama_kv_cache(
         if (elastic_policy().floor_cells) {
             LLAMA_LOG_INFO("%s: elastic KV%s%s: floor %u cells per stream (%.2f GiB), %u streams of %u cells\n", __func__,
                 name_tag[0] ? " " : "", name_tag, elastic_policy().floor_cells,
-                (double) elastic_target(elastic_policy().floor_cells)*elastic_cell_bytes/(1024.0*1024.0*1024.0), n_stream, get_size());
+                (double) elastic_target(0, elastic_policy().floor_cells)*elastic_cell_bytes/(1024.0*1024.0*1024.0), n_stream, get_size());
         }
         elastic_fit_used(false, "init");
     } else if (!elastic_bufs.empty()) {
@@ -741,12 +743,17 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
 
+    // streams can have different sizes (n_ctx_seqs): the cells are copied by index
+    if (v_cells[s0].used_max_p1() > v_cells[s1].size()) {
+        GGML_ABORT("seq_cp: sequence %d uses %u cells, the stream of sequence %d has %u", seq_id_src, v_cells[s0].used_max_p1(), seq_id_dst, v_cells[s1].size());
+    }
+
     // enqueue the copy operation - the buffer copy will be performed during the next update
     sc_info.ssrc.push_back(s0);
     sc_info.sdst.push_back(s1);
 
     v_cells[s1].reset();
-    for (uint32_t i = 0; i < v_cells[s0].size(); ++i) {
+    for (uint32_t i = 0; i < v_cells[s0].used_max_p1(); ++i) {
         if (v_cells[s0].seq_has(i, seq_id_src)) {
             llama_pos pos   = v_cells[s0].pos_get(i);
             llama_pos shift = v_cells[s0].get_shift(i);
@@ -1071,8 +1078,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             if (elastic_ms) {
                 // patch 0052: copy only the source's mapped cells; the rest of the destination may be the shared
-                // backing chunk, which must not be written
-                const uint32_t nc = elastic_cells_s[ssrc];
+                // backing chunk, which must not be written. A smaller destination stream gets only its own cells,
+                // seq_cp checked that the sequence fits in them (n_ctx_seqs)
+                const uint32_t nc = std::min(elastic_cells_s[ssrc], v_cells[sdst].size());
                 if (elastic_cells_s[sdst] < nc) {
                     elastic_fit_stream(sdst, nc, false, false, "stream copy");
                 }
@@ -1115,7 +1123,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 std::any_of(layers.begin(), layers.end(), [&](const auto & layer) {
                     return hparams.has_rope(layer.il);
                 })) {
-            // the shift graph views every cell (kimi-k3-spark patch 0045: map them all)
+            // the shift graph views every cell of each stream (kimi-k3-spark patch 0045: map them all)
             elastic_fit(get_size(), false, "K-shift");
 
             ggml_backend_sched_reset(sched);
@@ -1125,6 +1133,16 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             res->reset();
 
             auto * gf = build_graph_shift(res, lctx);
+
+            // the context reserved its decode graphs, not this one: reserve it first, so its allocation is planned for
+            // it and not treated as a reallocation of the previous graph. The shift graphs of two caches (ISWA, or the
+            // per-stream graph of n_ctx_seqs) can have the same size and different leaves, which a multi-buffer
+            // scheduler took for a reservation that fell short (GGML_SCHED_DEBUG_REALLOC aborts on that)
+            if (!ggml_backend_sched_reserve(sched, gf)) {
+                LLAMA_LOG_ERROR("%s: failed to reserve compute graph for K-shift\n", __func__);
+                return updated;
+            }
+
             if (!ggml_backend_sched_alloc_graph(sched, gf)) {
                 LLAMA_LOG_ERROR("%s: failed to allocate compute graph for K-shift\n", __func__);
                 return updated;
@@ -1593,19 +1611,20 @@ void llama_kv_cache::elastic_fit_used_ms(bool shrink, const char * why) {
     const uint32_t pad = 256u;
     for (uint32_t s = 0; s < n_stream; ++s) {
         const uint32_t used = v_cells[s].used_max_p1();
+        const uint32_t cap  = v_cells[s].size(); // a stream never maps past its own cells (n_ctx_seqs)
         // patch 0060: never below the stream's active reservation (a long prompt's seq_rm per ubatch used to shrink
         // the stream and the next ubatch's reserve mapped it again, ~1.7 s each time; window spark4)
-        const uint32_t need = std::max<uint32_t>(GGML_PAD(used, pad) + pad, elastic_reserved_s.empty() ? 0 : elastic_reserved_s[s]);
+        const uint32_t need = std::min(cap, std::max<uint32_t>(GGML_PAD(used, pad) + pad, elastic_reserved_s.empty() ? 0 : elastic_reserved_s[s]));
         if (need > elastic_cells_s[s]) {
-            elastic_fit_stream(s, need + elastic_margin, false, false, why);
+            elastic_fit_stream(s, std::min(cap, need + elastic_margin), false, false, why);
         } else if (shrink && elastic_cells_s[s] > need + elastic_margin + elastic_shrink) {
-            elastic_fit_stream(s, need + elastic_margin, true, false, why);
+            elastic_fit_stream(s, std::min(cap, need + elastic_margin), true, false, why);
         }
     }
 }
 
 bool llama_kv_cache::elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrink, bool may_refuse, const char * why, bool check_avail) {
-    n_cells = std::min(n_cells, get_size());
+    n_cells = std::min(n_cells, v_cells[s].size()); // a stream never maps past its own cells (n_ctx_seqs)
     if (n_cells == elastic_cells_s[s]) {
         return true;
     }
@@ -1662,7 +1681,7 @@ bool llama_kv_cache::elastic_fit_stream(uint32_t s, uint32_t n_cells, bool shrin
         mapped += r;
     }
     LLAMA_LOG_INFO("%s: elastic KV %s%s(%s) stream %u: %u -> %u of %u cells, %.1f MiB mapped in all streams (%.1f ms)\n", __func__,
-        elastic_tag, elastic_tag[0] ? " " : "", why, s, old, n_cells, get_size(), mapped/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
+        elastic_tag, elastic_tag[0] ? " " : "", why, s, old, n_cells, v_cells[s].size(), mapped/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
     return true;
 }
 
@@ -1679,17 +1698,18 @@ bool llama_kv_cache::elastic_reserve(llama_seq_id seq_id, uint32_t n_cells) {
         return false;
     }
     const uint32_t pad  = 256u;
-    const uint32_t need = GGML_PAD(n_cells, pad) + pad;
-    elastic_reserved_s[s] = std::min(need, get_size());
+    const uint32_t cap  = v_cells[s].size();
+    const uint32_t need = std::min(cap, GGML_PAD(n_cells, pad) + pad);
+    elastic_reserved_s[s] = need;
     if (need <= elastic_cells_s[s]) {
         return true;
     }
-    return elastic_fit_stream(s, need + elastic_margin, false, true, "reserve");
+    return elastic_fit_stream(s, std::min(cap, need + elastic_margin), false, true, "reserve");
 }
 
-uint32_t llama_kv_cache::elastic_target(uint32_t n_cells) const {
+uint32_t llama_kv_cache::elastic_target(uint32_t s, uint32_t n_cells) const {
     const uint32_t pad = 256u;
-    return std::min<uint32_t>(GGML_PAD(n_cells, pad) + pad + elastic_margin, get_size());
+    return std::min<uint32_t>(GGML_PAD(n_cells, pad) + pad + elastic_margin, v_cells[s].size());
 }
 
 bool llama_kv_cache::elastic_any_stream_past(uint32_t n_cells) const {
@@ -1705,9 +1725,9 @@ bool llama_kv_cache::elastic_any_stream_past(uint32_t n_cells) const {
 }
 
 size_t llama_kv_cache::elastic_floor_deficit(uint32_t s_excl) const {
-    const uint32_t fl = elastic_target(elastic_policy().floor_cells);
     size_t r = 0;
     for (uint32_t t = 0; t < n_stream; ++t) {
+        const uint32_t fl = elastic_target(t, elastic_policy().floor_cells);
         if (t != s_excl && elastic_cells_s[t] < fl) {
             r += (size_t) (fl - elastic_cells_s[t])*elastic_cell_bytes;
         }
@@ -1719,14 +1739,15 @@ bool llama_kv_cache::elastic_reserve_floor(llama_seq_id seq_id, uint32_t n_cells
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     const uint32_t s    = seq_to_stream[seq_id];
     const uint32_t pad  = 256u;
-    const uint32_t need = GGML_PAD(n_cells, pad) + pad;
-    elastic_reserved_s[s] = std::min(need, get_size());
+    const uint32_t cap  = v_cells[s].size();
+    const uint32_t need = std::min(cap, GGML_PAD(n_cells, pad) + pad);
+    elastic_reserved_s[s] = need;
     if (need <= elastic_cells_s[s]) {
         return true;
     }
     // the accounting over all caches was done by the caller (llama_elastic_kv_reserve): a growth to the floor is
     // never refused for lack of MemAvailable, only if the device cannot map it; a burst was checked there
-    const bool ok = elastic_fit_stream(s, need + elastic_margin, false, true, burst ? "reserve, burst" : "reserve", false);
+    const bool ok = elastic_fit_stream(s, std::min(cap, need + elastic_margin), false, true, burst ? "reserve, burst" : "reserve", false);
     if (!ok && !burst) {
         LLAMA_LOG_ERROR("%s: elastic KV %s%sstream %u: could not map %u cells UNDER the floor of %u (the device refused the mapping)\n",
             __func__, elastic_tag, elastic_tag[0] ? " " : "", s, n_cells, elastic_policy().floor_cells);
@@ -1789,8 +1810,8 @@ bool llama_elastic_kv_reserve(llama_context * ctx, llama_seq_id seq_id, int32_t 
             }
             const uint32_t s   = kv->elastic_stream_of(seq_id);
             const uint32_t cur = kv->elastic_mapped(s);
-            const uint32_t tgt = kv->elastic_target(n);
-            const uint32_t fl  = kv->elastic_target(fl_cells);
+            const uint32_t tgt = kv->elastic_target(s, n);
+            const uint32_t fl  = kv->elastic_target(s, fl_cells);
             const size_t   cb  = kv->elastic_bytes_per_cell();
             if (tgt > cur) {
                 grow += (size_t) (tgt - cur)*cb;
@@ -1872,9 +1893,35 @@ bool llama_kv_cache::get_can_shift() const {
 }
 
 uint32_t llama_kv_cache::get_size() const {
-    const auto & cells = v_cells[seq_to_stream[0]];
+    return kv_size;
+}
 
-    return cells.size();
+void llama_kv_cache::set_n_ctx_seqs(const std::vector<uint32_t> & n_ctx_seqs) {
+    // shared cells are sized by the cache that owns them
+    if (other) {
+        return;
+    }
+
+    GGML_ASSERT(n_stream > 1 && n_ctx_seqs.size() == n_stream);
+
+    std::string list;
+    uint64_t n_cells = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        // a cache smaller than the context (the SWA window) stays as it is
+        v_cells[s].resize(std::min(kv_size, n_ctx_seqs[s]));
+        list += (list.empty() ? "" : ",") + std::to_string(v_cells[s].size());
+        n_cells += v_cells[s].size();
+    }
+
+    if (elastic_ms || n_cells == (uint64_t) kv_size*n_stream) {
+        LLAMA_LOG_INFO("%s:%s%s cells per stream = %s (stride %u)\n", __func__, elastic_tag[0] ? " " : "", elastic_tag, list.c_str(), kv_size);
+    } else {
+        // the K/V tensors hold n_stream strides of the largest stream; only elastic KV leaves the unused part unmapped
+        const double mib = total_size()/(1024.0*1024.0);
+        LLAMA_LOG_WARN("%s:%s%s cells per stream = %s, but without elastic KV (LLAMA_ELASTIC_KV=1) every stream is allocated "
+            "at the largest size: %.1f MiB for the %.1f MiB the streams use\n", __func__, elastic_tag[0] ? " " : "", elastic_tag,
+            list.c_str(), mib, mib*n_cells/((double) kv_size*n_stream));
+    }
 }
 
 uint32_t llama_kv_cache::get_n_seq_max() const {
@@ -2306,8 +2353,8 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
     for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            data[s*cells.size() + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
+        for (uint32_t i = 0; i < get_size(); ++i) {
+            data[s*get_size() + i] = i >= cells.size() || cells.is_empty(i) ? 0 : cells.get_shift(i);
         }
     }
 }
@@ -2439,7 +2486,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 // cell of the column, negative for padding
                 const int32_t j = rows ? rows[c] : (int32_t) c;
 
-                if (j < 0 || cells.is_empty(j)) {
+                // past the end of a stream smaller than the others of the ubatch (n_ctx_seqs)
+                if (j < 0 || (uint32_t) j >= cells.size() || cells.is_empty(j)) {
                     goto skip;
                 }
 
@@ -2769,7 +2817,7 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
         for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
+            const int64_t distance = j >= cells.size() || cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
             data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
         }
     }
@@ -2988,6 +3036,10 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
     const auto & cparams = lctx->get_cparams();
 
+    // a stream smaller than the stride (n_ctx_seqs) owns only its first cells: the rest of the stride may be unmapped
+    // or the shared backing chunk of elastic KV (patch 0052), so each stream then rotates only its own cells
+    const bool per_stream = std::any_of(v_cells.begin(), v_cells.end(), [&](const auto & cells) { return cells.size() != get_size(); });
+
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
@@ -2995,9 +3047,19 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
+        if (!per_stream) {
+            ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il));
+            continue;
+        }
 
-        ggml_build_forward_expand(gf, cur);
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const uint32_t n = v_cells[s].size();
+
+            ggml_tensor * k     = ggml_view_2d(ctx, layer.k, layer.k->ne[0], n, layer.k->nb[1], s*layer.k->nb[2]);
+            ggml_tensor * shift = ggml_view_1d(ctx, inp->k_shift, n, (size_t) s*get_size()*ggml_element_size(inp->k_shift));
+
+            ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, k, shift, layer.k_rot, il));
+        }
     }
 
     res->add_input(std::move(inp));
@@ -3195,8 +3257,6 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 }
 
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
-    const auto & cells = v_cells[cr.strm];
-
     const uint32_t v_trans = this->v_trans ? 1 : 0;
     const uint32_t n_layer = layers.size();
 
@@ -3258,7 +3318,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         }
     } else {
         // When v is transposed, we also need the element size and get the element ranges from each row
-        const uint32_t kv_size = cells.size();
+        const uint32_t kv_size = get_size();
 
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
@@ -3633,7 +3693,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                 for (const auto & r : runs) {
-                    const size_t dst_offset = ((size_t) r.from + j * cells.size()) * v_size_el;
+                    const size_t dst_offset = ((size_t) r.from + j * get_size()) * v_size_el;
                     io.read_tensor(v, dst_offset, (size_t) (r.to - r.from) * v_size_el);
                 }
             }
@@ -3685,8 +3745,6 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         return;
     }
 
-    const auto & cells = v_cells[strm];
-
     const uint32_t cell_count = sinfo.size();
 
     const bool is_contiguous = sinfo.is_contiguous();
@@ -3736,12 +3794,12 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
                 const uint32_t h = sinfo.head();
 
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    ggml_backend_tensor_memset(v, 0, (h + j * cells.size()) * v_size_el, cell_count * v_size_el);
+                    ggml_backend_tensor_memset(v, 0, (h + j * get_size()) * v_size_el, cell_count * v_size_el);
                 }
             } else {
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                     for (uint32_t i = 0; i < cell_count; ++i) {
-                        ggml_backend_tensor_memset(v, 0, (sinfo.idxs[0][i] + j * cells.size()) * v_size_el, v_size_el);
+                        ggml_backend_tensor_memset(v, 0, (sinfo.idxs[0][i] + j * get_size()) * v_size_el, v_size_el);
                     }
                 }
             }

@@ -164,6 +164,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-lcs, --lookup-cache-static FNAME` | path to static lookup cache to use for lookup decoding (not updated by generation) |
 | `-lcd, --lookup-cache-dynamic FNAME` | path to dynamic lookup cache to use for lookup decoding (updated by generation) |
 | `--kv-unified-per-slot N` | context limit per parallel slot (default: unset, behavior unchanged).<br/>when set without -c/--ctx-size, the shared KV pool is sized to n_parallel*N<br/>(env: LLAMA_ARG_KV_UNIFIED_PER_SLOT) |
+| `--ctx-per-slot N0,N1,...` | context size of each slot, one value per slot, instead of -c split evenly (default: unset).<br/>sets --parallel to the number of values; needs a non-unified KV cache. a request goes to the smallest<br/>free slot that fits it, and a conversation that fills its slot moves to a larger free one<br/>(env: LLAMA_ARG_CTX_PER_SLOT) |
+| `--ctx-per-slot-headroom N` | with --ctx-per-slot: tokens a request without n_predict is expected to generate, when picking the slot it fits in (default: 4096)<br/>(env: LLAMA_ARG_CTX_PER_SLOT_HEADROOM) |
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
@@ -346,6 +348,49 @@ services:
       LLAMA_ARG_ENDPOINT_METRICS: 1
       LLAMA_ARG_PORT: 8080
 ```
+
+### Slots with their own context size
+
+By default `-c` is split evenly between the `--parallel` slots. `--ctx-per-slot` gives each slot its own size instead,
+for example one long slot and four shorter ones:
+
+```shell
+llama-server -m model.gguf --ctx-per-slot 1048576,204800,204800,204800,204800
+```
+
+The list sets the number of slots (`--parallel`, if given, must match it), and `-c` is ignored: the context is the sum.
+Each value is rounded up to a multiple of 256. The KV cache must not be unified (one KV stream per slot). A single
+value is one slot of that size, the same as `-c N --parallel 1`.
+
+- **Which slot a request gets.** A request needs its prompt plus `n_predict` tokens, or plus `--ctx-per-slot-headroom`
+  (default 4096) when it has no `n_predict`. It goes to the smallest free slot of at least that size (empty slots and
+  then the least recently used ones first among slots of one size). The largest slots always qualify, so a request
+  larger than every slot still gets one and fails there as it would with an even split. When only smaller slots are
+  free, the request waits for a large enough one. A request for a slot by `id_slot` gets that slot.
+- **Prompt reuse.** A slot that holds the start of the prompt (`--slot-prompt-similarity`) is preferred when it is large
+  enough. When it is too small, the request goes to a larger free slot and the conversation is copied there first, so
+  the prompt is not computed again.
+- **A conversation that fills its slot** while generating moves to the smallest larger free slot and continues there:
+  the KV state is copied stream to stream, and the two slots swap their contents (the task, its sampler and draft
+  state go along; the slot ids and sizes stay). The slot it left keeps a copy of the conversation as a cached prompt.
+  When no larger slot is free, the request stops at the end of its slot as it does without `--ctx-per-slot`
+  (`truncated`, or a context shift with `--context-shift`). A conversation that shares its prompt with other slots
+  (`n_cmpl`) does not move. A move takes a free slot as a new request would: with client classes, a lower-class
+  conversation does not move into the slots `LLAMA_SLOT_RESERVE` keeps for the top class, and moves into a slot that
+  holds a top-class conversation only when no other larger slot is free.
+- **The prompt cache** (RAM and disk tiers) and the context checkpoints hold sequence states that restore into any slot
+  with room for them. An entry with more tokens than a slot is never restored into that slot; the KV cache also refuses
+  such a restore and leaves the slot empty.
+- **Memory.** The KV tensors keep one stride for all streams, the largest size, because a batch views the streams of all
+  its sequences at once. With elastic KV (`LLAMA_ELASTIC_KV=1`, a GPU with virtual memory management) each stream maps
+  only the cells it uses, at most its own size, so a smaller slot never holds the memory of a larger one. Without it
+  (no GPU virtual memory management: CPU, Metal, Vulkan, or a build without it) every stream is allocated at the
+  largest size, so `1048576,204800,204800,204800,204800` takes the memory of five 1M slots; the log warns with both
+  sizes. Slot selection and moves still work there, the memory saving does not.
+- **Reporting.** `/slots` gives each slot's `n_ctx`, and `/props` gives the list as `slots_n_ctx` (by slot id), so a load
+  balancer can route by size. `default_generation_settings.n_ctx` in `/props` is the largest slot.
+- A model whose memory cannot size its context per sequence (the DeepSeek-style sparse caches, for example) refuses
+  to start with `--ctx-per-slot`.
 
 ### Multimodal support
 
@@ -1040,6 +1085,7 @@ By default, it is read-only. To make POST request to change global properties, y
 
 - `default_generation_settings` - the default generation settings for the `/completion` endpoint, which has the same fields as the `generation_settings` response object from the `/completion` endpoint.
 - `total_slots` - the total number of slots for process requests (defined by `--parallel` option)
+- `slots_n_ctx` - the context size of each slot, by slot id. Only present with `--ctx-per-slot`, see [Slots with their own context size](#slots-with-their-own-context-size)
 - `voices` - the predefined voices of an audio generation model, to pass as `voice` to `/tts`. Only present when the model has some (e.g. LFM3-Audio, Pocket TTS without voice cloning)
 - `model_path` - the path to model file (same with `-m` argument)
 - `chat_template` - the model's original Jinja2 prompt template

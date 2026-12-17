@@ -940,6 +940,238 @@ struct case_state_restore_fragmented : ctx_test {
 };
 
 //
+// a context per sequence
+//
+
+// - a context whose sequences have different sizes (n_ctx_seqs) and a reference with the same, larger size for all
+// - batches that span the small streams and the large one, with a large stream past the end of the small ones
+// - a K-shift of a small stream computes as in the reference
+// - a small sequence copied (seq_cp) and restored into the large stream continues as the reference does, also when a
+//   state is restored into the source stream before the copy reaches the K/V tensors at the next decode
+// - the state of a sequence longer than a small stream is refused there, and leaves that sequence empty
+// - one sequence with its own size is a context of that size
+struct case_ctx_seqs : ctx_test {
+    const char * name() const override { return "ctx_seqs"; }
+
+    const char * description() const override {
+        return "sequences with their own context sizes compute as with an even split, move up, and refuse to move down";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (arch_reserves_single_seq(mr.model)) {
+            return "the batches span several sequences";
+        }
+        if (arch_has_learned_positions(mr.model) && llama_model_n_ctx_train(mr.model) < 512) {
+            return "the test goes past the positions the model has learned";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        const uint32_t n_small = 256;
+        const uint32_t n_large = 768;
+
+        ctx_opts opts_ref;
+        opts_ref.n_seq_max  = 3;
+        opts_ref.kv_unified = 0;
+        opts_ref.n_ctx      = 3*n_large;
+
+        ctx_opts opts = opts_ref;
+        opts.n_ctx_seqs = { n_small, n_large, n_small };
+        opts.quiet      = true;
+
+        llama_context_ptr ctx_ref = mr.ctx(opts_ref);
+        if (!ctx_ref) {
+            return case_result::fail();
+        }
+        llama_context_ptr ctx = mr.ctx(opts);
+        if (!ctx || !llama_get_memory(ctx.get())) {
+            return case_result::skip("the memory has no context per sequence");
+        }
+
+        CTX_REQUIRE(llama_n_ctx_of_seq(ctx.get(), 0) == n_small && llama_n_ctx_of_seq(ctx.get(), 1) == n_large &&
+                    llama_n_ctx_of_seq(ctx.get(), 2) == n_small && llama_n_ctx_seq(ctx.get()) == n_large,
+                    "the context of each sequence is not the one asked for");
+
+        // one sequence: a plain context of its size
+        {
+            ctx_opts opts_one = opts;
+            opts_one.n_seq_max  = 1;
+            opts_one.n_ctx_seqs = { n_small };
+            llama_context_ptr ctx_one = mr.ctx(opts_one);
+            CTX_REQUIRE(ctx_one, "a single sequence with its own size did not make a context");
+            CTX_REQUIRE(llama_n_ctx(ctx_one.get()) == n_small && llama_n_ctx_of_seq(ctx_one.get(), 0) == n_small,
+                        "a single sequence did not get its size");
+            CTX_REQUIRE(decode_gen(ctx_one.get(), n_vocab, 0, 0, 16), "failed to decode in a single sequence context");
+        }
+
+        // the batch, decoded in both contexts; the logits of its outputs must agree
+        const auto decode_both = [&](const std::vector<std::pair<llama_seq_id, llama_pos>> & toks, const char * what) -> case_result {
+            for (llama_context * cur : { ctx.get(), ctx_ref.get() }) {
+                common_batch batch(cur);
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    const auto [s, p] = toks[i];
+                    const bool last_of_seq = i + 1 == toks.size() || toks[i + 1].first != s;
+                    batch.add(gen_token(n_vocab, s, p), p, s, last_of_seq);
+                }
+                if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    return case_result::fail(std::string("failed to decode ") + what);
+                }
+            }
+            for (size_t i = 0; i < toks.size(); ++i) {
+                if (i + 1 < toks.size() && toks[i + 1].first == toks[i].first) {
+                    continue;
+                }
+                const float * a = llama_get_logits_ith(ctx_ref.get(), (int32_t) i);
+                const float * b = llama_get_logits_ith(ctx.get(),     (int32_t) i);
+                if (!a || !b) {
+                    return case_result::fail(std::string("missing logits of ") + what);
+                }
+                const logits_diff diff = compare_logits(a, b, n_vocab);
+                if (diff.nmse() > NMSE_THRESHOLD) {
+                    return case_result::fail(std::string(what) + ": seq " + std::to_string(toks[i].first) +
+                            " differs from the even split, nmse " + std::to_string(diff.nmse()));
+                }
+            }
+            return case_result::pass();
+        };
+
+        const auto run_of = [](llama_seq_id s, llama_pos p0, llama_pos p1, std::vector<std::pair<llama_seq_id, llama_pos>> & out) {
+            for (llama_pos p = p0; p < p1; ++p) {
+                out.emplace_back(s, p);
+            }
+        };
+
+        // the two small streams in one batch, the large stream between them is idle (a hole with LLAMA_KV_STREAM_HOLES=1)
+        {
+            std::vector<std::pair<llama_seq_id, llama_pos>> toks;
+            run_of(0, 0, 100, toks);
+            run_of(2, 0, 100, toks);
+            const case_result res = decode_both(toks, "the small streams");
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+        }
+
+        // the large stream past the size of the small ones
+        {
+            std::vector<std::pair<llama_seq_id, llama_pos>> toks;
+            run_of(1, 0, 400, toks);
+            const case_result res = decode_both(toks, "the large stream");
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+        }
+
+        // one step of every sequence: the batch views each stream as far as the large one
+        {
+            const case_result res = decode_both({ { 0, 100 }, { 1, 400 }, { 2, 100 } }, "a step of all streams");
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+        }
+
+        TLOG_INF("%s: unequal streams computed as the even split\n", __func__);
+
+        llama_memory_t mem = llama_get_memory(ctx.get());
+
+        std::vector<uint8_t> state_small;
+        std::vector<uint8_t> state_other;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_small) ||
+            !get_seq_state(ctx.get(), 2, LLAMA_STATE_SEQ_FLAGS_NONE, state_other)) {
+            return case_result::fail();
+        }
+
+        // a K-shift of a small stream: the shift graph rotates each stream's own cells only
+        if (llama_memory_can_shift(mem)) {
+            bool shifted = true;
+            for (llama_context * cur : { ctx.get(), ctx_ref.get() }) {
+                llama_memory_t m = llama_get_memory(cur);
+                shifted = shifted && llama_memory_seq_rm(m, 2, 0, 20);
+                if (shifted) {
+                    llama_memory_seq_add(m, 2, 20, -1, -20);
+                }
+            }
+            if (shifted) {
+                const case_result res = decode_both({ { 2, 81 } }, "a step after a K-shift of a small stream");
+                if (res.status != test_status::PASS) {
+                    return res;
+                }
+                TLOG_INF("%s: a K-shift of a small stream computed as the even split\n", __func__);
+            }
+        }
+
+        // the reference continues seq 0, the moved copy has to give the same logits
+        const llama_token tok_next = gen_token(n_vocab, 0, 101);
+        if (!decode_one(ctx_ref.get(), tok_next, 101, 0)) {
+            return case_result::fail("failed to decode the reference step");
+        }
+        const std::vector<float> logits_ref(llama_get_logits_ith(ctx_ref.get(), -1), llama_get_logits_ith(ctx_ref.get(), -1) + n_vocab);
+
+        const auto check_moved = [&](const char * how) -> case_result {
+            if (!decode_one(ctx.get(), tok_next, 101, 1)) {
+                return case_result::fail(std::string("failed to decode after the ") + how);
+            }
+            const logits_diff diff = compare_logits(logits_ref.data(), llama_get_logits_ith(ctx.get(), -1), n_vocab);
+            if (diff.nmse() > NMSE_THRESHOLD) {
+                return case_result::fail(std::string("the sequence moved by ") + how + " differs, nmse " + std::to_string(diff.nmse()));
+            }
+            return case_result::pass();
+        };
+
+        // a copy of the small sequence into the large stream (the server's move to a larger slot); before the next
+        // decode applies the copy, the source stream gets another state (the server reuses the slot it left)
+        CTX_REQUIRE(seq_rm(ctx.get(), 1), "failed to clear the large stream");
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        CTX_REQUIRE(seq_rm(ctx.get(), 0), "failed to clear the small stream");
+        CTX_REQUIRE(set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state_other), "failed to restore into the source stream");
+        {
+            const case_result res = check_moved("seq_cp");
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+        }
+
+        // a restore of the small sequence's state into the large stream
+        CTX_REQUIRE(seq_rm(ctx.get(), 1), "failed to clear the large stream");
+        CTX_REQUIRE(set_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state_small), "the state of a small stream did not restore into the large one");
+        {
+            const case_result res = check_moved("a state restore");
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+        }
+
+        TLOG_INF("%s: a small sequence moved to the large stream continues as before\n", __func__);
+
+        // a state with more cells than a small stream has is refused there, and the restore is undone
+        if (!decode_gen(ctx.get(), n_vocab, 1, 102, 300)) {
+            return case_result::fail("failed to grow the large stream");
+        }
+        std::vector<uint8_t> state_large;
+        if (!get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state_large)) {
+            return case_result::fail();
+        }
+        // a recurrent state, or a cache that keeps only a window, can hold fewer cells than the small stream has
+        const bool fits_small = llama_memory_seq_pos_max(mem, 1) - llama_memory_seq_pos_min(mem, 1) < (llama_pos) n_small;
+        if (llama_state_seq_set_data_ext(ctx.get(), state_large.data(), state_large.size(), 2, LLAMA_STATE_SEQ_FLAGS_NONE) != 0) {
+            CTX_REQUIRE(fits_small, "a state larger than the small stream was restored into it");
+
+            TLOG_INF("%s: a sequence that keeps fewer cells than a small stream has restored there\n", __func__);
+        } else {
+            CTX_REQUIRE(llama_memory_seq_pos_max(mem, 2) == -1, "the refused restore left cells in the small stream");
+
+            TLOG_INF("%s: a sequence larger than a small stream was refused there\n", __func__);
+        }
+
+        return case_result::pass();
+    }
+};
+
+//
 // no_alloc
 //
 
@@ -1062,6 +1294,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_stream_failure_nan>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
+    cases.push_back(std::make_unique<case_ctx_seqs>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 
