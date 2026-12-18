@@ -1803,5 +1803,10 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, 
 // Whether MMQ takes this src1 precision request: UNDEFINED, Q8 or Q4 after the GGML_CUDA_MMQ_PREC override.
 bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
 
+// The number of z channels (experts) of an MMQ MUL_MAT_ID launch: src0->ne[2], or n_expert for a MoE cache bank lookup
+// (the fork's legacy launch tiles those in logical expert order, see ggml_cuda_mmq_bank_map), so that the decisions
+// taken on it (fusion, stream-k) do not depend on the bank size.
+int64_t ggml_cuda_mmq_id_nchannels(const ggml_tensor * src0, const ggml_tensor * ids);
+
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);

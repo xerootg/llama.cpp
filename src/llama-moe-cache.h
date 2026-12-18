@@ -60,8 +60,14 @@ public:
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
 
-    // the experts of w in the cache, nullptr if w is not cached
-    ggml_tensor * get_experts(const ggml_tensor * w, int64_t n_tokens = 0) const;
+    // the prefill bank serves every ubatch over 32 tokens and every smaller one whose experts the decode slots of its
+    // layer group cannot hold (so a ubatch never leaves the GPU kernels because the bank is small): true if map is
+    // a layer's prefill map, i.e. get_slot_map sent the ubatch there
+    bool is_prefill_map(const ggml_tensor * map) const;
+
+    // the experts of w in the cache, nullptr if w is not cached; n_tokens and n_used (0: the model's) select the view
+    // of the same lookup as get_slot_map (the prefill bank's or the decode slots')
+    ggml_tensor * get_experts(const ggml_tensor * w, int64_t n_tokens = 0, int64_t n_used = 0) const;
 
     // kimi-k3-spark patch 0003: predictive prefetch (LLAMA_EXPERT_STORE_PREFETCH=1, expert store with the slot maps on
     // the GPU and the asynchronous host-bank hook): the graph adds a lookup named "moe_prefetch-<il>" of the experts

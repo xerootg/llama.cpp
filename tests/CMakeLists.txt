@@ -481,6 +481,8 @@ endif()
 if (NOT WIN32)
     # the remote expert boxes: config, sets, picker, and the client's fallback against fake box processes
     llama_build_and_test(test-moe-remote.cpp  LABEL behavior  LINK llama)
+    # the expert store's bank size must not change the logits (batch-invariant contract); the CUDA leg needs a GPU
+    llama_build_and_test(test-moe-bank-invariant.cpp LABEL "behavior backend")
 endif()
 
 llama_build_and_test(test-kt-k3lnk.cpp LABEL "behavior backend")

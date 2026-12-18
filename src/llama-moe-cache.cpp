@@ -4812,6 +4812,37 @@ struct llama_moe_cache::impl {
             if (prefill_bank) {
                 LLAMA_LOG_INFO("prefill bank enabled: batches over 32 tokens use resident records and shared landing slots; replaced staging %.2f MiB\n", staging_size/1048576.0);
             }
+            {
+                // the decode slots serve a ubatch only if they can hold every expert it may select (get_slot_map); the
+                // smallest batch that misses that, per group, depends on the bank size. With the prefill bank such a
+                // batch runs the same GPU kernels from the bank; without it, it runs the host path, a different
+                // arithmetic, so its bytes then depend on --moe-cache-mib
+                const int64_t n_ex = (int64_t) store.n_expert;
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    const group & g = groups[ig];
+                    if (g.n_slots <= 0) {
+                        continue;
+                    }
+                    int64_t first = 0;
+                    for (int64_t nt = 1; nt <= std::min<int64_t>(max_batch, 32); ++nt) {
+                        if (std::min(nt*n_expert_used, n_ex) > g.n_slots) {
+                            first = nt;
+                            break;
+                        }
+                    }
+                    if (first == 0) {
+                        continue;
+                    }
+                    if (prefill_bank) {
+                        LLAMA_LOG_INFO("%s: expert store: group %zu (%d slots): ubatches of %" PRId64 "-32 tokens go to the prefill bank\n",
+                            __func__, ig, g.n_slots, first);
+                    } else {
+                        LLAMA_LOG_WARN("%s: expert store: group %zu (%d slots): ubatches of %" PRId64 "-%" PRId64 " tokens do not fit the slots and take the host path: "
+                            "their output depends on the bank size (LLAMA_EXPERT_STORE_PREFILL_BANK=1 keeps them on the bank)\n",
+                            __func__, ig, g.n_slots, first, std::min<int64_t>(max_batch, 32));
+                    }
+                }
+            }
             if (!snapshot_path.empty()) {
                 snapshot_restore();
             }
@@ -7566,28 +7597,57 @@ struct llama_moe_cache::impl {
         prefill.ids = nullptr;
     }
 
+    // the decode slots of layer il's group can hold every expert a ubatch of n_tokens x n_used may select
+    bool slots_fit(const layer & l, int64_t n_tokens, int64_t n_used) const {
+        return n_tokens > 0 && n_tokens <= max_batch && std::min(n_tokens*n_used, l.slot_map->ne[1]) <= groups[l.ig].n_slots;
+    }
+
+    // the prefill bank serves the ubatch: every ubatch over 32 tokens, and a smaller one the decode slots cannot hold.
+    // Batch-invariant contract (bank size): the bytes of a ubatch must not depend on --moe-cache-mib. Without the
+    // second case a ubatch of 9-32 tokens whose experts do not fit in a small group's slots (a group holds the layers
+    // of one record size, e.g. 117 slots at 45000 MiB for the GLM-5.3-Flash layer whose records are larger) left the
+    // cache and ran on the CPU from the host weights, while a larger bank ran it on the GPU from the slots: two
+    // arithmetics, different logits. Both maps now take the same GPU kernels; the MMQ launch tiles either map in
+    // the logical expert order (ggml-cuda mmq.cu, ggml_cuda_mmq_bank_map), so the slot map and the prefill map give
+    // the same bytes. Without the prefill bank a ubatch that does not fit still takes the host path (and a bank-size
+    // dependent arithmetic, see the warning at load).
+    bool use_prefill_bank(const layer & l, int64_t n_tokens, int64_t n_used) const {
+        return prefill_bank && n_tokens > 0 && (n_tokens > 32 || !slots_fit(l, n_tokens, n_used));
+    }
+
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
         if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
             return nullptr;
         }
         const layer & l = layers[il];
 
-        if (prefill_bank && n_tokens > 32) {
+        if (use_prefill_bank(l, n_tokens, n_expert_used)) {
             return l.prefill_map;
         }
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+        if (!slots_fit(l, n_tokens, n_expert_used)) {
             return nullptr;
         }
         return l.slot_map;
     }
 
-    ggml_tensor * get_experts(const ggml_tensor * w, int64_t n_tokens) const {
+    bool is_prefill_map(const ggml_tensor * map) const {
+        if (map == nullptr) {
+            return false;
+        }
+        const auto it = layer_of.find(map);
+        return it != layer_of.end() && layers[it->second].prefill_map == map;
+    }
+
+    // n_used 0: the model's n_expert_used; must match the get_slot_map call of the same lookup
+    ggml_tensor * get_experts(const ggml_tensor * w, int64_t n_tokens, int64_t n_used) const {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
             return nullptr;
         }
-        return prefill_bank && n_tokens > 32 ? it->second.cached_prefill : it->second.cached;
+        const binding & b = it->second;
+        const bool pf = n_tokens > 0 && layers[b.il].ig >= 0 && use_prefill_bank(layers[b.il], n_tokens, n_used > 0 ? n_used : n_expert_used);
+        return pf ? b.cached_prefill : b.cached;
     }
 
     ggml_tensor * get_experts_split(const ggml_tensor * w) const {
@@ -7823,8 +7883,12 @@ ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_
     return pimpl->get_slot_map(il, n_tokens, n_expert_used);
 }
 
-ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int64_t n_tokens) const {
-    return pimpl->get_experts(w, n_tokens);
+bool llama_moe_cache::is_prefill_map(const ggml_tensor * map) const {
+    return pimpl->is_prefill_map(map);
+}
+
+ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int64_t n_tokens, int64_t n_used) const {
+    return pimpl->get_experts(w, n_tokens, n_used);
 }
 
 bool llama_moe_cache::prefetch_enabled() const {
