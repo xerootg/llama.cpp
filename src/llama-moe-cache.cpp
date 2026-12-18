@@ -4813,33 +4813,37 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("prefill bank enabled: batches over 32 tokens use resident records and shared landing slots; replaced staging %.2f MiB\n", staging_size/1048576.0);
             }
             {
-                // the decode slots serve a ubatch only if they can hold every expert it may select (get_slot_map); the
-                // smallest batch that misses that, per group, depends on the bank size. With the prefill bank such a
-                // batch runs the same GPU kernels from the bank; without it, it runs the host path, a different
-                // arithmetic, so its bytes then depend on --moe-cache-mib
+                // the decode slots serve a ubatch only if it is at most max_batch tokens and they can hold every expert it
+                // may select (get_slot_map); the smallest batch that misses the second, per group, depends on the bank
+                // size. With the prefill bank every ubatch of up to 32 tokens that misses either goes to the bank and
+                // runs the same GPU kernels; without it such a ubatch runs the host path, a different arithmetic, so its
+                // bytes then depend on --moe-cache-mib (max_batch alone does not: it is the same at every bank size)
                 const int64_t n_ex = (int64_t) store.n_expert;
                 for (size_t ig = 0; ig < groups.size(); ++ig) {
                     const group & g = groups[ig];
                     if (g.n_slots <= 0) {
                         continue;
                     }
-                    int64_t first = 0;
-                    for (int64_t nt = 1; nt <= std::min<int64_t>(max_batch, 32); ++nt) {
-                        if (std::min(nt*n_expert_used, n_ex) > g.n_slots) {
+                    int64_t first = 0;      // the first size the decode slots do not serve (either reason)
+                    int64_t first_slots = 0; // the first size up to max_batch whose experts the slots cannot hold
+                    for (int64_t nt = 1; nt <= 32; ++nt) {
+                        const bool too_many = std::min(nt*n_expert_used, n_ex) > g.n_slots;
+                        if (first == 0 && (nt > max_batch || too_many)) {
                             first = nt;
-                            break;
+                        }
+                        if (first_slots == 0 && nt <= max_batch && too_many) {
+                            first_slots = nt;
                         }
                     }
-                    if (first == 0) {
-                        continue;
-                    }
                     if (prefill_bank) {
-                        LLAMA_LOG_INFO("%s: expert store: group %zu (%d slots): ubatches of %" PRId64 "-32 tokens go to the prefill bank\n",
-                            __func__, ig, g.n_slots, first);
-                    } else {
+                        if (first != 0) {
+                            LLAMA_LOG_INFO("%s: expert store: group %zu (%d slots, max batch %" PRId64 "): ubatches of %" PRId64 "-32 tokens go to the prefill bank\n",
+                                __func__, ig, g.n_slots, max_batch, first);
+                        }
+                    } else if (first_slots != 0) {
                         LLAMA_LOG_WARN("%s: expert store: group %zu (%d slots): ubatches of %" PRId64 "-%" PRId64 " tokens do not fit the slots and take the host path: "
                             "their output depends on the bank size (LLAMA_EXPERT_STORE_PREFILL_BANK=1 keeps them on the bank)\n",
-                            __func__, ig, g.n_slots, first, std::min<int64_t>(max_batch, 32));
+                            __func__, ig, g.n_slots, first_slots, std::min<int64_t>(max_batch, 32));
                     }
                 }
             }

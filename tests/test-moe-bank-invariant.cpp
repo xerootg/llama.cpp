@@ -1,5 +1,5 @@
 // Batch-invariant contract, bank size: the logits of a prompt and of the decode after it must not depend on the size
-// of the MoE expert bank (--moe-cache-mib), nor on the memory valve. The expert store serves a ubatch from the decode
+// of the MoE expert bank (--moe-cache-mib). The expert store serves a ubatch from the decode
 // slots only if they can hold every expert it may select (llama_moe_cache::get_slot_map), so the bank size decides
 // which path a 4-32-token ubatch takes. Before the fix a ubatch the slots could not hold left the bank and ran the
 // host path (the CPU's MUL_MAT_ID from the host weights) while a larger bank ran it on the GPU: two arithmetics,
@@ -8,6 +8,14 @@
 // The test builds a tiny llama MoE (32 experts, 4 used, Q4_K experts) and its K3XS expert store, then decodes prompts
 // of 6, 12 and 24 tokens plus three greedy decode steps after each, with banks of 64, 28 and 12 slots, and compares
 // every logit vector bytewise with the 64-slot run. 6 tokens run the MMVQ MoE kernel, 12 and 24 the MMQ one.
+//
+// Two halves of the fix are checked. Routing: a small bank sends the 12- and 24-token ubatches to the prefill bank
+// (the 64-slot bank serves them from the decode slots), not to the host path. Summation order: the MMQ launch tiles
+// both maps over the n_expert logical experts (ggml-cuda mmq.cu, ggml_cuda_mmq_bank_map). With the earlier slot-map
+// launch (GGML_CUDA_MMQ_SLOTMAP_LOGICAL=0) the 64-slot bank tiles over its 65 slots and the prefill map over 32
+// experts: another grid, and with stream-k other split points. These tiny matmuls are tile-efficient enough on most
+// GPUs that stream-k would give every tile to one block, so the test sets GGML_CUDA_MMQ_STREAM_K_BLOCKS (7 unless
+// already set; 0 turns it off) to force the split; with GGML_CUDA_MMQ_SLOTMAP_LOGICAL=0 it must then fail.
 //
 // It runs with the production switches that matter here (batch-invariant kernels, their fusions, the prefill bank) on a
 // CUDA device that can register host banks, and skips without one. The small banks must send the ubatches they
@@ -327,6 +335,10 @@ int main(int argc, char ** argv) {
     set_env("GGML_CUDA_BATCH_INVARIANT", "1");
     set_env("GGML_CUDA_BI_FUSE", "1");
     set_env("LLAMA_EXPERT_STORE_PREFILL_BANK", "1");
+    // force the stream-k split (see the header): a block count that splits tiles of every launch here
+    if (getenv("GGML_CUDA_MMQ_STREAM_K_BLOCKS") == nullptr) {
+        set_env("GGML_CUDA_MMQ_STREAM_K_BLOCKS", "7");
+    }
 
     llama_model_params mp = llama_model_default_params();
     const llama_model_tensor_buft_override cpu_exps[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
@@ -337,8 +349,11 @@ int main(int argc, char ** argv) {
     llama_model_ptr model(llama_model_load_from_file(gguf_path.c_str(), mp));
     GGML_ASSERT(model != nullptr);
 
-    printf("test-moe-bank-invariant: CUDA, batch-invariant, prefill bank, %u experts (%u used), %s experts, record %zu bytes\n",
-        N_EXPERT, N_USED, ggml_type_name(EXP_TYPE), record_bytes());
+    const char * sk = getenv("GGML_CUDA_MMQ_STREAM_K_BLOCKS");
+    const char * sl = getenv("GGML_CUDA_MMQ_SLOTMAP_LOGICAL");
+    printf("test-moe-bank-invariant: CUDA, batch-invariant, prefill bank, %u experts (%u used), %s experts, record %zu bytes, "
+        "stream-k blocks %s, slot map logical %s\n",
+        N_EXPERT, N_USED, ggml_type_name(EXP_TYPE), record_bytes(), sk != nullptr ? sk : "-", sl != nullptr && strcmp(sl, "0") == 0 ? "off" : "on");
 
     const size_t slots[] = { 64, 28, 12 };
     std::vector<run_result> res;

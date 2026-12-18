@@ -1621,6 +1621,15 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
     }
+    // Tests only: GGML_CUDA_MMQ_STREAM_K_BLOCKS=<n> (n > 0, read once) runs the stream-k kernel with n blocks, so a
+    // test of the summation order splits tiles on any GPU, whatever its SM count and the tile efficiency.
+    static const int forced_stream_k_blocks = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_STREAM_K_BLOCKS");
+        return e != nullptr ? std::max(0, atoi(e)) : 0;
+    }();
+    if (forced_stream_k_blocks > 0) {
+        nblocks_stream_k = forced_stream_k_blocks;
+    }
     const dim3 block_nums_stream_k(nblocks_stream_k, 1, 1);
 
     // If a block works on several tiles, the column tiles go outermost.
@@ -1802,11 +1811,6 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, 
 
 // Whether MMQ takes this src1 precision request: UNDEFINED, Q8 or Q4 after the GGML_CUDA_MMQ_PREC override.
 bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
-
-// The number of z channels (experts) of an MMQ MUL_MAT_ID launch: src0->ne[2], or n_expert for a MoE cache bank lookup
-// (the fork's legacy launch tiles those in logical expert order, see ggml_cuda_mmq_bank_map), so that the decisions
-// taken on it (fusion, stream-k) do not depend on the bank size.
-int64_t ggml_cuda_mmq_id_nchannels(const ggml_tensor * src0, const ggml_tensor * ids);
 
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
