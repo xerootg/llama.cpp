@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-remote.h"
 
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -1512,535 +1513,13 @@ private:
     std::atomic<bool>         failed{false};
 };
 
-// kimi-k3-spark patch 0003: remote experts (LLAMA_EXPERT_STORE_REMOTE=host:port[,host:port...]). Each remote box holds
-// a static set of records and computes those experts' rows for a single token: request = int32 [17] {k, global ids} +
-// the experts' input (n_in f32), reply = k rows of n_out f32, unweighted, in request order (a server may stream them
-// one by one). One remote_client per box: one persistent TCP connection (TCP_NODELAY), requests pipelined, replies
-// in order, a dedicated thread that sends and busy-polls the socket while a request is in flight (idle, it blocks on a
-// futex doorbell the post rings). The poller fills a slot (only when the slot is free and the box is usable) and
-// later consumes it or abandons it (its reply is still drained and dropped).
-// Reliability: a broken link (EOF, error, a send that stalls, or a request older than stale_ms) frees every slot in
-// flight and reconnects with exponential backoff (non-blocking connect with a timeout, so a box that vanished never
-// blocks); a box that misses its deadline trip_after times in a row is skipped for trip_ms (circuit breaker). The
-// cache reads anything that did not arrive from its own store, which gives the same rows, so a dead, slow or
-// rebooting box only costs speed.
-// kimi-k3-spark patch 0003: LLAMA_EXPERT_STORE_REMOTE_TRACE=<path> (diagnostics, off by default): per request
-// timestamps (CLOCK_MONOTONIC_RAW ns) at every hand-off of the remote round trip, in a ring allocated at start (the
-// request path only stores integers). Written as TSV to <path>.<box> on SIGUSR1 (by the network thread, when nothing
-// is in flight) and at shutdown. With the trace on, header word 16 carries the request's sequence number when k < 16
-// (the server ignores ids past k), so a k3x K3X_TRACE dump can be joined request by request
-// (tools/bitexact/sycl/trace_report.py).
-static inline uint64_t remote_ns() {
+// the remote boxes' client, config file and set files: llama-moe-remote.h
+using llama_moe_remote::remote_client;
+using llama_moe_remote::remote_trace_rec;
+using llama_moe_remote::remote_ns;
 #if defined(__linux__)
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
-    return (uint64_t) t.tv_sec*1000000000ull + (uint64_t) t.tv_nsec;
-#else
-    return 0;
+using llama_moe_remote::remote_trace_on_sigusr1;
 #endif
-}
-#if defined(__linux__)
-static std::atomic<int> remote_trace_sig{0};
-static void remote_trace_on_sigusr1(int) { remote_trace_sig.store(1); }
-#endif
-struct remote_trace_rec {
-    int64_t  seq;
-    int32_t  il, k, n_ok, flags;       // flags: 1 done by the deadline, 2 abandoned, 4 slot freed by a broken link
-    int32_t  cpu_pick, cpu_done;       // network thread's cpu at pick-up and at the last byte
-    int64_t  ivcsw_pick, ivcsw_done;   // its involuntary context switches so far (getrusage RUSAGE_THREAD)
-    uint32_t sleeps;                   // network thread idle blocks (doorbell waits, 1 ms timeout) between its last work and the pick-up
-    uint64_t t_early;                  // early lookup planned the candidates (poller, fill_early)
-    uint64_t t_hook;                   // "moe_rpost" reached the poller (cuda_hook entry, before the cache lock); = t_early with the early post
-    uint64_t t_lock;                   // remote_post entered (cache lock held)
-    uint64_t t_post;                   // x copied into the slot, slot QUEUED
-    uint64_t t_pick;                   // network thread saw it
-    uint64_t t_sent;                   // header + x written to the socket
-    uint64_t t_first;                  // first bytes of the reply
-    uint64_t t_row0;                   // first row complete
-    uint64_t t_done;                   // last byte of the reply
-    uint64_t t_late_hook;              // the real lookup reached the poller (cuda_hook entry, before the cache lock)
-    uint64_t t_resolve;                // remote_resolve entered (local reads of the layer done)
-    uint64_t t_wait_end;               // stopped waiting for this box
-    uint64_t t_placed;                 // rows copied into the remote rows
-    uint64_t t_resolve_end;            // remote_resolve done (incl. the local reads of rows that did not arrive)
-};
-
-struct remote_client {
-    static constexpr int NSLOT = 8;
-    static constexpr int KMAX  = 16;
-    // window nd (LLAMA_EXPERT_STORE_REMOTE_COLS=1): the batched protocol, one request per box per MoE layer of a decode
-    // step for every sequence of the batch: int32 hdr[4 + 2*KND] { 0x4E440000|k, ntok, seq, layer, (gid, tok) x k }
-    // + ntok inputs of n_in f32; the reply is k rows of n_out f32 in request order. The magic names the row order of
-    // this engine's own expert kernel, so a box can never answer in another one (patch 0067): ND_MAGIC = the four-warp
-    // ncols_dst=1 kernel (GGML_CUDA_MMVQ_EXACT_COLS=1), ND_MAGIC_MOE = the one-warp-per-token MoE kernel that
-    // GGML_CUDA_BATCH_INVARIANT=1 runs at every width. A box that does not know a magic drops the connection.
-    static constexpr int KND   = 32;
-#if defined(__linux__)
-    static constexpr int TND   = 8;
-#endif
-    static constexpr uint32_t ND_MAGIC = 0x4E440000u;
-    static constexpr uint32_t ND_MAGIC_MOE = 0x4E450000u;
-    // remote prefill: the prompt-batch request in the order of the MMQ tile kernels a prompt batch's MUL_MAT_ID runs,
-    // int32 { 0x4E470000, npairs, ntok, seq, layer, T, nch, 0 } + int32 (gid, tok, z, rank) x npairs + ntok inputs
-    // of n_in f32: T is the launch's token count (the ubatch), nch its expert channels (the prefill map's length with
-    // the bank, n_expert staged), z the expert's channel (its index in that numbering) and rank the token's rank among the expert's tokens in token order (the box derives the tile from them).
-    // The reply is npairs rows of n_out f32 in pair order, streamed per expert group. Pairs are grouped by gid,
-    // gids ascending. (0x4E460000, the same without T, nch, z, rank, answers in the one-warp MoE order: decode's.)
-    static constexpr uint32_t PF_MAGIC = 0x4E470000u;
-    static constexpr int PF_HDR = 8;
-    static constexpr int PF_PAIRS_MAX = 16384;
-    static constexpr int PF_TOK_MAX = 2048;
-    enum { FREE = 0, QUEUED = 1, SENT = 2, DONE = 3, ABANDONED = 4 };
-    struct slot {
-        std::atomic<int> state{FREE};
-        std::atomic<int> rows_done{0}; // rows of the reply complete so far
-        bool             sent = false; // net thread only
-        int32_t          hdr[4 + 2*KND] = {};
-        bool             pf = false;   // a prompt-batch request: the header and pairs are in phdr, not hdr
-        std::vector<int32_t> phdr;     // { PF_MAGIC, npairs, ntok, seq, layer, T, nch, 0, (gid, tok, z, rank) x npairs }
-        int              k = 0;        // rows the reply carries
-        int              ntok = 1;     // inputs the request carries (batched protocol)
-        std::vector<float> x;
-        std::vector<float> rows;
-        std::chrono::steady_clock::time_point t_post, t_done;
-        int64_t          tseq = -1;    // LLAMA_EXPERT_STORE_REMOTE_TRACE: the request's sequence number
-    };
-    std::string host;
-    int         port = 0;
-    int         id = 0;
-    int         n_in = 0, n_out = 0;
-    bool        nd = false;              // the batched protocol (window nd)
-    int64_t     deadline_us = 3000;      // per box (LLAMA_EXPERT_STORE_REMOTE_DEADLINE_US, one value or one per box)
-    int         stale_ms = 1000;         // LLAMA_EXPERT_STORE_REMOTE_STALE_MS: a request unanswered this long drops the link
-    int         trip_after = 8;          // LLAMA_EXPERT_STORE_REMOTE_TRIP: consecutive deadline misses that trip the breaker
-    int         trip_ms = 2000;          // LLAMA_EXPERT_STORE_REMOTE_TRIP_MS: how long a tripped box is skipped
-    int         n_boxes = 1;             // boxes in all (the trace's SIGUSR1 flag is cleared by the last one)
-    std::atomic<bool> pf_ok{true};       // remote prefill: cleared (net thread) when the box drops the link on a prompt-batch request
-    int         pf_inflight = 0;         // net thread: prompt-batch requests sent and not yet answered
-    int64_t     spin_us = 300;           // LLAMA_EXPERT_STORE_REMOTE_SPIN_US: idle time the net thread spins before it blocks
-    int         cpu = -1;                // LLAMA_EXPERT_STORE_REMOTE_CPUS: the net thread's cpu (-1: LLAMA_EXPERT_STORE_CPUS or none)
-    slot        slots[NSLOT];
-    uint64_t    seq_post = 0;              // poller only
-    std::atomic<uint64_t> seq_queued{0};   // published by the poller after a slot is QUEUED
-    // doorbell: an idle net thread blocks on it (futex, 1 ms timeout for its housekeeping) instead of napping 100 us
-    // at a time, and a post wakes it (the wake costs the poller a syscall only when the thread is blocked)
-    std::atomic<uint32_t> bell{0};
-    std::atomic<uint32_t> blocked{0};
-    std::atomic<bool> connected{false};
-    std::atomic<bool> stop{false};
-    std::atomic<uint64_t> n_connects{0}, n_disconnects{0}, n_stale{0};
-    // poller-side state and stats
-    int      misses_in_row = 0;
-    std::chrono::steady_clock::time_point tripped_until{};
-    uint64_t n_trips = 0, n_posts = 0, n_rows = 0, n_hits = 0, n_late = 0, n_late_rows = 0, n_partial = 0, n_nan_rows = 0,
-             n_unsent = 0, n_shadow_ontime = 0;
-    std::vector<uint32_t> rtt_us = std::vector<uint32_t>(16384, 0); // post -> complete reply, of the replies in time (ring)
-    size_t   rtt_next = 0;
-    std::thread th;
-    // LLAMA_EXPERT_STORE_REMOTE_TRACE
-    std::vector<remote_trace_rec> trace;   // ring, empty when off
-    std::string trace_path;
-    int64_t  trace_seq = 0;                // poller only
-    remote_trace_rec * tr(int64_t seq) { return trace.empty() || seq < 0 ? nullptr : &trace[(size_t) seq % trace.size()]; }
-#if defined(__linux__)
-    void trace_dump() {
-        if (trace.empty()) {
-            return;
-        }
-        const std::string p = trace_path + "." + std::to_string(id);
-        FILE * f = fopen(p.c_str(), "w");
-        if (f == nullptr) {
-            return;
-        }
-        fprintf(f, "seq\til\tk\tn_ok\tflags\tcpu_pick\tcpu_done\tivcsw_pick\tivcsw_done\tsleeps\tt_early\tt_hook\tt_lock\tt_post\tt_pick\tt_sent\tt_first\tt_row0\tt_done\tt_late_hook\tt_resolve\tt_wait_end\tt_placed\tt_resolve_end\n");
-        const int64_t n = std::min<int64_t>(trace_seq, (int64_t) trace.size());
-        for (int64_t j = trace_seq - n; j < trace_seq; ++j) {
-            const remote_trace_rec & r = trace[(size_t) j % trace.size()];
-            fprintf(f, "%lld\t%d\t%d\t%d\t%d\t%d\t%d\t%lld\t%lld\t%u", (long long) r.seq, r.il, r.k, r.n_ok, r.flags, r.cpu_pick, r.cpu_done,
-                (long long) r.ivcsw_pick, (long long) r.ivcsw_done, r.sleeps);
-            for (uint64_t t : { r.t_early, r.t_hook, r.t_lock, r.t_post, r.t_pick, r.t_sent, r.t_first, r.t_row0, r.t_done,
-                                r.t_late_hook, r.t_resolve, r.t_wait_end, r.t_placed, r.t_resolve_end }) {
-                fprintf(f, "\t%llu", (unsigned long long) t);
-            }
-            fprintf(f, "\n");
-        }
-        fclose(f);
-        LLAMA_LOG_INFO("expert store: remote box %d: %lld traced requests written to %s\n", id, (long long) n, p.c_str());
-    }
-    static int64_t thread_ivcsw() {
-        rusage ru;
-        return getrusage(RUSAGE_THREAD, &ru) == 0 ? (int64_t) ru.ru_nivcsw : -1;
-    }
-
-    bool start(const std::string & hp, int box, int nin, int nout) {
-        const size_t c = hp.rfind(':');
-        if (c == std::string::npos || c == 0) {
-            return false;
-        }
-        host = hp.substr(0, c);
-        port = atoi(hp.c_str() + c + 1);
-        sockaddr_in a = {};
-        if (port <= 0 || inet_pton(AF_INET, host.c_str(), &a.sin_addr) != 1) {
-            return false;
-        }
-        id = box;
-        n_in = nin;
-        n_out = nout;
-        for (slot & s : slots) {
-            s.x.assign((size_t) n_in*(nd ? TND : 1), 0.0f);
-            s.rows.assign((size_t) (nd ? KND : KMAX)*n_out, 0.0f);
-        }
-        th = std::thread([this] { main(); });
-        return true;
-    }
-    void shutdown() {
-        stop = true;
-        ring();
-        if (th.joinable()) {
-            th.join();
-            trace_dump();
-        }
-    }
-    ~remote_client() { shutdown(); }
-
-    // poller: the slot the next post would use, if the box is usable now (link up, breaker closed, slot free)
-    slot * next_free() {
-        if (!connected.load(std::memory_order_acquire)) {
-            return nullptr;
-        }
-        if (misses_in_row >= trip_after) {
-            const auto now = std::chrono::steady_clock::now();
-            if (tripped_until == std::chrono::steady_clock::time_point{}) {
-                tripped_until = now + std::chrono::milliseconds(trip_ms);
-                n_trips++;
-                LLAMA_LOG_WARN("expert store: remote box %d (%s:%d): %d deadline misses in a row, skipped for %d ms\n", id, host.c_str(), port, misses_in_row, trip_ms);
-            }
-            if (now < tripped_until) {
-                return nullptr;
-            }
-            // half open: one more try; a hit closes the breaker, a miss re-trips it
-            tripped_until = {};
-            misses_in_row = trip_after - 1;
-        }
-        slot & s = slots[seq_post % NSLOT];
-        if (s.state.load(std::memory_order_acquire) != FREE) {
-            return nullptr;
-        }
-        s.pf = false;
-        return &s;
-    }
-    // poller: hand a filled slot (hdr, x) to the net thread
-    void post(slot * s) {
-        s->t_post = std::chrono::steady_clock::now();
-        s->rows_done.store(0, std::memory_order_relaxed);
-        s->state.store(QUEUED, std::memory_order_release);
-        seq_post++;
-        seq_queued.store(seq_post, std::memory_order_seq_cst);
-        ring();
-    }
-    // poller: wake the net thread if it is blocked (seq_cst on both sides: either it sees the new seq_queued before
-    // it blocks, or the bell changed under its futex wait, or we see it blocked and wake it)
-    void ring() {
-        bell.fetch_add(1, std::memory_order_seq_cst);
-        if (blocked.load(std::memory_order_seq_cst) != 0) {
-#if defined(__linux__)
-            syscall(SYS_futex, (uint32_t *) &bell, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
-#endif
-        }
-    }
-    // poller: give up on a slot (deadline); true if it was done after all
-    bool abandon(slot * s) {
-        int st = SENT;
-        if (s->state.compare_exchange_strong(st, ABANDONED)) {
-            return false;
-        }
-        st = QUEUED;
-        if (s->state.compare_exchange_strong(st, ABANDONED)) {
-            return false;
-        }
-        return st == DONE; // DONE (consume it) or FREE (the link broke)
-    }
-
-    // non-blocking connect with a timeout: a box that is down or rebooting must not block this thread (or shutdown)
-    int try_connect(int timeout_ms) {
-        int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-        if (fd < 0) {
-            return -1;
-        }
-        sockaddr_in a = {};
-        a.sin_family = AF_INET;
-        a.sin_port = htons((uint16_t) port);
-        inet_pton(AF_INET, host.c_str(), &a.sin_addr);
-        if (connect(fd, (sockaddr *) &a, sizeof a) != 0) {
-            if (errno != EINPROGRESS) {
-                close(fd);
-                return -1;
-            }
-            pollfd p = { fd, POLLOUT, 0 };
-            int err = 0;
-            socklen_t len = sizeof err;
-            if (poll(&p, 1, timeout_ms) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
-                close(fd);
-                return -1;
-            }
-        }
-        // back to blocking for the sends, bounded by a send timeout; the receives use MSG_DONTWAIT
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        timeval tv = { 0, 200000 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        return fd;
-    }
-
-    void main() {
-        if (cpu >= 0) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(cpu, &set);
-            if (sched_setaffinity(0, sizeof(set), &set) != 0) {
-                LLAMA_LOG_WARN("expert store: remote box %d: cannot pin the network thread to cpu %d: %s\n", id, cpu, strerror(errno));
-            }
-        } else {
-            store_pin_thread();
-        }
-        int fd = -1;
-        uint64_t next_send = 0, next_recv = 0;
-        size_t got = 0;      // bytes of the head reply received
-        int backoff_ms = 50;
-        bool warned = false;
-        uint32_t sleeps = 0; // LLAMA_EXPERT_STORE_REMOTE_TRACE: idle blocks (doorbell waits) since the last work
-        auto t_work = std::chrono::steady_clock::now(); // last work: the thread spins spin_us past it, then blocks
-        auto drop_link = [&](const char * why) {
-            if (fd >= 0) {
-                close(fd);
-                fd = -1;
-            }
-            connected.store(false, std::memory_order_release);
-            n_disconnects++;
-            LLAMA_LOG_WARN("expert store: remote box %d (%s:%d): %s, reconnecting\n", id, host.c_str(), port, why);
-            if (pf_inflight > 0 && pf_ok.load(std::memory_order_relaxed)) {
-                // a server that does not know the prompt-batch request drops the connection on it: stop sending them
-                pf_ok.store(false, std::memory_order_release);
-                LLAMA_LOG_WARN("expert store: remote box %d: the link dropped with a prompt-batch request in flight, remote prefill off for this box\n", id);
-            }
-            pf_inflight = false;
-            // everything in flight is lost: free the slots (a poller waiting on one sees FREE and reads locally)
-            for (slot & s : slots) {
-                s.sent = false;
-                s.state.store(FREE, std::memory_order_release);
-            }
-            next_send = next_recv = seq_queued.load(std::memory_order_acquire);
-            got = 0;
-            backoff_ms = 50;
-        };
-        while (!stop.load(std::memory_order_relaxed)) {
-            if (fd < 0) {
-                fd = try_connect(500);
-                if (fd < 0) {
-                    if (!warned) {
-                        LLAMA_LOG_WARN("expert store: remote box %d (%s:%d): not reachable, retrying with backoff (its experts are read locally meanwhile)\n", id, host.c_str(), port);
-                        warned = true;
-                    }
-                    for (int i = 0; i < backoff_ms/10 && !stop.load(); ++i) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    }
-                    backoff_ms = std::min(backoff_ms*2, 2000);
-                    continue;
-                }
-                warned = false;
-                next_send = next_recv = seq_queued.load(std::memory_order_acquire);
-                got = 0;
-                n_connects++;
-                LLAMA_LOG_INFO("expert store: remote box %d: connected to %s:%d\n", id, host.c_str(), port);
-                connected.store(true, std::memory_order_release);
-            }
-            bool work = false;
-            // send everything queued, in order
-            const uint64_t q = seq_queued.load(std::memory_order_acquire);
-            bool broken = false;
-            while (next_send < q) {
-                slot & s = slots[next_send % NSLOT];
-                if (s.pf && pf_inflight > 0) {
-                    // one prompt-batch request in flight per box: a box that answers sequentially would block on
-                    // its reply while this thread blocks on the next request's input, and the send timeout would
-                    // drop the link; the reply is drained below first
-                    break;
-                }
-                if (s.state.load(std::memory_order_acquire) == QUEUED) {
-                    remote_trace_rec * t = s.pf ? nullptr : tr(s.tseq);
-                    if (t != nullptr) {
-                        t->t_pick = remote_ns();
-                        t->sleeps = sleeps;
-                        t->cpu_pick = sched_getcpu();
-                        t->ivcsw_pick = thread_ivcsw();
-                    }
-                    const size_t hb = s.pf ? sizeof(int32_t)*s.phdr.size() : nd ? sizeof(int32_t)*(4 + 2*KND) : sizeof(int32_t)*(1 + KMAX);
-                    const void * hp = s.pf ? (const void *) s.phdr.data() : (const void *) s.hdr;
-                    pf_inflight += s.pf ? 1 : 0; // before the send: a box that closes on the magic fails the send
-                    if (!send_all2(fd, hp, hb, s.x.data(), (size_t) (s.pf || nd ? s.ntok : 1)*n_in*sizeof(float))) {
-                        broken = true;
-                        break;
-                    }
-                    if (t != nullptr) {
-                        t->t_sent = remote_ns();
-                    }
-                    s.sent = true;
-                    int st = QUEUED;
-                    s.state.compare_exchange_strong(st, SENT); // or it was abandoned meanwhile: still drain its reply
-                } // else abandoned before it was sent: nothing to receive
-                next_send++;
-                work = true;
-            }
-            if (broken) {
-                drop_link("send failed");
-                continue;
-            }
-            // receive the head replies
-            while (next_recv < next_send) {
-                slot & s = slots[next_recv % NSLOT];
-                if (!s.sent) {
-                    int st = ABANDONED;
-                    s.state.compare_exchange_strong(st, FREE);
-                    next_recv++;
-                    continue;
-                }
-                const size_t want = (size_t) s.k*n_out*sizeof(float);
-                const ssize_t r = recv(fd, (char *) s.rows.data() + got, want - got, MSG_DONTWAIT);
-                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    broken = true;
-                    break;
-                }
-                if (r < 0) {
-                    // nothing yet: a server that stopped answering (hung, paused) is dropped after stale_ms
-                    if (std::chrono::steady_clock::now() - s.t_post > std::chrono::milliseconds(stale_ms)) {
-                        n_stale++;
-                        broken = true;
-                    }
-                    break;
-                }
-                work = true;
-                remote_trace_rec * t = s.pf ? nullptr : tr(s.tseq);
-                if (t != nullptr) {
-                    const uint64_t now = remote_ns();
-                    if (got == 0) {
-                        t->t_first = now;
-                    }
-                    if (got < (size_t) n_out*sizeof(float) && got + (size_t) r >= (size_t) n_out*sizeof(float)) {
-                        t->t_row0 = now;
-                    }
-                }
-                got += (size_t) r;
-                s.rows_done.store((int) (got/((size_t) n_out*sizeof(float))), std::memory_order_release);
-                if (got < want) {
-                    continue;
-                }
-                got = 0;
-                s.sent = false;
-                if (s.pf) {
-                    pf_inflight--;
-                }
-                s.t_done = std::chrono::steady_clock::now();
-                if (t != nullptr) {
-                    t->t_done = remote_ns();
-                    t->cpu_done = sched_getcpu();
-                    t->ivcsw_done = thread_ivcsw();
-                }
-                int st = SENT;
-                if (!s.state.compare_exchange_strong(st, DONE)) {
-                    s.state.store(FREE, std::memory_order_release); // abandoned: drop it
-                }
-                next_recv++;
-            }
-            if (broken) {
-                drop_link("connection lost or server not answering");
-                continue;
-            }
-            if (work || next_recv < next_send) {
-                if (work) {
-                    sleeps = 0;
-                    t_work = std::chrono::steady_clock::now();
-                }
-            } else {
-                if (!trace.empty() && remote_trace_sig.load(std::memory_order_relaxed)) {
-                    trace_dump(); // nothing in flight; one dump per signal (the flag is shared: the last box clears it)
-                    if (id + 1 >= n_boxes) {
-                        remote_trace_sig.store(0);
-                    }
-                }
-                if (std::chrono::steady_clock::now() - t_work > std::chrono::microseconds(spin_us)) {
-                    // nothing in flight for a while: block on the doorbell until the next post (or 1 ms)
-                    const uint32_t b = bell.load(std::memory_order_seq_cst);
-                    blocked.store(1, std::memory_order_seq_cst);
-                    if (seq_queued.load(std::memory_order_seq_cst) == next_send && !stop.load(std::memory_order_seq_cst)) {
-#if defined(__linux__)
-                        const timespec ts = { 0, 1000000 };
-                        syscall(SYS_futex, (uint32_t *) &bell, FUTEX_WAIT_PRIVATE, b, &ts, nullptr, 0);
-#else
-                        std::this_thread::sleep_for(std::chrono::microseconds(100));
-#endif
-                        sleeps++;
-                    }
-                    blocked.store(0, std::memory_order_relaxed);
-                }
-            }
-        }
-        if (fd >= 0) {
-            close(fd);
-        }
-        connected.store(false);
-    }
-    // header and input in one sendmsg (one syscall; with TCP_NODELAY two sends put the 68-byte header in a segment
-    // of its own), the rest with send_all if the socket took only part of it
-    static bool send_all2(int fd, const void * a, size_t na, const void * b, size_t nb) {
-        iovec iov[2] = { { const_cast<void *>(a), na }, { const_cast<void *>(b), nb } };
-        msghdr m = {};
-        m.msg_iov = iov;
-        m.msg_iovlen = 2;
-        ssize_t r;
-        do {
-            r = sendmsg(fd, &m, MSG_NOSIGNAL);
-        } while (r < 0 && errno == EINTR);
-        if (r <= 0) {
-            return false;
-        }
-        const size_t sent = (size_t) r;
-        if (sent >= na + nb) {
-            return true;
-        }
-        if (sent < na) {
-            return send_all(fd, (const char *) a + sent, na - sent) && send_all(fd, b, nb);
-        }
-        return send_all(fd, (const char *) b + (sent - na), nb - (sent - na));
-    }
-    static bool send_all(int fd, const void * p, size_t n) {
-        const char * c = (const char *) p;
-        while (n) {
-            const ssize_t r = send(fd, c, n, MSG_NOSIGNAL);
-            if (r <= 0) {
-                if (r < 0 && errno == EINTR) {
-                    continue;
-                }
-                return false; // includes the send timeout (EAGAIN): a server that stopped reading
-            }
-            c += r;
-            n -= (size_t) r;
-        }
-        return true;
-    }
-#else
-    bool start(const std::string & hp, int box, int nin, int nout) {
-        GGML_UNUSED(hp); GGML_UNUSED(box); GGML_UNUSED(nin); GGML_UNUSED(nout);
-        return false;
-    }
-    void shutdown() {}
-    ~remote_client() { shutdown(); }
-    slot * next_free() { return nullptr; }
-    void post(slot * s) { GGML_UNUSED(s); }
-    void ring() {}
-    bool abandon(slot * s) { GGML_UNUSED(s); return false; }
-#endif
-};
 
 // kimi-k3-spark patch 0003: the speculative reader of the predictive prefetch. The predicted misses of the next layer
 // are read here, on a thread of its own with a bounded number of pieces in flight, during the part of a layer in
@@ -3068,8 +2547,8 @@ struct llama_moe_cache::impl {
     uint64_t n_split_calls = 0, n_split_fallback = 0, n_split_sync = 0, n_split_sync_records = 0, n_split_early_hits = 0, n_split_late = 0, t_split_plan_us = 0, t_split_wait_us = 0;
     std::vector<uint8_t> split_miss; // [n_expert] scratch of fill_early: 1 if the expert is read by this fill
 
-    // remote experts (LLAMA_EXPERT_STORE_REMOTE=host:port[,host:port...] + LLAMA_EXPERT_STORE_REMOTE_SET=<one file of
-    // "layer expert" lines per box, comma separated in the same order>; needs the split GEMV): static sets of experts
+    // remote experts (LLAMA_EXPERT_STORE_REMOTE_CONFIG=<box config file, see llama-moe-remote.h>: per box an address
+    // and a set file of "layer expert" lines, plus its deadline, row cap and weight; needs the split GEMV): static sets of experts
     // held by other boxes. At the early lookup, the selected experts of a usable box's set that are not resident are
     // left out of the plan (no slot, no read; early map: the zero record) and become the layer's remote candidates,
     // grouped by box. After the early post the graph copies the experts' input into the layer's remote input and
@@ -3080,6 +2559,8 @@ struct llama_moe_cache::impl {
     std::vector<std::unique_ptr<remote_client>> remotes;
     std::vector<uint64_t> remote_mask; // [n_layer*n_expert]: bit b = box b holds expert (0 = local only, up to 64 boxes)
     uint32_t              remote_rr = 0; // round-robin tie-breaker across mirrored boxes
+    std::vector<int32_t>  remote_weight;      // per box: config weight, the share of mirrored experts it gets
+    std::vector<int32_t>  remote_single_cap;  // per box: config rows, rows per layer of the single-token tier (no cap: KMAX)
     bool     remote_shadow = false;    // LLAMA_EXPERT_STORE_REMOTE_SHADOW=1: send and time, but read every expert locally
     int      remote_rows_max = 8;      // LLAMA_EXPERT_STORE_REMOTE_ROWS: rows per layer at most (all boxes together)
     // the early lookup sends the requests itself (the graph copies the input before it): the request leaves ~130 us
@@ -3148,7 +2629,7 @@ struct llama_moe_cache::impl {
     // GGML_CUDA_MMVQ_EXACT_COLS=1 so every expert row of an N-token decode step is the single-column kernel's, which
     // the boxes reproduce bit for bit). One request per box per MoE layer of a decode step carries every (expert,
     // token) pair the box was given, for all sequences at once; the boxes compute experts the Spark holds as well
-    // (compute offload: those experts are not read by the Spark at all), up to LLAMA_EXPERT_STORE_REMOTE_BOX_ROWS
+    // (compute offload: those experts are not read by this host at all), up to the box's config rows (default 4)
     // pairs per box per layer. A pair that does not arrive by the deadline is computed by the late matmul (its expert
     // read first if it is not resident), so the output never depends on the network. N=1 stays local.
     const bool remote_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_COLS"); return e && strcmp(e, "1") == 0; }();
@@ -3160,7 +2641,7 @@ struct llama_moe_cache::impl {
     // late matmul from the bank, so the output never depends on the network. The boxes speak the window-nd wire
     // (f53s) with ntok=1; the row order follows the engine's kernel like the batched tier (remote_nd_magic).
     const int remote_single_offload = [] { const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_SINGLE"); return e ? std::max(0, atoi(e)) : 0; }();
-    std::vector<int> remote_box_rows;         // per box: pairs per layer at most
+    std::vector<int> remote_box_rows;         // per box: pairs per layer at most (config rows, default 4)
     // LLAMA_EXPERT_STORE_REMOTE_ADAPT=1: each box's pairs per layer adapt between 1 and its maximum: one more after 8
     // replies in a row that were complete when the real lookup came, one fewer after a reply it had to wait for longer
     // than LLAMA_EXPERT_STORE_REMOTE_ADAPT_WAIT_US (default 100) or a miss
@@ -3222,8 +2703,9 @@ struct llama_moe_cache::impl {
         return false;
     }
     int pick_remote_box(int32_t il, int32_t x, const uint8_t * usable, const int32_t * load, const int32_t * cap_per_box, int32_t add_load) {
-        return llama_moe_cache_pick_remote_box(
-            remote_mask_of(il, x), remotes.size(), usable, load, cap_per_box, add_load, remote_rr);
+        return llama_moe_remote_pick_box(
+            remote_mask_of(il, x), remotes.size(), usable, load, cap_per_box,
+            remote_weight.size() == remotes.size() ? remote_weight.data() : nullptr, add_load, remote_rr);
     }
     struct fill_thread {
         std::thread              th;
@@ -4395,13 +3877,27 @@ struct llama_moe_cache::impl {
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         std::vector<size_t> n_tensors(devices.size(), 0);
         split_req = use_store && getenv("LLAMA_EXPERT_STORE_SPLIT") != nullptr && getenv("LLAMA_EXPERT_STORE_SPLIT")[0] == '1';
-        // remote experts: the sets are read here (one file per box), the connections start once the maps exist
+        // remote experts: the boxes and their sets are read here, the connections start once the maps exist
+        // (LLAMA_EXPERT_STORE_REMOTE_CONFIG, see llama-moe-remote.h). A config that cannot be used turns the remote tier
+        // off (every expert is read locally, which gives the same rows); a box whose set cannot be read is left out.
         // embedded .k3lnk worker endpoints are ignored unless explicitly opted into via LLAMA_EXPERT_STORE_K3LNK_WORKERS=1
-        std::vector<std::string> remote_hosts;
+        std::vector<llama_moe_remote_box_cfg> remote_boxes;
+        const char * env_remote_config = getenv("LLAMA_EXPERT_STORE_REMOTE_CONFIG");
+        const bool has_remote_config = env_remote_config != nullptr && env_remote_config[0] != 0;
+        // the per-box envs the config file replaced are not read any more: say so loudly instead of serving all-local
+        // without a word (no fallback to them)
+        for (const char * old_env : { "LLAMA_EXPERT_STORE_REMOTE", "LLAMA_EXPERT_STORE_REMOTE_SET", "LLAMA_EXPERT_STORE_REMOTE_DEADLINE_US",
+                                      "LLAMA_EXPERT_STORE_REMOTE_CPUS", "LLAMA_EXPERT_STORE_REMOTE_BOX_ROWS", "LLAMA_EXPERT_STORE_REMOTE_STALE_MS",
+                                      "LLAMA_EXPERT_STORE_REMOTE_TRIP", "LLAMA_EXPERT_STORE_REMOTE_TRIP_MS", "LLAMA_EXPERT_STORE_REMOTE_SPIN_US" }) {
+            if (getenv(old_env) != nullptr) {
+                LLAMA_LOG_ERROR("%s: expert store: %s is no longer read: the remote boxes and their settings are one file, "
+                    "LLAMA_EXPERT_STORE_REMOTE_CONFIG (see docs/moe-cache.md)%s\n", __func__, old_env,
+                    has_remote_config ? "" : "; no config is set, so every expert is read locally");
+            }
+        }
         const char * env_k3lnk_workers = getenv("LLAMA_EXPERT_STORE_K3LNK_WORKERS");
         const bool allow_k3lnk_workers = env_k3lnk_workers != nullptr && strcmp(env_k3lnk_workers, "1") == 0;
-        if (use_store && store.is_k3lnk && split_req && !store.k3lnk_workers.empty() &&
-            (getenv("LLAMA_EXPERT_STORE_REMOTE") == nullptr || getenv("LLAMA_EXPERT_STORE_REMOTE")[0] == 0) &&
+        if (use_store && store.is_k3lnk && split_req && !store.k3lnk_workers.empty() && !has_remote_config &&
             std::all_of(groups.begin(), groups.end(), [](const group & g) { return g.ref.size() == 3; }) &&
             store.k3lnk_workers.size() <= 64) {
             bool any_remote = false;
@@ -4415,13 +3911,16 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("%s: expert store: .k3lnk contains embedded remote worker endpoints; ignoring them without LLAMA_EXPERT_STORE_K3LNK_WORKERS=1 (serving locally from store)\n", __func__);
             } else if (any_remote) {
                 for (const auto & w : store.k3lnk_workers) {
-                    remote_hosts.push_back(w.endpoint);
+                    llama_moe_remote_box_cfg b; // the defaults of a config box
+                    b.name = "worker" + std::to_string(remote_boxes.size());
+                    b.addr = w.endpoint;
+                    remote_boxes.push_back(b);
                 }
                 remote_mask.assign(model.layers.size() * (size_t) store.n_expert, 0);
                 for (const auto & e : store.entries) {
                     if (e.layer >= 0 && (size_t) e.layer < model.layers.size()) {
                         for (uint32_t ex = 0; ex < store.n_expert; ++ex) {
-                            if (e.tiers[ex] == 2 && e.worker_indices[ex] < remote_hosts.size()) {
+                            if (e.tiers[ex] == 2 && e.worker_indices[ex] < remote_boxes.size()) {
                                 remote_mask[(size_t) e.layer * store.n_expert + ex] |= (uint64_t(1) << e.worker_indices[ex]);
                             }
                         }
@@ -4429,63 +3928,39 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        if (getenv("LLAMA_EXPERT_STORE_REMOTE") != nullptr && getenv("LLAMA_EXPERT_STORE_REMOTE")[0] != 0) {
+        if (has_remote_config) {
             // the remote boxes compute gate/up/down SwiGLU experts from their own records
             for (const group & g : groups) {
                 if (g.ref.size() != 3) {
                     throw std::runtime_error("expert store: the remote tier needs gate, up and down experts; this model has gateless experts");
                 }
             }
-            auto split_list = [](const char * v) {
-                std::vector<std::string> out;
-                std::string cur;
-                for (const char * c = v; ; ++c) {
-                    if (*c == ',' || *c == 0) {
-                        if (!cur.empty()) {
-                            out.push_back(cur);
-                        }
-                        cur.clear();
-                        if (*c == 0) {
-                            break;
-                        }
-                    } else if (*c != ' ') {
-                        cur += *c;
+            std::vector<llama_moe_remote_box_cfg> cfg;
+            std::string err;
+            if (!split_req || store.n_expert == 0) {
+                LLAMA_LOG_ERROR("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_CONFIG needs LLAMA_EXPERT_STORE_SPLIT=1: remote experts off\n", __func__);
+            } else if (!llama_moe_remote_load_config(env_remote_config, cfg, err)) {
+                LLAMA_LOG_ERROR("%s: expert store: remote config: %s: remote experts off\n", __func__, err.c_str());
+            } else {
+                remote_mask.assign(model.layers.size() * (size_t) store.n_expert, 0);
+                for (const llama_moe_remote_box_cfg & b : cfg) {
+                    size_t n_added = 0, n_skipped = 0;
+                    if (!llama_moe_remote_read_set(b.set, (int) remote_boxes.size(), model.layers.size(), store.n_expert, remote_mask, n_added, n_skipped, err)) {
+                        LLAMA_LOG_ERROR("%s: expert store: remote box '%s': %s: box left out (its experts are read locally)\n", __func__, b.name.c_str(), err.c_str());
+                        continue;
                     }
+                    if (n_skipped > 0) {
+                        LLAMA_LOG_WARN("%s: expert store: remote box '%s': %zu pairs of %s are out of range for this model, skipped\n", __func__, b.name.c_str(), n_skipped, b.set.c_str());
+                    }
+                    if (n_added == 0) {
+                        LLAMA_LOG_WARN("%s: expert store: remote box '%s': %s holds no expert of this model, box left out\n", __func__, b.name.c_str(), b.set.c_str());
+                        continue;
+                    }
+                    remote_boxes.push_back(b);
                 }
-                return out;
-            };
-            remote_hosts = split_list(getenv("LLAMA_EXPERT_STORE_REMOTE"));
-            const std::vector<std::string> sets = getenv("LLAMA_EXPERT_STORE_REMOTE_SET") ? split_list(getenv("LLAMA_EXPERT_STORE_REMOTE_SET")) : std::vector<std::string>();
-            if (!split_req || store.n_expert == 0 || sets.size() != remote_hosts.size() || remote_hosts.size() > 64) {
-                LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE needs LLAMA_EXPERT_STORE_SPLIT=1 and one LLAMA_EXPERT_STORE_REMOTE_SET file per box (max 64 boxes), off\n", __func__);
-                remote_hosts.clear();
-            }
-            size_t n_set = 0;
-            remote_mask.assign(model.layers.size() * (size_t) store.n_expert, 0);
-            for (size_t bx = 0; bx < remote_hosts.size(); ++bx) {
-                FILE * f = fopen(sets[bx].c_str(), "r");
-                if (f == nullptr) {
-                    LLAMA_LOG_WARN("%s: expert store: cannot read the remote set %s, remote experts off\n", __func__, sets[bx].c_str());
-                    remote_hosts.clear();
+                if (remote_boxes.empty()) {
                     remote_mask.clear();
-                    break;
                 }
-                const uint64_t bit = uint64_t(1) << bx;
-                int a = 0, b = 0;
-                while (fscanf(f, "%d %d", &a, &b) == 2) {
-                    if (a >= 0 && (size_t) a < model.layers.size() && b >= 0 && (uint32_t) b < store.n_expert) {
-                        uint64_t & m = remote_mask[(size_t) a * store.n_expert + (uint32_t) b];
-                        if ((m & bit) == 0) {
-                            m |= bit;
-                            n_set++;
-                        }
-                    }
-                }
-                fclose(f);
-            }
-            if (n_set == 0) {
-                remote_mask.clear();
-                remote_hosts.clear();
             }
         }
         auto layer_has_remote = [&](int32_t il) {
@@ -4809,23 +4284,12 @@ struct llama_moe_cache::impl {
                             std::min(remote_rows_max, n_expert_used);
                         if (remote_cols && split_cols) {
                             if (remote_cols_rmax == 0) {
-                                // pairs per box per layer, one value or one per box (in box order, the last repeats)
-                                const char * v = getenv("LLAMA_EXPERT_STORE_REMOTE_BOX_ROWS");
-                                for (const char * c = v ? v : "4"; *c; ) {
-                                    char * end = nullptr;
-                                    const long n = strtol(c, &end, 10);
-                                    if (end == c) {
-                                        break;
-                                    }
-                                    remote_box_rows.push_back((int) std::min(std::max(n, 1L), (long) remote_client::KND));
-                                    c = *end == ',' ? end + 1 : end;
-                                }
-                                if (remote_box_rows.empty()) {
-                                    remote_box_rows.push_back(4);
-                                }
+                                // pairs per box per layer: the box's config rows (default 4)
+                                remote_box_rows.clear();
                                 int tot = 0;
-                                for (size_t bx = 0; bx < remote_hosts.size(); ++bx) {
-                                    tot += remote_box_rows[std::min(bx, remote_box_rows.size() - 1)];
+                                for (const llama_moe_remote_box_cfg & b : remote_boxes) {
+                                    remote_box_rows.push_back(std::min(b.rows > 0 ? b.rows : 4, (int) remote_client::KND));
+                                    tot += remote_box_rows.back();
                                 }
                                 remote_cols_rmax = std::min(tot, 64);
                             }
@@ -5020,21 +4484,7 @@ struct llama_moe_cache::impl {
                 }
                 if (split && !remote_mask.empty() && r_in > 0) {
                     remote_shadow = getenv("LLAMA_EXPERT_STORE_REMOTE_SHADOW") != nullptr && getenv("LLAMA_EXPERT_STORE_REMOTE_SHADOW")[0] == '1';
-                    // deadline: one value for every box or one per box
-                    std::vector<int64_t> dl;
-                    if (const char * v = getenv("LLAMA_EXPERT_STORE_REMOTE_DEADLINE_US")) {
-                        for (const char * c = v; *c; ) {
-                            char * end = nullptr;
-                            const long d = strtol(c, &end, 10);
-                            if (end == c) {
-                                break;
-                            }
-                            dl.push_back(std::max(0L, d));
-                            c = *end == ',' ? end + 1 : end;
-                        }
-                    }
-                    auto env_int = [](const char * k, int def) { return getenv(k) != nullptr ? atoi(getenv(k)) : def; };
-                    std::vector<size_t> n_per(remote_hosts.size(), 0);
+                    std::vector<size_t> n_per(remote_boxes.size(), 0);
                     size_t n_mirrored = 0;
                     for (uint64_t m : remote_mask) {
                         if (m == 0) {
@@ -5043,38 +4493,40 @@ struct llama_moe_cache::impl {
                         if ((m & (m - 1)) != 0) {
                             n_mirrored++;
                         }
-                        for (size_t bx = 0; bx < remote_hosts.size(); ++bx) {
+                        for (size_t bx = 0; bx < remote_boxes.size(); ++bx) {
                             if ((m & (uint64_t(1) << bx)) != 0) {
                                 n_per[bx]++;
                             }
                         }
                     }
-                    for (size_t bx = 0; bx < remote_hosts.size(); ++bx) {
+                    const char * bi_env = getenv("GGML_CUDA_BATCH_INVARIANT");
+                    const bool bi_on = bi_env != nullptr && strcmp(bi_env, "1") == 0;
+                    // LLAMA_EXPERT_STORE_REMOTE_WIRE=old: the 17-int single-token header without a row-order magic
+                    // (k3x/g53x servers, four-warp ncols_dst=1 order only); every other box speaks the window-nd wire,
+                    // whose magic names the engine's row order
+                    const bool wire_old = getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE"), "old") == 0;
+                    if (wire_old && remote_cols && split_cols) {
+                        LLAMA_LOG_ERROR("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_WIRE=old cannot carry the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1): remote experts off\n", __func__);
+                        remote_boxes.clear();
+                    } else if (wire_old && bi_on) {
+                        // the old boxes answer in the four-warp order, which is not the one-warp MoE order
+                        // batch-invariant decode computes locally
+                        LLAMA_LOG_ERROR("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_WIRE=old needs GGML_CUDA_BATCH_INVARIANT off (four-warp row order): remote experts off\n", __func__);
+                        remote_boxes.clear();
+                    }
+                    for (size_t bx = 0; bx < remote_boxes.size(); ++bx) {
+                        const llama_moe_remote_box_cfg & b = remote_boxes[bx];
                         auto rc = std::make_unique<remote_client>();
-                        rc->deadline_us = dl.empty() ? 3000 : dl[std::min(bx, dl.size() - 1)];
-                        rc->stale_ms    = std::max(50, env_int("LLAMA_EXPERT_STORE_REMOTE_STALE_MS", 1000));
-                        rc->trip_after  = std::max(1, env_int("LLAMA_EXPERT_STORE_REMOTE_TRIP", 8));
-                        rc->trip_ms     = std::max(0, env_int("LLAMA_EXPERT_STORE_REMOTE_TRIP_MS", 2000));
-                        rc->n_boxes     = (int) remote_hosts.size();
-                        rc->spin_us     = std::max(0, env_int("LLAMA_EXPERT_STORE_REMOTE_SPIN_US", 300));
+                        rc->name        = b.name;
+                        rc->deadline_us = b.deadline_us;
+                        rc->stale_ms    = b.stale_ms;
+                        rc->trip_after  = b.trip;
+                        rc->trip_ms     = b.trip_ms;
+                        rc->n_boxes     = (int) remote_boxes.size();
+                        rc->spin_us     = b.spin_us;
+                        rc->pin_default = store_pin_thread;
 #if defined(__linux__)
-                        if (const char * v = getenv("LLAMA_EXPERT_STORE_REMOTE_CPUS")) {
-                            // one cpu per box, in box order (the last one repeats); empty or negative: no pinning
-                            std::vector<int> cpus;
-                            for (const char * c = v; *c; ) {
-                                char * end = nullptr;
-                                const long n = strtol(c, &end, 10);
-                                if (end == c) {
-                                    break;
-                                }
-                                cpus.push_back((int) n);
-                                c = *end == ',' ? end + 1 : end;
-                            }
-                            if (!cpus.empty()) {
-                                const int x = cpus[std::min(bx, cpus.size() - 1)];
-                                rc->cpu = x >= 0 && x < CPU_SETSIZE ? x : -1;
-                            }
-                        }
+                        rc->cpu = b.cpu >= 0 && b.cpu < CPU_SETSIZE ? b.cpu : -1;
                         if (getenv("LLAMA_EXPERT_STORE_REMOTE_TRACE") != nullptr && getenv("LLAMA_EXPERT_STORE_REMOTE_TRACE")[0] != 0) {
                             rc->trace.assign(65536, remote_trace_rec{});
                             rc->trace_path = getenv("LLAMA_EXPERT_STORE_REMOTE_TRACE");
@@ -5084,33 +4536,22 @@ struct llama_moe_cache::impl {
                                 bx, rc->trace_path.c_str(), bx);
                         }
 #endif
-                        // LLAMA_EXPERT_STORE_REMOTE_WIRE=old: the 17-int single-token header (k3x/g53x servers) even for the
-                        // single-token offload; those servers answer in the four-warp ncols_dst=1 order only
-                        const bool wire_old = getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE"), "old") == 0;
-                        if (wire_old && remote_cols && split_cols) {
-                            LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_WIRE=old cannot carry the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1): remote experts off\n", __func__);
+                        rc->nd = !wire_old;
+                        rc->batched = remote_cols && split_cols;
+                        if (!rc->start(b.addr, (int) bx, (int) r_in, (int) r_out)) {
+                            LLAMA_LOG_ERROR("%s: expert store: remote box %zu '%s': '%s' is not host:port, remote experts off\n", __func__, bx, b.name.c_str(), b.addr.c_str());
                             remotes.clear();
                             break;
                         }
-                        const char * bi_env = getenv("GGML_CUDA_BATCH_INVARIANT");
-                        if (wire_old && remote_single_offload > 0 && bi_env != nullptr && strcmp(bi_env, "1") == 0) {
-                            // the 17-int header carries no row-order magic and those boxes answer in the four-warp order,
-                            // which is not the one-warp MoE order batch-invariant decode computes locally
-                            LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_WIRE=old with the single-token offload needs GGML_CUDA_BATCH_INVARIANT off (four-warp row order): remote experts off\n", __func__);
-                            remotes.clear();
-                            break;
-                        }
-                        rc->nd = ((remote_cols && split_cols) || remote_single_offload > 0) && !wire_old;
-                        if (!rc->start(remote_hosts[bx], (int) bx, (int) r_in, (int) r_out)) {
-                            LLAMA_LOG_WARN("%s: expert store: remote box %zu: '%s' is not ipv4:port, remote experts off\n", __func__, bx, remote_hosts[bx].c_str());
-                            remotes.clear();
-                            break;
-                        }
-                        LLAMA_LOG_INFO("%s: expert store: remote box %zu: %zu experts at %s, deadline %lld us, network thread spins %lld us then blocks%s%s, %s post\n", __func__,
-                            bx, n_per[bx], remote_hosts[bx].c_str(), (long long) rc->deadline_us, (long long) rc->spin_us,
+                        LLAMA_LOG_INFO("%s: expert store: remote box %zu '%s': %zu experts at %s, deadline %lld us, rows %s, weight %d, network thread spins %lld us then blocks%s%s, %s post\n", __func__,
+                            bx, b.name.c_str(), n_per[bx], b.addr.c_str(), (long long) rc->deadline_us,
+                            b.rows > 0 ? std::to_string(b.rows).c_str() : "default", b.weight, (long long) rc->spin_us,
                             rc->cpu >= 0 ? ", pinned to cpu " : "", rc->cpu >= 0 ? std::to_string(rc->cpu).c_str() : "",
                             remote_early_post ? "early" : "late (moe_rpost)");
                         remotes.push_back(std::move(rc));
+                    }
+                    if (n_mirrored > 0 && remote_on()) {
+                        LLAMA_LOG_INFO("%s: expert store: remote experts: %zu experts held by more than one box (striped by load per weight)\n", __func__, n_mirrored);
                     }
                     if (remote_on()) {
                         // the round trip is short enough that the Spark's idle states matter: its network IRQ cores
@@ -5140,23 +4581,29 @@ struct llama_moe_cache::impl {
                         remote_slot.assign(remotes.size(), nullptr);
                         remote_usable.assign(remotes.size(), 0);
                         remote_split_box.assign((size_t) n_expert_used*4, -1);
+                        remote_weight.clear();
+                        remote_single_cap.clear();
+                        for (size_t bx = 0; bx < remotes.size(); ++bx) {
+                            remote_weight.push_back(remote_boxes[bx].weight);
+                            remote_single_cap.push_back(remote_boxes[bx].rows > 0 ? remote_boxes[bx].rows : remote_client::KMAX);
+                        }
                         // LLAMA_EXPERT_STORE_REMOTE_DISCARD=1 (test): drop every reply, so every remote row takes the local fallback
                         remote_discard = getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD"), "1") == 0;
-                        if (remote_single_offload > 0 && !remote_cols) {
-                            const char * bi = getenv("GGML_CUDA_BATCH_INVARIANT");
-                            if (bi != nullptr && strcmp(bi, "1") == 0) {
+                        if (!remote_cols) {
+                            if (bi_on) {
                                 remote_nd_magic = remote_client::ND_MAGIC_MOE; // patch 0054: width 1 runs the one-warp MoE kernel too
                             }
-                            LLAMA_LOG_INFO("%s: expert store: remote experts: single-token offload of up to %d selected experts per layer (resident ones too), rows in the %s order\n", __func__,
-                                remote_single_offload, remote_nd_magic == remote_client::ND_MAGIC_MOE ? "one-warp MoE kernel" : "four-warp ncols_dst=1 kernel");
+                            LLAMA_LOG_INFO("%s: expert store: remote experts: single-token tier, misses%s, %s wire, rows in the %s order\n", __func__,
+                                remote_single_offload > 0 ? (" plus up to " + std::to_string(remote_single_offload) + " resident experts per layer").c_str() : " only",
+                                wire_old ? "old 17-int" : "window-nd",
+                                remote_nd_magic == remote_client::ND_MAGIC_MOE ? "one-warp MoE kernel" : "four-warp ncols_dst=1 kernel");
                         }
                         if (remote_cols) {
                             if (!split_cols) {
                                 LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_COLS=1 needs LLAMA_EXPERT_STORE_SPLIT_COLS=1: the remote tier is the single-token one\n", __func__);
                             } else {
                                 const char * mm = getenv("GGML_CUDA_MMVQ_EXACT_COLS");
-                                const char * bi = getenv("GGML_CUDA_BATCH_INVARIANT");
-                                if (bi != nullptr && strcmp(bi, "1") == 0) {
+                                if (bi_on) {
                                     // patch 0067: batch-invariant decode computes every expert row with the one-warp MoE
                                     // kernel, at any width; ask the boxes for that order
                                     remote_nd_magic = remote_client::ND_MAGIC_MOE;
@@ -5181,7 +4628,7 @@ struct llama_moe_cache::impl {
                                 for (size_t nc = 0; nc <= 8; ++nc) {
                                     for (size_t bx = 0; bx < remotes.size(); ++bx) {
                                         // adaptive: start at one pair and climb (a start at the maximum misses until it settles)
-                                        remote_cap_cur.push_back(remote_adapt ? 1 : remote_box_rows[std::min(bx, remote_box_rows.size() - 1)]);
+                                        remote_cap_cur.push_back(remote_adapt ? 1 : remote_box_rows[bx]);
                                         remote_good.push_back(0);
                                     }
                                 }
@@ -5189,7 +4636,7 @@ struct llama_moe_cache::impl {
                                 rc_fallback.reserve(64);
                                 std::string rows;
                                 for (size_t bx = 0; bx < remotes.size(); ++bx) {
-                                    rows += (bx ? "," : "") + std::to_string(remote_box_rows[std::min(bx, remote_box_rows.size() - 1)]);
+                                    rows += (bx ? "," : "") + std::to_string(remote_box_rows[bx]);
                                 }
                                 LLAMA_LOG_INFO("%s: expert store: remote experts BATCHED (window nd): one request per box per MoE layer of an N-token decode step, %s pairs per box per layer, %s; N=1 stays local\n", __func__,
                                     rows.c_str(), remote_cols_resident ? "resident experts offloaded too" : "only non-resident experts");
@@ -6252,7 +5699,7 @@ struct llama_moe_cache::impl {
                         if ((((um & (um - 1)) != 0) != (mirror_pass == 1))) {
                             continue;
                         }
-                        const int bx = pick_remote_box(il, x, remote_usable.data(), remote_cnt.data(), nullptr, 1);
+                        const int bx = pick_remote_box(il, x, remote_usable.data(), remote_cnt.data(), remote_single_cap.data(), 1);
                         if (bx >= 0) {
                             remote_split_box[i] = bx;
                             remote_cnt[bx]++;
@@ -6478,7 +5925,7 @@ struct llama_moe_cache::impl {
             if (remote_usable[bx]) {
                 usable_mask |= (uint64_t(1) << bx);
             }
-            cap_per_box[bx] = remote_adapt ? remote_cap_cur[(n_ids/8)*nb + bx] : remote_box_rows[std::min(bx, remote_box_rows.size() - 1)];
+            cap_per_box[bx] = remote_adapt ? remote_cap_cur[(n_ids/8)*nb + bx] : remote_box_rows[bx];
             any = any || remote_usable[bx];
         }
         if (!any) {
@@ -6640,7 +6087,7 @@ struct llama_moe_cache::impl {
                 n_rc_early_done += early_done;
                 n_rc_waited += !early_done;
                 if (remote_adapt) {
-                    const int cmax = remote_box_rows[std::min(bx, remote_box_rows.size() - 1)];
+                    const int cmax = remote_box_rows[bx];
                     if (st != remote_client::DONE || waited > remote_adapt_wait_us) {
                         const size_t ci = remote_cols_nc*remotes.size() + bx;
                         remote_cap_cur[ci] = std::max(1, remote_cap_cur[ci] - 1);
@@ -6774,24 +6221,11 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int k = remote_cnt[bx];
-            s->k = k;
-            s->ntok = 1;
-            if (rc.nd) {
-                // the window-nd wire with one token: magic|k, ntok, seq, layer, (gid, 0) x KND
-                s->hdr[0] = (int32_t) (remote_nd_magic | (uint32_t) k);
-                s->hdr[1] = 1;
-                s->hdr[2] = (int32_t) rc.n_posts;
-                s->hdr[3] = il;
-                for (int r = 0; r < remote_client::KND; ++r) {
-                    s->hdr[4 + 2*r] = r < k ? il*(int32_t) store.n_expert + remote_ids[remote_off[bx] + r] : 0;
-                    s->hdr[5 + 2*r] = 0;
-                }
-            } else {
-                s->hdr[0] = k;
-                for (int r = 0; r < remote_client::KMAX; ++r) {
-                    s->hdr[1 + r] = r < k ? il*(int32_t) store.n_expert + remote_ids[remote_off[bx] + r] : 0;
-                }
+            int32_t gids[remote_client::KMAX];
+            for (int r = 0; r < k; ++r) {
+                gids[r] = il*(int32_t) store.n_expert + remote_ids[remote_off[bx] + r];
             }
+            rc.set_single(s, remote_nd_magic, il, k, gids);
             s->tseq = -1;
             remote_trace_rec * t = nullptr;
             if (!rc.trace.empty()) {
@@ -6824,11 +6258,7 @@ struct llama_moe_cache::impl {
 
     // a reply row is used only if it is all numbers: a server answers NaN rows for ids it does not hold
     static bool remote_row_ok(const float * r, size_t n) {
-        uint32_t bad = 0;
-        for (size_t i = 0; i < n; ++i) {
-            bad |= (uint32_t) (r[i] != r[i]);
-        }
-        return bad == 0;
+        return remote_client::row_ok(r, n);
     }
 
     // remote experts, at the real lookup (after the local reads): wait for each box's reply until its deadline, place
@@ -6853,32 +6283,16 @@ struct llama_moe_cache::impl {
             int n_ok = 0;   // rows of this box placed
             int n_good = 0; // rows of this box that arrived whole and valid (= n_ok, except under REMOTE_DISCARD)
             if (s != nullptr) {
-                const auto deadline = s->t_post + std::chrono::microseconds(rc.deadline_us);
-                int st = s->state.load(std::memory_order_acquire);
-                if (!remote_shadow) {
-                    while ((st == remote_client::QUEUED || st == remote_client::SENT) && std::chrono::steady_clock::now() < deadline) {
-                        st = s->state.load(std::memory_order_acquire);
-                    }
-                }
+                // wait up to the box's deadline; the rows complete then: all of them, the first ones of a reply still
+                // streaming in, or none when the link broke (the rest is read locally below)
+                bool done = false;
+                const int n_rows = rc.collect(s, k, !remote_shadow, done);
                 remote_trace_rec * t = remote_trace_on && bx < remote_tr_cur.size() ? remote_tr_cur[bx] : nullptr;
                 if (t != nullptr) {
                     t->t_late_hook = remote_t_late_hook;
                     t->t_resolve = t_res;
                     t->t_wait_end = remote_ns();
                 }
-                // the rows complete now: all of them, or the first ones of a reply still streaming in (the net thread
-                // only writes past them from here on)
-                bool done = st == remote_client::DONE;
-                int n_rows = done ? k : s->rows_done.load(std::memory_order_acquire);
-                if (!done) {
-                    if (rc.abandon(s)) {
-                        done = true;
-                        n_rows = k;
-                    } else if (s->state.load(std::memory_order_acquire) == remote_client::FREE) {
-                        n_rows = 0; // the link broke and the slot was reset: read them all locally
-                    }
-                }
-                n_rows = std::min(n_rows, k);
                 if (done) {
                     const auto rtt = std::chrono::duration_cast<std::chrono::microseconds>(s->t_done - s->t_post).count();
                     rc.rtt_us[rc.rtt_next++ % rc.rtt_us.size()] = (uint32_t) std::max<int64_t>(0, rtt);
@@ -7005,8 +6419,8 @@ struct llama_moe_cache::impl {
             std::vector<uint32_t> v(rc.rtt_us.begin(), rc.rtt_us.begin() + std::min(rc.rtt_next, rc.rtt_us.size()));
             std::sort(v.begin(), v.end());
             auto pct = [&](double q) { return v.empty() ? 0.0 : v[(size_t) (q*(v.size() - 1))]/1e3; };
-            LLAMA_LOG_INFO("%s: expert store: remote box %d (%s:%d, %s): %llu posts, %.2f rows per post, %llu rows placed, %llu requests short (%llu rows read locally, %llu partial replies, %llu NaN rows), %llu unsent, %llu breaker trips%s; RTT p50 %.2f p90 %.2f p99 %.2f ms (%zu replies); %llu connects, %llu drops (%llu stale)\n", func,
-                rc.id, rc.host.c_str(), rc.port, rc.connected.load() ? "up" : "DOWN",
+            LLAMA_LOG_INFO("%s: expert store: remote box %d '%s' (%s:%d, %s): %llu posts, %.2f rows per post, %llu rows placed, %llu requests short (%llu rows read locally, %llu partial replies, %llu NaN rows), %llu unsent, %llu breaker trips%s; RTT p50 %.2f p90 %.2f p99 %.2f ms (%zu replies); %llu connects, %llu drops (%llu stale)\n", func,
+                rc.id, rc.name.c_str(), rc.host.c_str(), rc.port, rc.connected.load() ? "up" : "DOWN",
                 (unsigned long long) rc.n_posts, rc.n_posts ? (double) rc.n_rows/rc.n_posts : 0.0, (unsigned long long) rc.n_hits,
                 (unsigned long long) rc.n_late, (unsigned long long) rc.n_late_rows, (unsigned long long) rc.n_partial, (unsigned long long) rc.n_nan_rows,
                 (unsigned long long) rc.n_unsent, (unsigned long long) rc.n_trips,

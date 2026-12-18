@@ -3026,7 +3026,7 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         ggml_tensor * merge = ggml_get_rows(ctx0, moe_cache->get_split_map(il, 1, 3), pos);
         ggml_tensor * dummy = moe_cache->get_split_map(il, 1, 4); // [1, 1]
         if (ggml_backend_supports_op(moe_cache->backend(il), early) && ggml_backend_supports_op(moe_cache->backend(il), late)) {
-            // remote experts (LLAMA_EXPERT_STORE_REMOTE): copy the experts' input into the layer's registered input
+            // remote experts (LLAMA_EXPERT_STORE_REMOTE_CONFIG): copy the experts' input into the layer's registered input
             // vector. By default the copy goes before the early lookup and the early lookup sends the requests to the
             // boxes itself (the stream orders the copy before the lookup's post, as it did before the separate post);
             // with LLAMA_EXPERT_STORE_REMOTE_LATE_POST=1 the copy and a separate post ("moe_rpost-<il>", waiting, a

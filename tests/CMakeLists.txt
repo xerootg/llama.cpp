@@ -478,6 +478,11 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
+if (NOT WIN32)
+    # the remote expert boxes: config, sets, picker, and the client's fallback against fake box processes
+    llama_build_and_test(test-moe-remote.cpp  LABEL behavior  LINK llama)
+endif()
+
 llama_build_and_test(test-kt-k3lnk.cpp LABEL "behavior backend")
 
 llama_build(test-export-graph-ops.cpp)
