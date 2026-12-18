@@ -9,13 +9,13 @@
 // of 6, 12 and 24 tokens plus three greedy decode steps after each, with banks of 64, 28 and 12 slots, and compares
 // every logit vector bytewise with the 64-slot run. 6 tokens run the MMVQ MoE kernel, 12 and 24 the MMQ one.
 //
-// Two halves of the fix are checked. Routing: a small bank sends the 12- and 24-token ubatches to the prefill bank
-// (the 64-slot bank serves them from the decode slots), not to the host path. Summation order: the MMQ launch tiles
-// both maps over the n_expert logical experts (ggml-cuda mmq.cu, ggml_cuda_mmq_bank_map). With the earlier slot-map
-// launch (GGML_CUDA_MMQ_SLOTMAP_LOGICAL=0) the 64-slot bank tiles over its 65 slots and the prefill map over 32
-// experts: another grid, and with stream-k other split points. These tiny matmuls are tile-efficient enough on most
-// GPUs that stream-k would give every tile to one block, so the test sets GGML_CUDA_MMQ_STREAM_K_BLOCKS (7 unless
-// already set; 0 turns it off) to force the split; with GGML_CUDA_MMQ_SLOTMAP_LOGICAL=0 it must then fail.
+// Routing half of the fix: a small bank sends the 12- and 24-token ubatches to the prefill bank (the 64-slot bank
+// serves them from the decode slots), not to the host path. Launch half: the MMQ launch tiles both maps over the
+// n_expert logical experts (ggml-cuda mmq.cu, ggml_cuda_mmq_bank_map), so they get the same grid and stream-k split
+// points. With the earlier slot-map launch (GGML_CUDA_MMQ_SLOTMAP_LOGICAL=0) the 64-slot bank tiles over its 64 slots
+// and the prefill map over 32 experts. Whether stream-k splits these tiny matmuls depends on the GPU's SM count, so
+// the test sets GGML_CUDA_MMQ_STREAM_K_BLOCKS (7 unless already set; 0 turns it off) to request a split on every GPU.
+// Not yet shown: that this makes the earlier launch fail here (on an RTX 3050 it still passed, see PR #27).
 //
 // It runs with the production switches that matter here (batch-invariant kernels, their fusions, the prefill bank) on a
 // CUDA device that can register host banks, and skips without one. The small banks must send the ubatches they
@@ -50,7 +50,9 @@
 #endif
 
 static const uint32_t N_VOCAB  = 64;
-static const uint32_t N_EMBD   = 512;
+// N_EMBD is the K of the gate and up matmuls: 3 MMQ K iterations of 256 (MMQ_ITER_K), so stream-k can split a tile
+// into parts whose sum order differs from the unsplit tile (with 2 iterations both orders give the same float sum)
+static const uint32_t N_EMBD   = 768;
 static const uint32_t N_FF     = 256;
 static const uint32_t N_HEAD   = 8;
 static const uint32_t N_LAYER  = 2;
