@@ -1344,6 +1344,20 @@ private:
     int64_t       pp_lo_dec_us  = 0;      //             and their decode steps
     int           pp_step_n_lower = 0;    // patch 0069: lower-class sequences and all sequences of the decode step built
     int           pp_step_n_all   = 0;
+
+    // LLAMA_PREFILL_FAIR_SHARE (see fs_share()): the decode steps that the generating slots get between the whole
+    // prompt ubatches of another slot, and the time both had while they took turns
+    enum fs_kind_t { FS_NONE, FS_PROMPT, FS_DECODE };
+    fs_kind_t fs_kind      = FS_NONE; // what this iteration was given to (FS_NONE: no contention)
+    bool      fs_owed      = false;   // a prompt ubatch ran while slots were generating: a decode step goes next
+    int64_t   fs_t_pp_us   = 0;       // time of the prompt ubatches and of the decode steps since contention began
+    int64_t   fs_t_dec_us  = 0;
+    int64_t   fs_n_pp      = 0;       // their counts, for the summary line when contention ends
+    int64_t   fs_n_dec     = 0;
+    int64_t   fs_n_pp_tok  = 0;       // prompt tokens read in those ubatches
+    int64_t   fs_t_iter0   = 0;       // start of this iteration's batch
+    bool      fs_force_pp  = false;   // a decode turn found nothing to decode: the prompt goes next
+
     std::vector<server_slot *> generating_scratch, drafting_scratch;
     std::vector<const server_slot *> batch_allowed_scratch; // patch 0055
 
@@ -4141,6 +4155,102 @@ private:
         return v;
     }
 
+    // LLAMA_PREFILL_FAIR_SHARE=<s> (default 0 = off; needs LLAMA_PREFILL_ISOLATE=1, ignored with
+    // LLAMA_PREFILL_SLICE_LAYERS): while a prompt is read, the slots that are generating and whose client class is not
+    // below the prompt's get a decode step after every prompt ubatch, and more decode steps until they have had the
+    // share s of the time (0.01-0.9). Without it a prompt owns every step until it is read: on the Spark a 180k
+    // prompt (88 ubatches of 2048 tokens, 5.8-10.4 s each) stopped a client's answer for 784 s.
+    // The prompt is still read in the same ubatches (same size, same cuts, each one alone in its batch) and the decode
+    // steps are the ones the slots make anyway (batch-invariant decode), so no client's bytes change; only the order
+    // of the steps in time does.
+    static double fs_share() {
+        static const double v = [] {
+            const char * e = std::getenv("LLAMA_PREFILL_FAIR_SHARE");
+            const double x = e && *e ? atof(e) : 0.0;
+            return x <= 0.0 ? 0.0 : std::min(0.9, std::max(0.01, x));
+        }();
+        return v;
+    }
+
+    // LLAMA_PREFILL_FAIR_LOG=1: one line per iteration saying who got it (the test reads it; not for production)
+    static bool fs_log() {
+        static const bool on = env_int("LLAMA_PREFILL_FAIR_LOG", 0) == 1;
+        return on;
+    }
+
+    // a slot that would join the next decode step and whose class is not below `prio`
+    bool fs_decoder_waiting(int prio) const {
+        for (const auto & slot : slots) {
+            if (slot.task && slot.state == SLOT_STATE_GENERATING && !slot.audio_wait &&
+                    slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+                    (int) slot.task->params.client_priority >= prio) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void fs_end_contention() {
+        if (fs_n_pp > 0 || fs_n_dec > 0) {
+            SRV_INF("prefill fair share: %" PRId64 " prompt ubatches (%" PRId64 " tokens, %.2f s), %" PRId64 " decode steps (%.2f s) while they took turns\n",
+                    fs_n_pp, fs_n_pp_tok, fs_t_pp_us/1e6, fs_n_dec, fs_t_dec_us/1e6);
+        }
+        fs_owed = false;
+        fs_t_pp_us = fs_t_dec_us = 0;
+        fs_n_pp = fs_n_dec = fs_n_pp_tok = 0;
+    }
+
+    // the prompt slot chosen for this iteration, or nullptr when the generating slots get this iteration instead
+    server_slot * fs_select(server_slot * slot_prefill) {
+        fs_kind = FS_NONE;
+        if (fs_share() <= 0.0) {
+            return slot_prefill;
+        }
+        if (slot_prefill == nullptr || !slot_prefill->task) {
+            fs_end_contention(); // no prompt waiting
+            return slot_prefill;
+        }
+        if (!fs_decoder_waiting((int) slot_prefill->task->params.client_priority)) {
+            fs_end_contention(); // nobody to share with: nothing to account
+            return slot_prefill;
+        }
+        const double s = fs_share();
+        if (fs_force_pp) {
+            fs_force_pp = false; // the last decode turn was empty: never two in a row without progress
+        } else if (fs_owed || (double) fs_t_dec_us < s/(1.0 - s)*(double) fs_t_pp_us) {
+            fs_owed = false;
+            fs_kind = FS_DECODE;
+            return nullptr;
+        }
+        fs_kind = FS_PROMPT;
+        return slot_prefill;
+    }
+
+    // after the iteration's batch: account its time (a prompt ubatch has no output and is not waited for by
+    // decode(), so wait for it here to charge its time to the prompt and not to the next decode step)
+    void fs_account(int32_t n_batch_tokens, int32_t n_prompt_tokens) {
+        if (fs_kind == FS_NONE) {
+            return;
+        }
+        if (fs_kind == FS_DECODE && n_batch_tokens == 0) {
+            fs_force_pp = true;
+            return;
+        }
+        if (fs_kind == FS_PROMPT) {
+            llama_synchronize(ctx_tgt);
+        }
+        const int64_t dt = ggml_time_us() - fs_t_iter0;
+        if (fs_kind == FS_PROMPT) {
+            fs_t_pp_us += dt;
+            fs_n_pp++;
+            fs_n_pp_tok += n_prompt_tokens;
+            fs_owed = true;
+        } else {
+            fs_t_dec_us += dt;
+            fs_n_dec++;
+        }
+    }
+
     // does slot a's prompt go before slot b's (same class)? With patch 0072 a prompt whose rest fits in one ubatch
     // first (fewest tokens left first). Then a prompt that has not started yet, then the one whose last ubatch is
     // oldest; ties: the oldest task.
@@ -4389,6 +4499,8 @@ private:
             return;
         }
 
+        fs_t_iter0 = ggml_time_us();
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -4435,6 +4547,24 @@ private:
             }
 
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+        }
+
+        // LLAMA_PREFILL_FAIR_SHARE / LLAMA_PREFILL_FAIR_LOG: what this iteration's batch holds
+        int32_t fs_n_tok = batch.size(), fs_n_prompt = 0, fs_n_seq_gen = 0;
+        if (fs_kind != FS_NONE || fs_log()) {
+            int fs_last_gen = -1;
+            for (int32_t i = 0; i < batch.size(); ++i) {
+                if (batch.tokens[i].is_prompt) {
+                    fs_n_prompt++;
+                } else if (batch.tokens[i].id_slot != fs_last_gen) {
+                    fs_n_seq_gen++;
+                    fs_last_gen = batch.tokens[i].id_slot;
+                }
+            }
+            if (fs_log() && fs_n_tok > 0) {
+                SRV_INF("prefill fair log: batch of %d tokens: %d prompt, %d generating slots%s\n", fs_n_tok, fs_n_prompt, fs_n_seq_gen,
+                        fs_kind == FS_PROMPT ? " (fair share: prompt turn)" : fs_kind == FS_DECODE ? " (fair share: decode turn)" : "");
+            }
         }
 
         int32_t off_next = 0;
@@ -4522,6 +4652,8 @@ private:
                 break; // stop any further processing
             }
         }
+
+        fs_account(fs_n_tok, fs_n_prompt);
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
@@ -4802,6 +4934,20 @@ private:
                                               !pp_lower_prompt_turn((int) slot_prefill->task->params.client_priority))) {
                 slot_prefill = nullptr; // patch 0069: or it is the lower classes' answers' turn within their share
             }
+        }
+
+        // LLAMA_PREFILL_FAIR_SHARE: a decode step for the generating slots between the prompt's ubatches
+        if (prefill_isolate && !pp_slicing_enabled()) {
+            slot_prefill = fs_select(slot_prefill);
+        } else {
+            if (fs_share() > 0.0) {
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    SRV_WRN("%s", "LLAMA_PREFILL_FAIR_SHARE needs LLAMA_PREFILL_ISOLATE=1 and no LLAMA_PREFILL_SLICE_LAYERS, ignored\n");
+                }
+            }
+            fs_kind = FS_NONE;
         }
 
         // kimi-k3-spark patch 0052: LLAMA_SLOT_SERIAL=1 serves one request at a time, the oldest (lowest task id),
