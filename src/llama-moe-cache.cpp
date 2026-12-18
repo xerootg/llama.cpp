@@ -4537,6 +4537,7 @@ struct llama_moe_cache::impl {
                         }
 #endif
                         rc->nd = !wire_old;
+                        rc->batched = remote_cols && split_cols;
                         if (!rc->start(b.addr, (int) bx, (int) r_in, (int) r_out)) {
                             LLAMA_LOG_ERROR("%s: expert store: remote box %zu '%s': '%s' is not host:port, remote experts off\n", __func__, bx, b.name.c_str(), b.addr.c_str());
                             remotes.clear();

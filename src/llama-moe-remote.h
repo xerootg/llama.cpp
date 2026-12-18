@@ -464,7 +464,8 @@ struct remote_client {
     int         id = 0;
     void      (*pin_default)() = nullptr; // pins the network thread when cpu < 0 (the store's CPU set)
     int         n_in = 0, n_out = 0;
-    bool        nd = false;              // the batched protocol (window nd)
+    bool        nd = false;              // the window-nd wire (the single-token tier's default, and the batched tier's)
+    bool        batched = false;         // the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1): no old-wire fallback exists
     int64_t     deadline_us = 3000;      // config deadline_us: how long the real lookup waits for a reply
     int         stale_ms = 1000;         // config stale_ms: a request unanswered this long drops the link
     int         trip_after = 8;          // config trip: consecutive deadline misses that trip the breaker
@@ -768,7 +769,8 @@ struct remote_client {
         bool warned = false;
         uint32_t sleeps = 0; // LLAMA_EXPERT_STORE_REMOTE_TRACE: idle blocks (doorbell waits) since the last work
         auto t_work = std::chrono::steady_clock::now(); // last work: the thread spins spin_us past it, then blocks
-        auto drop_link = [&](const char * why) {
+        // peer_closed: the box closed or reset the link (EOF, ECONNRESET, EPIPE), not a timeout of ours
+        auto drop_link = [&](const char * why, bool peer_closed) {
             if (fd >= 0) {
                 close(fd);
                 fd = -1;
@@ -781,13 +783,20 @@ struct remote_client {
                 pf_ok.store(false, std::memory_order_release);
                 LLAMA_LOG_WARN("expert store: remote box %d: the link dropped with a prompt-batch request in flight, remote prefill off for this box\n", id);
             }
-            if (nd && single_inflight > 0 && n_single_done == 0 && !wire_warned.load(std::memory_order_relaxed)) {
-                // a box that only knows the old 17-int header reads the window-nd magic as a bad request and closes
-                // the link, every time: its experts are then always read locally (exact, but the box does nothing)
+            if (nd && peer_closed && single_inflight > 0 && n_single_done == 0 && !wire_warned.load(std::memory_order_relaxed)) {
+                // a box that does not know the request's magic closes the link on it, every time: its experts are
+                // then always read locally (exact, but the box does nothing). A stale timeout is not this (a cold or
+                // hung box), only the box closing the link before its first reply.
                 wire_warned.store(true, std::memory_order_release);
-                LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the link dropped on its first single-token request, "
-                    "before any reply: if this box speaks only the old 17-int header (k3x, g53x, k3cs servers), set "
-                    "LLAMA_EXPERT_STORE_REMOTE_WIRE=old; until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
+                if (batched) {
+                    LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first batched request, "
+                        "before any reply: it may not know the window-nd request (LLAMA_EXPERT_STORE_REMOTE_COLS=1) or this "
+                        "engine's row-order magic; until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
+                } else {
+                    LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first single-token request, "
+                        "before any reply: if this box speaks only the old 17-int header (k3x, g53x, k3cs servers), set "
+                        "LLAMA_EXPERT_STORE_REMOTE_WIRE=old; until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
+                }
             }
             pf_inflight = 0;
             single_inflight = 0;
@@ -825,6 +834,7 @@ struct remote_client {
             // send everything queued, in order
             const uint64_t q = seq_queued.load(std::memory_order_acquire);
             bool broken = false;
+            bool closed = false; // the box closed or reset the link (not a timeout)
             while (next_send < q) {
                 slot & s = slots[next_send % NSLOT];
                 if (s.pf && pf_inflight > 0) {
@@ -845,8 +855,10 @@ struct remote_client {
                     const void * hp = s.pf ? (const void *) s.phdr.data() : (const void *) s.hdr;
                     pf_inflight += s.pf ? 1 : 0; // before the send: a box that closes on the magic fails the send
                     single_inflight += s.pf ? 0 : 1;
+                    errno = 0;
                     if (!send_all2(fd, hp, hb, s.x.data(), (size_t) (s.pf || nd ? s.ntok : 1)*n_in*sizeof(float))) {
                         broken = true;
+                        closed = errno == EPIPE || errno == ECONNRESET;
                         break;
                     }
                     if (t != nullptr) {
@@ -860,7 +872,7 @@ struct remote_client {
                 work = true;
             }
             if (broken) {
-                drop_link("send failed");
+                drop_link("send failed", closed);
                 continue;
             }
             // receive the head replies
@@ -876,6 +888,7 @@ struct remote_client {
                 const ssize_t r = recv(fd, (char *) s.rows.data() + got, want - got, MSG_DONTWAIT);
                 if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                     broken = true;
+                    closed = r == 0 || errno == ECONNRESET;
                     break;
                 }
                 if (r < 0) {
@@ -923,7 +936,7 @@ struct remote_client {
                 next_recv++;
             }
             if (broken) {
-                drop_link("connection lost or server not answering");
+                drop_link(closed ? "connection closed by the box" : "connection lost or server not answering", closed);
                 continue;
             }
             if (work || next_recv < next_send) {

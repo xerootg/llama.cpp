@@ -497,14 +497,16 @@ static uint64_t run_steps(remote_client * rc, int step0, int n_steps, run_stats 
     return h;
 }
 
-static std::unique_ptr<remote_client> make_client(int port, int64_t deadline_us, int trip = 1000000, int trip_ms = 2000) {
+static std::unique_ptr<remote_client> make_client(int port, int64_t deadline_us, int trip = 1000000, int trip_ms = 2000,
+        int stale_ms = 1000, bool batched = false) {
     auto rc = std::make_unique<remote_client>();
     rc->name = "box-a";
     rc->nd = true;
+    rc->batched = batched;
     rc->deadline_us = deadline_us;
     rc->trip_after = trip;
     rc->trip_ms = trip_ms;
-    rc->stale_ms = 1000;
+    rc->stale_ms = stale_ms;
     rc->spin_us = 50;
     CHECK(rc->start("127.0.0.1:" + std::to_string(port), 0, N_IN, N_OUT));
     return rc;
@@ -651,6 +653,23 @@ static void test_fallback() {
         CHECK(rc->n_disconnects.load() >= 1);
         CHECK(rc->wire_warned.load()); // the one ERROR line naming LLAMA_EXPERT_STORE_REMOTE_WIRE=old
         printf("  posts %" PRIu64 ", rows remote %" PRIu64 ", drops %" PRIu64 ", wire mismatch reported\n", st.posts, st.rows_remote, rc->n_disconnects.load());
+        rc->shutdown();
+    }
+    {
+        printf("fallback: a box too slow for stale_ms on its first request is not reported as a wire mismatch\n");
+        const int port = free_port();
+        fake_box box;
+        fake_box_opts o;
+        o.port = port;
+        o.delay_us = 300000;           // every reply 300 ms late, stale_ms 100: the link is dropped as stale
+        box.spawn(o);
+        auto rc = make_client(port, 1000, 1000000, 2000, 100);
+        CHECK(wait_for([&] { return rc->connected.load(); }, 5000));
+        run_stats st;
+        CHECK(run_steps(rc.get(), 0, 10, st) == run_steps(nullptr, 0, 10, ref_st));
+        CHECK(wait_for([&] { return rc->n_stale.load() >= 1; }, 5000));
+        CHECK(!rc->wire_warned.load()); // a stale timeout is ours, not the box closing the link on the magic
+        printf("  stale drops %" PRIu64 ", rows remote %" PRIu64 ", no wire mismatch reported\n", rc->n_stale.load(), st.rows_remote);
         rc->shutdown();
     }
     {
