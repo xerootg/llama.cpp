@@ -20,11 +20,13 @@ N_GEN_A = 1024 # long enough to still be generating while the long prompt is rea
 # B reads its prompt and samples one token from it, so it never decodes next to A: the CPU backend's matrix
 # kernels are not batch-invariant (a step of two sequences may round differently from a step of one), which the
 # CUDA backend is with GGML_CUDA_BATCH_INVARIANT=1. B's bytes are then its first token and its top probabilities,
-# which come from the prompt ubatches alone.
+# which come from the prompt ubatches alone. A therefore decodes alone in every step, so its byte check here does not
+# cover decode steps shared by several sequences: that proof is the CUDA canary's.
 N_GEN_B = 1
 N_PROBS_B = 10
 
 LOG_RE = re.compile(r"prefill fair log: batch of (\d+) tokens: (\d+) prompt, (\d+) generating slots")
+SUMMARY_RE = re.compile(r"prefill fair share: (\d+) prompt ubatches \((\d+) tokens, ([0-9.]+) s\), (\d+) decode steps \(([0-9.]+) s\)")
 
 
 @pytest.fixture(autouse=True)
@@ -114,7 +116,7 @@ def test_fair_share_off_starves_the_generating_slot():
     assert b["tokens_predicted"] == N_GEN_B
 
 
-@pytest.mark.parametrize("share", ["0.01", "0.5"])
+@pytest.mark.parametrize("share", ["0.01", "0.5", "0.75"])
 def test_fair_share_decodes_between_prompt_ubatches_same_bytes(share, monkeypatch):
     global server
     # reference: knob off, the same pair, and each request alone
@@ -145,6 +147,27 @@ def test_fair_share_decodes_between_prompt_ubatches_same_bytes(share, monkeypatc
     assert len(b_on["completion_probabilities"][0]["top_logprobs"]) == N_PROBS_B
     assert a_on["tokens_predicted"] == N_GEN_A and b_on["tokens_predicted"] == N_GEN_B
 
+    # the split follows the share: the decoders get max(s, D/(T+D)) of the time, s itself or, when s is smaller, the
+    # one decode step (D) owed after every prompt ubatch (T). The summary line when the turns end has both times.
     with open(server.log_path) as f:
-        log = f.read()
-    assert "prefill fair share: " in log # the summary line when the turns end
+        summaries = [m for m in map(SUMMARY_RE.search, f) if m]
+    assert summaries, "the summary line when the turns end"
+    n_pp, _, t_pp, n_dec, t_dec = summaries[-1].groups()
+    n_pp, n_dec, t_pp, t_dec = int(n_pp), int(n_dec), float(t_pp), float(t_dec)
+    T, D = t_pp / n_pp, t_dec / n_dec
+    s = float(share)
+    frac = t_dec / (t_pp + t_dec)
+    expect = max(s, D / (T + D))
+    print(f"share {share}: decode time {frac:.3f} of the turns, expected {expect:.3f} (T {T*1e3:.1f} ms, D {D*1e3:.1f} ms)")
+    # the decoders stop at most one decode step past the share; the last prompt ubatch has no decode turn after it.
+    # 0.02 for timer noise.
+    t_all = t_pp + t_dec
+    lo, hi = expect - T / t_all - 0.02, expect + D / t_all + 0.02
+    assert lo <= frac <= hi, f"decode share {frac:.3f}, expected {expect:.3f} ({lo:.3f}-{hi:.3f})"
+    # (0.5 and 0.75 tell a dropped or inverted s/(1-s) factor apart: both would give 0.5)
+    if s < 0.8 * D / (T + D):
+        # only the owed step: one decode step per prompt ubatch, no more
+        assert n_decode <= n_prompt + 1, f"{n_decode} decode steps for {n_prompt} prompt ubatches"
+    elif s > 1.25 * D / (T + D):
+        # more than the owed step: the share's extra steps
+        assert n_decode >= n_prompt + 2, f"{n_decode} decode steps for {n_prompt} prompt ubatches"

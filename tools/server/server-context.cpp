@@ -4163,6 +4163,13 @@ private:
     // The prompt is still read in the same ubatches (same size, same cuts, each one alone in its batch) and the decode
     // steps are the ones the slots make anyway (batch-invariant decode), so no client's bytes change; only the order
     // of the steps in time does.
+    // The turns are whole server iterations, so a prompt turn is one batch of up to n_batch tokens: "a decode step after
+    // every prompt ubatch" holds only with -b equal to -ub (a warning is logged otherwise). Because of the decode step
+    // owed after every prompt turn, the decoders get max(s, D/(T+D)) of the time (T: prompt batch, D: decode step),
+    // not s, when s is small. A decode turn is an ordinary step: generating slots of a lower class ride along in it
+    // and their time is charged to the decode side. Each prompt turn is waited for (llama_synchronize) to time it,
+    // which gives up the overlap of that batch with the next pre_decode; this costs only while the knob is on and a
+    // prompt is contended.
     static double fs_share() {
         static const double v = [] {
             const char * e = std::getenv("LLAMA_PREFILL_FAIR_SHARE");
@@ -4939,6 +4946,14 @@ private:
         // LLAMA_PREFILL_FAIR_SHARE: a decode step for the generating slots between the prompt's ubatches
         if (prefill_isolate && !pp_slicing_enabled()) {
             slot_prefill = fs_select(slot_prefill);
+            if (fs_kind != FS_NONE && llama_n_batch(ctx_tgt) != llama_n_ubatch(ctx_tgt)) {
+                static bool warned_b = false;
+                if (!warned_b) {
+                    warned_b = true;
+                    SRV_WRN("LLAMA_PREFILL_FAIR_SHARE: -b %u is not -ub %u, so a decode step comes after every prompt batch of up to %u tokens, not after every ubatch\n",
+                            llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt), llama_n_batch(ctx_tgt));
+                }
+            }
         } else {
             if (fs_share() > 0.0) {
                 static bool warned = false;
@@ -4967,6 +4982,7 @@ private:
             }
             if (slot_only) {
                 slot_prefill = (slot_only->state == SLOT_STATE_STARTED || slot_only->state == SLOT_STATE_PROCESSING_PROMPT) ? slot_only : nullptr;
+                fs_kind = FS_NONE; // the serial choice overrides the fair share's: do not book this batch as its turn
             }
         }
 
