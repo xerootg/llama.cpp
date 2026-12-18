@@ -45,3 +45,21 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 - **Server command:** keep your own arguments (`-t`, `-c`, expert placement, load mode); the speeds and the free device memory depend on them.
 - **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so trying another value is instant.
 - **`--markdown`:** prints Markdown tables to paste in a PR.
+
+## Remote expert boxes
+
+With the expert store and its split GEMV (`LLAMA_EXPERT_STORE`, `LLAMA_EXPERT_STORE_SPLIT=1`), other machines can compute the rows of experts they hold for single-token decode. The boxes are listed in one file, `LLAMA_EXPERT_STORE_REMOTE_CONFIG=<path>`, one line per box:
+
+```
+# fields every box starts from
+defaults deadline_us=3000
+box name=box-a addr=box-a.example:1234 set=/sets/box-a.set
+box name=box-b addr=box-b.example:1234 set=/sets/box-b.set
+box name=box-c addr=box-c.example:1234 set=/sets/box-c.set weight=3 rows=8
+```
+
+- `addr`: `host:port`, an IPv4 literal or a name resolved at every connect attempt.
+- `set`: the experts the box holds, `layer expert` per line. The box's memory budget is the size of its set; experts in more than one set are mirrored and shared out by load per `weight`.
+- `deadline_us` (3000), `rows` (rows per layer the box takes at most), `weight` (1), `cpu` (network thread), `stale_ms` (1000), `trip` (8), `trip_ms` (2000), `spin_us` (300). Up to 64 boxes; a bigger box is one more line with a bigger set.
+
+The output never depends on the boxes: a box that is down at startup, dies, or misses its deadline has its experts read from the store and computed locally, which gives the same rows. The log names the box (`not reachable`, `connection lost ... reconnecting`, `deadline misses in a row, skipped`), the client reconnects with backoff, and the shutdown statistics count the rows read locally per box. A config that cannot be parsed turns the remote tier off with an error; a box whose set cannot be read is left out.

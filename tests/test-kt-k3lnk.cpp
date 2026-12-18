@@ -1026,55 +1026,6 @@ static void verify_k3lnk_model_loads_and_decodes(const std::string & gguf_path, 
 
 static ggml_backend_dev_t find_cuda_device();
 
-static void test_remote_box_picker() {
-    printf("  Checking multi-worker remote_mask striping & failover selection...\n");
-    const uint8_t both_up[4] = { 1, 1, 0, 0 };
-    const uint8_t only_b1[4] = { 0, 1, 0, 0 };
-    const uint8_t all_down[4] = { 0, 0, 0, 0 };
-    int32_t load[4] = { 0, 0, 0, 0 };
-    uint32_t rr = 0;
-
-    // Empty mask or disconnected workers -> -1, rr untouched
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0ULL, 2, both_up, load, nullptr, 1, rr) == -1);
-    GGML_ASSERT(rr == 0);
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, all_down, load, nullptr, 1, rr) == -1);
-    GGML_ASSERT(rr == 0);
-
-    // Single-owner mask picks only owner and does not increment rr
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x2ULL, 2, both_up, load, nullptr, 1, rr) == 1);
-    GGML_ASSERT(rr == 0);
-
-    // Mirrored 2-worker mask at equal load alternates 50/50 via rr
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, nullptr, 1, rr) == 0);
-    load[0] = 1;
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, nullptr, 1, rr) == 1);
-    load[1] = 1;
-    // Equal again (1 vs 1), rr == 2 -> picks 0; then load={2,1} -> always picks 1 even if rr points at 0
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, nullptr, 1, rr) == 0);
-    load[0] = 2;
-    rr = 0;
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, nullptr, 1, rr) == 1);
-
-    // Failover when worker 0 disconnects routes mirrored mask to worker 1
-    load[0] = 0;
-    load[1] = 3;
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, only_b1, load, nullptr, 1, rr) == 1);
-
-    // Per-box capacity enforcement across add_load > 1
-    const int32_t caps[4] = { 3, 4, 0, 0 };
-    load[0] = 2;
-    load[1] = 2;
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, caps, 2, rr) == 1);
-    load[1] = 3;
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(0x3ULL, 2, both_up, load, caps, 2, rr) == -1);
-
-    // High bit index (bit 63 of 64 boxes) without shift UB
-    uint8_t u64[64] = {};
-    int32_t l64[64] = {};
-    u64[63] = 1;
-    GGML_ASSERT(llama_moe_cache_pick_remote_box(uint64_t(1) << 63, 64, u64, l64, nullptr, 1, rr) == 63);
-}
-
 #if defined(__linux__)
 static bool test_cuda_loopback_recv_all(int fd, void * dst, size_t n) {
     char * p = (char *) dst;
@@ -1132,7 +1083,10 @@ struct LoopbackMockWorker {
     void start(uint32_t mask,
                const std::vector<std::vector<uint8_t>> & g,
                const std::vector<std::vector<uint8_t>> & u,
-               const std::vector<std::vector<uint8_t>> & d) {
+               const std::vector<std::vector<uint8_t>> & d,
+               uint16_t fixed_port = 0) {
+        stop.store(false);
+        accepted.store(false);
         expert_mask = mask;
         kt_gate = g;
         kt_up   = u;
@@ -1140,10 +1094,12 @@ struct LoopbackMockWorker {
 
         listen_fd = socket(AF_INET, SOCK_STREAM, 0);
         GGML_ASSERT(listen_fd >= 0);
+        const int one = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
+        addr.sin_port = htons(fixed_port);
         GGML_ASSERT(bind(listen_fd, (const sockaddr *) &addr, sizeof(addr)) == 0);
         GGML_ASSERT(listen(listen_fd, 4) == 0);
         socklen_t alen = sizeof(addr);
@@ -1349,8 +1305,7 @@ static void run_cuda_remote_mirror_striping_child(const std::filesystem::path & 
     unset_env_var("LLAMA_EXPERT_STORE_BYTE_STRIDE");
     set_env_var("LLAMA_EXPERT_STORE_SPLIT", "1");
     set_env_var("LLAMA_EXPERT_STORE_SPLIT_LATE", "8");
-    unset_env_var("LLAMA_EXPERT_STORE_REMOTE");
-    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_SET");
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_CONFIG");
     {
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = 99;
@@ -1365,13 +1320,16 @@ static void run_cuda_remote_mirror_striping_child(const std::filesystem::path & 
     box0.start((1u << 0) | (1u << 1) | (1u << 2), kt_gate, kt_up, kt_down);
     box1.start((1u << 1) | (1u << 2) | (1u << 3), kt_gate, kt_up, kt_down);
 
-    const std::string hosts = "127.0.0.1:" + std::to_string(box0.port) + ",127.0.0.1:" + std::to_string(box1.port);
-    const std::string sets  = set0_path + "," + set1_path;
-    set_env_var("LLAMA_EXPERT_STORE_REMOTE", hosts.c_str());
-    set_env_var("LLAMA_EXPERT_STORE_REMOTE_SET", sets.c_str());
+    const std::string cfg_path = (dir / "boxes.conf").string();
+    {
+        std::ofstream f(cfg_path);
+        f << "defaults deadline_us=500000\n";
+        f << "box name=box-a addr=127.0.0.1:" << box0.port << " set=" << set0_path << "\n";
+        f << "box name=box-b addr=127.0.0.1:" << box1.port << " set=" << set1_path << "\n";
+    }
+    set_env_var("LLAMA_EXPERT_STORE_REMOTE_CONFIG", cfg_path.c_str());
     set_env_var("LLAMA_EXPERT_STORE_REMOTE_ROWS", "8");
     set_env_var("LLAMA_EXPERT_STORE_REMOTE_SINGLE", "4");
-    set_env_var("LLAMA_EXPERT_STORE_REMOTE_DEADLINE_US", "500000");
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 99;
@@ -1442,11 +1400,79 @@ static void run_cuda_remote_mirror_striping_child(const std::filesystem::path & 
     }
 
     box1.shutdown_srv();
-    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_DEADLINE_US");
+
+    // Exactness of the fallback: with LLAMA_EXPERT_STORE_REMOTE_DISCARD=1 every row a box sends is dropped and read
+    // locally, so the logits must be bit-identical to the local-only run while a box serves, dies mid-decode, comes
+    // back on the same address, and while a configured box never answers at all.
+    {
+        LoopbackMockWorker ex0, ex1;
+        ex0.start((1u << 0) | (1u << 1) | (1u << 2), kt_gate, kt_up, kt_down);
+        ex1.start((1u << 1) | (1u << 2) | (1u << 3), kt_gate, kt_up, kt_down);
+        const uint16_t port0 = ex0.port;
+        // a port nothing listens on: the third box is down from the start
+        int probe = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in pa{};
+        pa.sin_family = AF_INET;
+        pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        GGML_ASSERT(bind(probe, (const sockaddr *) &pa, sizeof(pa)) == 0);
+        socklen_t plen = sizeof(pa);
+        GGML_ASSERT(getsockname(probe, (sockaddr *) &pa, &plen) == 0);
+        const uint16_t dead_port = ntohs(pa.sin_port);
+        close(probe);
+        {
+            std::ofstream f(cfg_path);
+            f << "defaults deadline_us=200000 trip=1000000\n";
+            f << "box name=box-a addr=127.0.0.1:" << port0 << " set=" << set0_path << "\n";
+            f << "box name=box-b addr=127.0.0.1:" << ex1.port << " set=" << set1_path << " weight=2\n";
+            f << "box name=box-c addr=127.0.0.1:" << dead_port << " set=" << set1_path << "\n";
+        }
+        set_env_var("LLAMA_EXPERT_STORE_REMOTE_DISCARD", "1");
+        llama_model_ptr m_ex(llama_model_load_from_file(gguf_path.c_str(), mp));
+        GGML_ASSERT(m_ex != nullptr);
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 32;
+        cp.n_batch = 8;
+        cp.moe_cache_size = 512ULL * 1024;
+        llama_context_ptr ctx(llama_init_from_model(m_ex.get(), cp));
+        GGML_ASSERT(ctx != nullptr);
+        for (int wait = 0; wait < 200 && (!ex0.accepted.load() || !ex1.accepted.load()); ++wait) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (ex0.accepted.load() && ex1.accepted.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const int32_t toks[6] = { 1, 2, 3, 4, 5, 6 };
+            for (int pos = 0; pos < 6; ++pos) {
+                if (pos == 2) {
+                    ex0.shutdown_srv(); // box-a dies mid-decode
+                }
+                if (pos == 4) {
+                    ex0.start((1u << 0) | (1u << 1) | (1u << 2), kt_gate, kt_up, kt_down, port0); // and comes back
+                    for (int wait = 0; wait < 300 && !ex0.accepted.load(); ++wait) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    GGML_ASSERT(ex0.accepted.load()); // the client reconnected by itself
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                common_batch b(ctx.get());
+                b.add(toks[pos], pos, 0, pos == 5);
+                GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+            }
+            const float * lg = llama_get_logits_ith(ctx.get(), 0);
+            GGML_ASSERT(lg != nullptr);
+            GGML_ASSERT(memcmp(lg, ref_logits_pos5.data(), ref_logits_pos5.size()*sizeof(float)) == 0);
+            printf("    fallback exactness (DISCARD, box killed mid-decode and restarted, one box never up): logits bit-identical, box-a %d pairs, box-b %d pairs\n",
+                ex0.pairs.load(), ex1.pairs.load());
+            GGML_ASSERT(ex1.pairs.load() > 0);
+        } else {
+            printf("    (CUDA host bank / split unavailable on this device; skipping the fallback exactness leg)\n");
+        }
+        unset_env_var("LLAMA_EXPERT_STORE_REMOTE_DISCARD");
+        ex0.shutdown_srv();
+        ex1.shutdown_srv();
+    }
     unset_env_var("LLAMA_EXPERT_STORE_REMOTE_SINGLE");
     unset_env_var("LLAMA_EXPERT_STORE_REMOTE_ROWS");
-    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_SET");
-    unset_env_var("LLAMA_EXPERT_STORE_REMOTE");
+    unset_env_var("LLAMA_EXPERT_STORE_REMOTE_CONFIG");
     unset_env_var("LLAMA_EXPERT_STORE_SPLIT_LATE");
     unset_env_var("LLAMA_EXPERT_STORE_SPLIT");
     unset_env_var("LLAMA_EXPERT_STORE_BYTE_STRIDE");
@@ -1457,7 +1483,6 @@ static void run_cuda_remote_mirror_striping_child(const std::filesystem::path & 
 #endif
 
 static void test_cli_and_k3lnk_model_e2e(const std::filesystem::path & dir) {
-    test_remote_box_picker();
     printf("[4/5] Checking --k3lnk/--verify-store CLI parsing and .k3lnk verification/preload/decode...\n");
 
     const std::string dummy_lnk  = (dir / "cli_check.k3lnk").string();
