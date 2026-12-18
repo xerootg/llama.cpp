@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,8 @@
 #include <ctime>
 #include <fstream>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -50,7 +53,8 @@
 //
 // Box fields (all but addr and set optional; addr, set and name are per box only):
 //   name         label in the logs (default box<index>)
-//   addr         host:port; host is an IPv4 literal or a name resolved (IPv4) at every connect attempt
+//   addr         host:port; host is an IPv4 literal or a name resolved (IPv4) at every connect attempt, waited on
+//                for at most 1 s (remote_client::resolve)
 //   set          file of "layer expert" lines: the experts this box holds. A box's memory budget is the size of its
 //                set (placement decides it); overlapping sets are mirrors
 //   deadline_us  how long the real lookup waits for the box's reply (default 3000)
@@ -468,6 +472,9 @@ struct remote_client {
     int         n_boxes = 1;             // boxes in all (the trace's SIGUSR1 flag is cleared by the last one)
     std::atomic<bool> pf_ok{true};       // remote prefill: cleared (net thread) when the box drops the link on a prompt-batch request
     int         pf_inflight = 0;         // net thread: prompt-batch requests sent and not yet answered
+    int         single_inflight = 0;     // net thread: single-token requests sent on this link and not yet answered
+    uint64_t    n_single_done = 0;       // net thread: single-token replies received whole, over all links
+    std::atomic<bool> wire_warned{false}; // the wire-mismatch error was logged (net thread writes it)
     int64_t     spin_us = 300;           // config spin_us: idle time the net thread spins before it blocks
     int         cpu = -1;                // config cpu: the net thread's cpu (-1: pin_default)
     slot        slots[NSLOT];
@@ -653,23 +660,61 @@ struct remote_client {
         return st == DONE; // DONE (consume it) or FREE (the link broke)
     }
 
-    // the box's IPv4 address: the literal, or the name resolved now (a box that moved is found at the next connect)
-    bool resolve(sockaddr_in & a) const {
+    // the box's IPv4 address: the literal, or the name resolved now (a box that moved is found at the next connect).
+    // A name is resolved on a helper thread this thread waits on for at most RESOLVE_MS (checking stop): a resolver
+    // that hangs must not hold the network thread, and shutdown() that joins it, for its own timeout of seconds. A
+    // lookup that is still running is waited on again at the next attempt rather than started twice; one that
+    // finishes after the process is done with it frees itself.
+    static constexpr int RESOLVE_MS = 1000;
+    struct dns_job {
+        std::mutex              mu;
+        std::condition_variable cv;
+        bool                    done = false;
+        bool                    ok   = false;
+        in_addr                 addr = {};
+    };
+    std::shared_ptr<dns_job> dns_pending; // net thread only
+    bool resolve(sockaddr_in & a) {
         a = {};
         a.sin_family = AF_INET;
         a.sin_port = htons((uint16_t) port);
         if (inet_pton(AF_INET, host.c_str(), &a.sin_addr) == 1) {
             return true;
         }
-        addrinfo hints = {};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo * res = nullptr;
-        if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || res == nullptr) {
+        if (dns_pending == nullptr) {
+            dns_pending = std::make_shared<dns_job>();
+            std::thread([job = dns_pending, name = host] {
+                addrinfo hints = {};
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_STREAM;
+                addrinfo * res = nullptr;
+                const bool ok = getaddrinfo(name.c_str(), nullptr, &hints, &res) == 0 && res != nullptr;
+                std::lock_guard<std::mutex> lk(job->mu);
+                if (ok) {
+                    job->addr = ((const sockaddr_in *) res->ai_addr)->sin_addr;
+                }
+                if (res != nullptr) {
+                    freeaddrinfo(res);
+                }
+                job->ok = ok;
+                job->done = true;
+                job->cv.notify_all();
+            }).detach();
+        }
+        const std::shared_ptr<dns_job> job = dns_pending;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(RESOLVE_MS);
+        std::unique_lock<std::mutex> lk(job->mu);
+        while (!job->done && !stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < until) {
+            job->cv.wait_for(lk, std::chrono::milliseconds(10));
+        }
+        if (!job->done) {
+            return false; // still running: the next attempt waits on it again
+        }
+        dns_pending.reset();
+        if (!job->ok) {
             return false;
         }
-        a.sin_addr = ((const sockaddr_in *) res->ai_addr)->sin_addr;
-        freeaddrinfo(res);
+        a.sin_addr = job->addr;
         return true;
     }
     // non-blocking connect with a timeout: a box that is down or rebooting must not block this thread (or shutdown)
@@ -736,7 +781,16 @@ struct remote_client {
                 pf_ok.store(false, std::memory_order_release);
                 LLAMA_LOG_WARN("expert store: remote box %d: the link dropped with a prompt-batch request in flight, remote prefill off for this box\n", id);
             }
-            pf_inflight = false;
+            if (nd && single_inflight > 0 && n_single_done == 0 && !wire_warned.load(std::memory_order_relaxed)) {
+                // a box that only knows the old 17-int header reads the window-nd magic as a bad request and closes
+                // the link, every time: its experts are then always read locally (exact, but the box does nothing)
+                wire_warned.store(true, std::memory_order_release);
+                LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the link dropped on its first single-token request, "
+                    "before any reply: if this box speaks only the old 17-int header (k3x, g53x, k3cs servers), set "
+                    "LLAMA_EXPERT_STORE_REMOTE_WIRE=old; until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
+            }
+            pf_inflight = 0;
+            single_inflight = 0;
             // everything in flight is lost: free the slots (a poller waiting on one sees FREE and reads locally)
             for (slot & s : slots) {
                 s.sent = false;
@@ -790,6 +844,7 @@ struct remote_client {
                     const size_t hb = s.pf ? sizeof(int32_t)*s.phdr.size() : nd ? sizeof(int32_t)*(4 + 2*KND) : sizeof(int32_t)*(1 + KMAX);
                     const void * hp = s.pf ? (const void *) s.phdr.data() : (const void *) s.hdr;
                     pf_inflight += s.pf ? 1 : 0; // before the send: a box that closes on the magic fails the send
+                    single_inflight += s.pf ? 0 : 1;
                     if (!send_all2(fd, hp, hb, s.x.data(), (size_t) (s.pf || nd ? s.ntok : 1)*n_in*sizeof(float))) {
                         broken = true;
                         break;
@@ -851,6 +906,9 @@ struct remote_client {
                 s.sent = false;
                 if (s.pf) {
                     pf_inflight--;
+                } else {
+                    single_inflight--;
+                    n_single_done++;
                 }
                 s.t_done = std::chrono::steady_clock::now();
                 if (t != nullptr) {

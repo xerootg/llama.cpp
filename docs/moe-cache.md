@@ -58,8 +58,12 @@ box name=box-b addr=box-b.example:1234 set=/sets/box-b.set
 box name=box-c addr=box-c.example:1234 set=/sets/box-c.set weight=3 rows=8
 ```
 
-- `addr`: `host:port`, an IPv4 literal or a name resolved at every connect attempt.
+- `addr`: `host:port`, an IPv4 literal or a name resolved at every connect attempt. A name lookup is waited on for at most one second per attempt (it runs on a helper thread); a resolver that hangs delays that box's connect, not the decode or the server's exit, and the box's experts are read locally until it connects.
 - `set`: the experts the box holds, `layer expert` per line. The box's memory budget is the size of its set; experts in more than one set are mirrored and shared out by load per `weight`.
 - `deadline_us` (3000), `rows` (rows per layer the box takes at most), `weight` (1), `cpu` (network thread), `stale_ms` (1000), `trip` (8), `trip_ms` (2000), `spin_us` (300). Up to 64 boxes; a bigger box is one more line with a bigger set.
 
 The output never depends on the boxes: a box that is down at startup, dies, or misses its deadline has its experts read from the store and computed locally, which gives the same rows. The log names the box (`not reachable`, `connection lost ... reconnecting`, `deadline misses in a row, skipped`), the client reconnects with backoff, and the shutdown statistics count the rows read locally per box. A config that cannot be parsed turns the remote tier off with an error; a box whose set cannot be read is left out.
+
+**Wire.** The single-token tier speaks the window-nd wire: a 68-int header whose magic names the engine's row order. Servers that know only the older 17-int header (the `k3x`, `g53x` and `k3cs` servers of kimi-k3-spark) close the link on it, so every request fails over to local reads: exact, but the box does no work. The first time a box drops the link on its first single-token request, before any reply, the log has one error naming `LLAMA_EXPERT_STORE_REMOTE_WIRE=old`. `LLAMA_EXPERT_STORE_REMOTE_WIRE=old` sends the 17-int header to every box; those servers answer in the four-warp row order, so it is refused with `GGML_CUDA_BATCH_INVARIANT=1` (one-warp MoE order) and with the batched tier (`LLAMA_EXPERT_STORE_REMOTE_COLS=1`). Embedded `.k3lnk` worker endpoints (`LLAMA_EXPERT_STORE_K3LNK_WORKERS=1`) follow the same rule.
+
+**Removed variables.** `LLAMA_EXPERT_STORE_REMOTE`, `_REMOTE_SET`, `_REMOTE_DEADLINE_US`, `_REMOTE_CPUS`, `_REMOTE_BOX_ROWS`, `_REMOTE_STALE_MS`, `_REMOTE_TRIP`, `_REMOTE_TRIP_MS` and `_REMOTE_SPIN_US` are no longer read; each one still set logs an error pointing here. Move them into the config file: one `box` line per former host with its `set`, and the per-box values as fields.

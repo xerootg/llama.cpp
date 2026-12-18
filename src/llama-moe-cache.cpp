@@ -2629,7 +2629,7 @@ struct llama_moe_cache::impl {
     // GGML_CUDA_MMVQ_EXACT_COLS=1 so every expert row of an N-token decode step is the single-column kernel's, which
     // the boxes reproduce bit for bit). One request per box per MoE layer of a decode step carries every (expert,
     // token) pair the box was given, for all sequences at once; the boxes compute experts the Spark holds as well
-    // (compute offload: those experts are not read by the Spark at all), up to the box's config rows (default 4)
+    // (compute offload: those experts are not read by this host at all), up to the box's config rows (default 4)
     // pairs per box per layer. A pair that does not arrive by the deadline is computed by the late matmul (its expert
     // read first if it is not resident), so the output never depends on the network. N=1 stays local.
     const bool remote_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_COLS"); return e && strcmp(e, "1") == 0; }();
@@ -3884,6 +3884,17 @@ struct llama_moe_cache::impl {
         std::vector<llama_moe_remote_box_cfg> remote_boxes;
         const char * env_remote_config = getenv("LLAMA_EXPERT_STORE_REMOTE_CONFIG");
         const bool has_remote_config = env_remote_config != nullptr && env_remote_config[0] != 0;
+        // the per-box envs the config file replaced are not read any more: say so loudly instead of serving all-local
+        // without a word (no fallback to them)
+        for (const char * old_env : { "LLAMA_EXPERT_STORE_REMOTE", "LLAMA_EXPERT_STORE_REMOTE_SET", "LLAMA_EXPERT_STORE_REMOTE_DEADLINE_US",
+                                      "LLAMA_EXPERT_STORE_REMOTE_CPUS", "LLAMA_EXPERT_STORE_REMOTE_BOX_ROWS", "LLAMA_EXPERT_STORE_REMOTE_STALE_MS",
+                                      "LLAMA_EXPERT_STORE_REMOTE_TRIP", "LLAMA_EXPERT_STORE_REMOTE_TRIP_MS", "LLAMA_EXPERT_STORE_REMOTE_SPIN_US" }) {
+            if (getenv(old_env) != nullptr) {
+                LLAMA_LOG_ERROR("%s: expert store: %s is no longer read: the remote boxes and their settings are one file, "
+                    "LLAMA_EXPERT_STORE_REMOTE_CONFIG (see docs/moe-cache.md)%s\n", __func__, old_env,
+                    has_remote_config ? "" : "; no config is set, so every expert is read locally");
+            }
+        }
         const char * env_k3lnk_workers = getenv("LLAMA_EXPERT_STORE_K3LNK_WORKERS");
         const bool allow_k3lnk_workers = env_k3lnk_workers != nullptr && strcmp(env_k3lnk_workers, "1") == 0;
         if (use_store && store.is_k3lnk && split_req && !store.k3lnk_workers.empty() && !has_remote_config &&

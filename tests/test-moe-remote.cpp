@@ -275,6 +275,7 @@ struct fake_box_opts {
     int delay_us = 0;                            // before the reply
     int row_delay_us = 0;                        // between rows (streamed reply)
     int die_after = -1;                          // after this many replies, SIGKILL itself on the next request, unanswered
+    int old_wire = 0;                            // 1: knows only the old 17-int header, closes the link on the nd magic
 };
 
 // fake box process: one connection at a time, the window-nd wire
@@ -333,6 +334,9 @@ static int fake_box_main(const fake_box_opts & o) {
         while (recv_all(cfd, hdr, sizeof hdr)) {
             const uint32_t magic = (uint32_t) hdr[0] & 0xffff0000u;
             const int k = hdr[0] & 0xffff;
+            if (o.old_wire) {
+                break; // an old server reads the magic as a bad k and closes the link
+            }
             if (magic != MAGIC || k < 1 || k > remote_client::KND || hdr[1] != 1 || !recv_all(cfd, x.data(), sizeof(float)*N_IN)) {
                 break;
             }
@@ -382,9 +386,9 @@ struct fake_box {
         CHECK(pid >= 0);
         if (pid == 0) {
             const std::string args[] = { std::to_string(o.port), std::to_string(o.hold_lo), std::to_string(o.hold_hi),
-                std::to_string(o.delay_us), std::to_string(o.row_delay_us), std::to_string(o.die_after) };
+                std::to_string(o.delay_us), std::to_string(o.row_delay_us), std::to_string(o.die_after), std::to_string(o.old_wire) };
             execl("/proc/self/exe", g_self, "--fake-box", args[0].c_str(), args[1].c_str(), args[2].c_str(),
-                args[3].c_str(), args[4].c_str(), args[5].c_str(), (char *) nullptr);
+                args[3].c_str(), args[4].c_str(), args[5].c_str(), args[6].c_str(), (char *) nullptr);
             _exit(127);
         }
     }
@@ -548,6 +552,7 @@ static void test_fallback() {
         CHECK(st.rows_local == (uint64_t) S*N_LAYER*K - 25*K);
         CHECK(rc->n_disconnects.load() >= 1);
         CHECK(!rc->connected.load());
+        CHECK(!rc->wire_warned.load()); // it answered before: not a wire mismatch
         box.spawn({ port });
         CHECK(wait_for([&] { return rc->connected.load(); }, 5000));
         run_stats st2;
@@ -631,6 +636,24 @@ static void test_fallback() {
         rc->shutdown();
     }
     {
+        printf("fallback: a box that speaks only the old 17-int header drops every window-nd request\n");
+        const int port = free_port();
+        fake_box box;
+        fake_box_opts o;
+        o.port = port;
+        o.old_wire = 1;
+        box.spawn(o);
+        auto rc = make_client(port, 200000);
+        CHECK(wait_for([&] { return rc->connected.load(); }, 5000));
+        run_stats st;
+        CHECK(run_steps(rc.get(), 0, 10, st) == run_steps(nullptr, 0, 10, ref_st));
+        CHECK(st.rows_remote == 0 && st.posts > 0);
+        CHECK(rc->n_disconnects.load() >= 1);
+        CHECK(rc->wire_warned.load()); // the one ERROR line naming LLAMA_EXPERT_STORE_REMOTE_WIRE=old
+        printf("  posts %" PRIu64 ", rows remote %" PRIu64 ", drops %" PRIu64 ", wire mismatch reported\n", st.posts, st.rows_remote, rc->n_disconnects.load());
+        rc->shutdown();
+    }
+    {
         printf("client: host names resolve at connect, bad addresses are refused\n");
         remote_client rc;
         CHECK(!rc.start("127.0.0.1", 0, N_IN, N_OUT));
@@ -643,6 +666,18 @@ static void test_fallback() {
         CHECK(c->start("localhost:" + std::to_string(port), 0, N_IN, N_OUT));
         CHECK(wait_for([&] { return c->connected.load(); }, 5000));
         c->shutdown();
+        // a name that does not resolve never connects, and shutdown does not wait out the resolver (the lookup is
+        // bounded by RESOLVE_MS and stop is checked while waiting)
+        auto d = std::make_unique<remote_client>();
+        d->nd = true;
+        CHECK(d->start("box-a.invalid:" + std::to_string(port), 0, N_IN, N_OUT));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!d->connected.load());
+        const auto t0 = std::chrono::steady_clock::now();
+        d->shutdown();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < remote_client::RESOLVE_MS + 600); // at most one connect attempt (500 ms) after the lookup wait
+        printf("  unresolvable name: not connected, shutdown in %lld ms\n", (long long) ms);
     }
 }
 #endif
@@ -650,7 +685,7 @@ static void test_fallback() {
 int main(int argc, char ** argv) {
 #if defined(__linux__)
     g_self = argv[0];
-    if (argc == 8 && strcmp(argv[1], "--fake-box") == 0) {
+    if (argc == 9 && strcmp(argv[1], "--fake-box") == 0) {
         fake_box_opts o;
         o.port = atoi(argv[2]);
         o.hold_lo = atoi(argv[3]);
@@ -658,6 +693,7 @@ int main(int argc, char ** argv) {
         o.delay_us = atoi(argv[5]);
         o.row_delay_us = atoi(argv[6]);
         o.die_after = atoi(argv[7]);
+        o.old_wire = atoi(argv[8]);
         return fake_box_main(o);
     }
 #else
