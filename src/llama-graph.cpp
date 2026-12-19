@@ -1995,7 +1995,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? (moe_split_bank ? moe_cache->get_experts_split(w) : moe_cache->get_experts(w, ids->ne[1])) : w, cur_mm, slots,
+        ggml_mul_mat_id_ext(ctx0, cached ? (moe_split_bank ? moe_cache->get_experts_split(w) : moe_cache->get_experts(w, ids->ne[1], ids->ne[0])) : w, cur_mm, slots,
             cached ? nullptr : w_s, cached ? nullptr : x_s); // build_moe_cache_slots does not cache scaled experts
 
     if (w->type == GGML_TYPE_NVFP4) {
@@ -2969,7 +2969,9 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // yields the slots of the experts already in the bank (the misses point at the zero record). The work that does
     // not need the routed experts and the early matmuls run while the misses are read; the real lookup (late map),
     // left in moe_split_late for build_moe_ffn, waits for them and yields the misses' slots.
-    ggml_tensor * early_map = moe_split_allowed ? moe_cache->get_split_map(il, selected_experts->ne[1], 1) : nullptr;
+    // a ubatch the decode slots cannot hold goes to the prefill bank (get_slot_map): no split, no self-prefetch there
+    const bool bank_prefill = moe_cache->is_prefill_map(slot_map);
+    ggml_tensor * early_map = moe_split_allowed && !bank_prefill ? moe_cache->get_split_map(il, selected_experts->ne[1], 1) : nullptr;
     if (early_map != nullptr && selected_experts->ne[1] > 1) {
         const int64_t nc = selected_experts->ne[1];
         const int64_t nk = selected_experts->ne[0];
@@ -3081,7 +3083,7 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
 
     // self-prefetch (decode only): post the real ids without a wait, then queue the work that does not need the routed
     // experts, so the poller reads the misses while the GPU computes it. The real lookup below still plans and waits.
-    if (moe_cache->self_prefetch_enabled() && selected_experts->ne[1] <= 4) {
+    if (moe_cache->self_prefetch_enabled() && !bank_prefill && selected_experts->ne[1] <= 4) {
         ggml_tensor * pf = ggml_get_rows(ctx0, slot_map, ids);
         if (ggml_backend_supports_op(moe_cache->backend(il), pf)) {
             ggml_format_name(pf, "moe_prefetch_self-%d", il);
@@ -3146,7 +3148,9 @@ llama_expert_gating_func_type gating_op,
         return;
     }
     ggml_tensor * slot_map = moe_cache->get_slot_map(il_next, n_tok, n_expert_used);
-    if (slot_map == nullptr) {
+    // a ubatch the next layer's decode slots cannot hold gets the prefill map (get_slot_map): no prediction there, as
+    // for the split and the self-prefetch (build_moe_cache_slots). A prediction's ids must never fill the prefill bank
+    if (slot_map == nullptr || moe_cache->is_prefill_map(slot_map)) {
         return;
     }
     // the next layer's router on this layer's input; the grouped selection some models add is skipped (a prediction)

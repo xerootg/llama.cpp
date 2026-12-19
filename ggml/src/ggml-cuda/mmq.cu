@@ -68,6 +68,41 @@ static bool ggml_cuda_mmq_legacy_order() {
     return legacy;
 }
 
+// The MoE cache bank maps of the fork (src/llama-moe-cache.cpp): a MUL_MAT_ID whose ids are a lookup of one of them
+// computes the experts of one model layer from a bank of cache slots. "moe_cache.prefill_map-<il>" maps every
+// expert of the layer to a slot (resident, landing or the zero record); "moe_cache.slot_map-<il>" maps the experts
+// cached for decode to their slot and the others to -1. Both are I32 [1, n_expert] in host memory the GPU reads.
+// The legacy launch tiles a prefill-map lookup over the n_expert logical experts. With the prefill bank on, the cache
+// sends a ubatch its decode slots cannot hold to the prefill bank, so whether a ubatch of 9-32 tokens takes the slot
+// map or the prefill map depends on the bank size: the slot map is then tiled the same way, so both give the same
+// grid (and stream-k split points) for the same routing. GGML_CUDA_MMQ_SLOTMAP_LOGICAL=0 (exact value, read once)
+// restores the earlier slot-map launch (the bank's slots in slot order, compacted above 1024 slots).
+static bool ggml_cuda_mmq_slotmap_logical() {
+    static const bool logical = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_SLOTMAP_LOGICAL");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return logical;
+}
+
+static const ggml_tensor * ggml_cuda_mmq_bank_map(const ggml_tensor * ids) {
+    const ggml_tensor * lookup = ids;
+    while (lookup && lookup->op == GGML_OP_RESHAPE) {
+        lookup = lookup->src[0];
+    }
+    const ggml_tensor * map = lookup && lookup->op == GGML_OP_GET_ROWS ? lookup->src[0] : nullptr;
+    if (map == nullptr || map->type != GGML_TYPE_I32) {
+        return nullptr;
+    }
+    if (strncmp(map->name, "moe_cache.prefill_map-", 22) == 0) {
+        return map;
+    }
+    if (strncmp(map->name, "moe_cache.slot_map-", 19) == 0 && ggml_cuda_mmq_slotmap_logical()) {
+        return map;
+    }
+    return nullptr;
+}
+
 // the tiles of the earlier launch: tile z*ntx + jt is column tile jt of expert expert_list[z] (or z without a list)
 static __global__ void k_mmq_legacy_tile_spec(const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ expert_list,
         const int n_z, const int ntx, const int J, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec) {
@@ -78,6 +113,11 @@ static __global__ void k_mmq_legacy_tile_spec(const int32_t * __restrict__ exper
     const int z  = t / ntx;
     const int jt = t - z*ntx;
     const int e  = expert_list ? expert_list[z] : z;
+    if (e < 0) {
+        // an expert the slot map does not hold (-1): it has no columns, its tiles stay empty
+        tile_spec[t] = {0, 0, 0, /*padding =*/ 0};
+        return;
+    }
     const int lo = expert_bounds[e + 0];
     const int hi = expert_bounds[e + 1];
     const int cl = min(lo + jt*J, hi);
@@ -510,14 +550,12 @@ void ggml_cuda_mul_mat_q(
         int64_t n_channels = ne02;
         const int32_t * expert_list_d = nullptr;
         static const bool no_compact = getenv("GGML_CUDA_MMQ_NO_COMPACT") != nullptr && getenv("GGML_CUDA_MMQ_NO_COMPACT")[0] == '1';
-        // Keep the staged path's logical expert order and grid size for bank prefill.
-        const ggml_tensor * lookup = ids;
-        while (lookup && lookup->op == GGML_OP_RESHAPE) {
-            lookup = lookup->src[0];
-        }
-        const ggml_tensor * bank_map = lookup && lookup->op == GGML_OP_GET_ROWS ? lookup->src[0] : nullptr;
-        const bool bank_prefill = bank_map && strncmp(bank_map->name, "moe_cache.prefill_map-", 22) == 0;
-        if (bank_prefill) {
+        // A MoE cache bank (prefill map, and the decode slot map unless GGML_CUDA_MMQ_SLOTMAP_LOGICAL=0): z tiles over
+        // the model's experts in their logical order, n_expert of them whatever the bank holds, so the grid and with it
+        // the stream-k split points (the summation order) depend on the routing only, not on the bank size, the slots
+        // the experts landed in, or which of the two maps serves the batch (ggml_cuda_mmq_bank_map).
+        const ggml_tensor * bank_map = ggml_cuda_mmq_bank_map(ids);
+        if (bank_map != nullptr) {
             n_channels = bank_map->ne[1];
             expert_list_d = (const int32_t *) bank_map->data;
         } else if (ne02 > 1024 && !no_compact) {

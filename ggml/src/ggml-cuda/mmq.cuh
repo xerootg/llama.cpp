@@ -1621,6 +1621,15 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
     }
+    // Tests only: GGML_CUDA_MMQ_STREAM_K_BLOCKS=<n> (n > 0, read once) runs the stream-k kernel with n blocks, so a
+    // test of the summation order splits tiles on any GPU, whatever its SM count and the tile efficiency.
+    static const int forced_stream_k_blocks = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_STREAM_K_BLOCKS");
+        return e != nullptr ? std::max(0, atoi(e)) : 0;
+    }();
+    if (forced_stream_k_blocks > 0) {
+        nblocks_stream_k = forced_stream_k_blocks;
+    }
     const dim3 block_nums_stream_k(nblocks_stream_k, 1, 1);
 
     // If a block works on several tiles, the column tiles go outermost.
