@@ -392,6 +392,11 @@ int main(int argc, char ** argv) {
         printf("  bank %2zu slots: digest %016" PRIx64 ", %d of %zu logit vectors differ from 64 slots%s%s\n", slots[k], all, diff, n_vec,
             to_bank ? ", small ubatches -> prefill bank" : "", to_host ? ", small ubatches -> host path" : "");
         failures += diff;
+        if (k == 0 && to_bank) {
+            // the reference must hold every ubatch in its decode slots, or the three runs would not take different routes
+            printf("  FAIL: the %zu-slot reference bank sent ubatches to the prefill bank\n", slots[k]);
+            failures++;
+        }
         if (k > 0 && !to_bank) {
             printf("  FAIL: the %zu-slot bank did not report sending the ubatches it cannot hold to the prefill bank\n", slots[k]);
             failures++;

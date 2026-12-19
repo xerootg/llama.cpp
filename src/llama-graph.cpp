@@ -3148,7 +3148,9 @@ llama_expert_gating_func_type gating_op,
         return;
     }
     ggml_tensor * slot_map = moe_cache->get_slot_map(il_next, n_tok, n_expert_used);
-    if (slot_map == nullptr) {
+    // a ubatch the next layer's decode slots cannot hold gets the prefill map (get_slot_map): no prediction there, as
+    // for the split and the self-prefetch (build_moe_cache_slots). A prediction's ids must never fill the prefill bank
+    if (slot_map == nullptr || moe_cache->is_prefill_map(slot_map)) {
         return;
     }
     // the next layer's router on this layer's input; the grouped selection some models add is skipped (a prediction)

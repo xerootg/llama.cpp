@@ -5072,6 +5072,11 @@ struct llama_moe_cache::impl {
         // the memory valve releases slots under the same lock, and never those of the last layers looked up: the
         // split GEMV's early lookup leaves its misses' reads in flight on the fill thread until the late lookup
         std::lock_guard<std::recursive_mutex> lock(self->lru_mutex);
+        if (kind != 0 && slot_map == self->layers[it->second].prefill_map) {
+            // only the real lookup fills the prefill bank: a prediction or a self-prefetch on the prefill map is not
+            // built (llama-graph.cpp, is_prefill_map), and one that arrives anyway must not land its ids there
+            return;
+        }
         if (!(kind == 1 && self->pf_eval_dry)) { // a measure-only prediction must not change what is evictable
             self->protect_layer(it->second, ids, (size_t) n_ids);
         }
@@ -5216,7 +5221,7 @@ struct llama_moe_cache::impl {
         // remote prefill: the misses a box holds are posted first and computed there under the landing reads; their
         // slot is the zero record (replaced by the merge), or the landing slot if the rows do not arrive
         // the MMQ launch of a bank prefill numbers its channels by the prefill map (n_expert of them, channel = expert
-        // index); the landing slot only selects the weights (ggml_cuda_mul_mat_q, bank_prefill)
+        // index); the landing slot only selects the weights (ggml-cuda mmq.cu, ggml_cuda_mmq_bank_map)
         const int64_t wire = pr.rows != nullptr && il < (int32_t) pr.wired.size() ? pr.wired[il].load(std::memory_order_acquire) : 0;
         const int64_t w_used = wire & 0xffffffff, w_tok = wire >> 32;
         const bool remote = wire != 0 && pr.max_experts > 0 && w_used > 0 && n % w_used == 0 && (int64_t) (n/w_used) == w_tok &&
