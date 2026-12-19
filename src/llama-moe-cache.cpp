@@ -2449,7 +2449,6 @@ struct llama_moe_cache::impl {
     ggml_backend_buffer_ptr staging_buf; // the registration of the staging with the GPU, when it has one
     bool   bank_on_gpu = false;      // the cache regions are registered with the GPU and the expert matmuls run there
     bool   gpu_host_bank_ok = false; // GPU backend exports host-bank hooks and device 0 supports coherent host banks
-    bool   gpu_fallback_warned = false; // logged the single fallback warning for an unsupported/missing GPU backend
     // patch 0078: LLAMA_EXPERT_STORE_DEVICE_BANK=1: the regions are device memory (cudaMalloc), filled through pinned
     // staging and copies; no memory valve, no THP, no record check, no HBM tier
     bool   device_bank = false;
@@ -3568,7 +3567,6 @@ struct llama_moe_cache::impl {
                     }
                     LLAMA_LOG_WARN("%s: expert store: %s; falling back to CPU expert bank (set LLAMA_EXPERT_STORE_STRICT_BACKEND=1 to make this a hard error)\n",
                         __func__, missing.c_str());
-                    gpu_fallback_warned = true;
                 }
             }
             const char * env_threads = getenv("LLAMA_EXPERT_STORE_THREADS");
@@ -3583,20 +3581,17 @@ struct llama_moe_cache::impl {
             pool_chunk = chunk;
             {
                 const char * env_dev = getenv("LLAMA_EXPERT_STORE_DEVICE_BANK");
-                if (env_dev != nullptr && env_dev[0] == '1') {
-                    dev_bank_alloc  = gpu_reg != nullptr ? (ggml_backend_buffer_t (*)(size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_device_bank_buffer_alloc") : nullptr;
-                    dev_bank_upload = gpu_reg != nullptr ? (bool (*)(void *, const void *, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_upload") : nullptr;
-                    dev_bank_memset = gpu_reg != nullptr ? (bool (*)(void *, int, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_memset") : nullptr;
-                    if (gpu_reg == nullptr || dev_bank_alloc == nullptr || dev_bank_upload == nullptr || dev_bank_memset == nullptr) {
+                if (gpu_host_bank_ok && env_dev != nullptr && env_dev[0] == '1') {
+                    dev_bank_alloc  = (ggml_backend_buffer_t (*)(size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_device_bank_buffer_alloc");
+                    dev_bank_upload = (bool (*)(void *, const void *, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_upload");
+                    dev_bank_memset = (bool (*)(void *, int, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_memset");
+                    if (dev_bank_alloc == nullptr || dev_bank_upload == nullptr || dev_bank_memset == nullptr) {
                         if (strict_backend) {
                             throw std::runtime_error("expert store: LLAMA_EXPERT_STORE_DEVICE_BANK needs the CUDA/HIP backend's device bank (LLAMA_EXPERT_STORE_STRICT_BACKEND=1)");
                         }
-                        if (!gpu_fallback_warned) {
-                            const char * bname = gpu_reg != nullptr ? ggml_backend_reg_name(gpu_reg) : "none";
-                            LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_DEVICE_BANK=1 unavailable on backend '%s' (missing device-bank hooks); falling back to CPU expert bank (set LLAMA_EXPERT_STORE_STRICT_BACKEND=1 to make this a hard error)\n",
-                                __func__, bname != nullptr ? bname : "unknown");
-                            gpu_fallback_warned = true;
-                        }
+                        const char * bname = ggml_backend_reg_name(gpu_reg);
+                        LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_DEVICE_BANK=1 unavailable on backend '%s' (missing device-bank hooks); using host expert bank (set LLAMA_EXPERT_STORE_STRICT_BACKEND=1 to make this a hard error)\n",
+                            __func__, bname != nullptr ? bname : "unknown");
                     } else {
                         device_bank = true;
                         ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(ggml_backend_reg_dev_get(gpu_reg, 0));
@@ -3917,7 +3912,7 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         std::vector<size_t> n_tensors(devices.size(), 0);
-        split_req = use_store && !gpu_fallback_warned && getenv("LLAMA_EXPERT_STORE_SPLIT") != nullptr && getenv("LLAMA_EXPERT_STORE_SPLIT")[0] == '1';
+        split_req = use_store && gpu_host_bank_ok && getenv("LLAMA_EXPERT_STORE_SPLIT") != nullptr && getenv("LLAMA_EXPERT_STORE_SPLIT")[0] == '1';
         // remote experts: the boxes and their sets are read here, the connections start once the maps exist
         // (LLAMA_EXPERT_STORE_REMOTE_CONFIG, see llama-moe-remote.h). A config that cannot be used turns the remote tier
         // off (every expert is read locally, which gives the same rows); a box whose set cannot be read is left out.
@@ -3979,7 +3974,7 @@ struct llama_moe_cache::impl {
             std::vector<llama_moe_remote_box_cfg> cfg;
             std::string err;
             if (!split_req || store.n_expert == 0) {
-                if (!gpu_fallback_warned) {
+                if (gpu_host_bank_ok) {
                     LLAMA_LOG_ERROR("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_CONFIG needs LLAMA_EXPERT_STORE_SPLIT=1: remote experts off\n", __func__);
                 }
             } else if (!llama_moe_remote_load_config(env_remote_config, cfg, err)) {
@@ -4738,7 +4733,7 @@ struct llama_moe_cache::impl {
                     LLAMA_LOG_INFO("%s: expert store: split expert GEMV on (the resident experts' matmuls run while a layer's misses are read; the late matmul has %d rows; the zero record is slot %d of each group)\n", __func__, split_late_max, groups[0].n_slots);
                 }
                 LLAMA_LOG_INFO("%s: expert store: slot maps registered with the GPU, the lookups run there and the fills in its host hook (LLAMA_EXPERT_STORE_GPU_SLOTS=0 for the CPU split)\n", __func__);
-            } else if (!gpu_fallback_warned && getenv("LLAMA_EXPERT_STORE_SELF_PREFETCH") != nullptr && getenv("LLAMA_EXPERT_STORE_SELF_PREFETCH")[0] == '1') {
+            } else if (gpu_host_bank_ok && getenv("LLAMA_EXPERT_STORE_SELF_PREFETCH") != nullptr && getenv("LLAMA_EXPERT_STORE_SELF_PREFETCH")[0] == '1') {
                 LLAMA_LOG_WARN("%s: expert store: self-prefetch needs the slot maps on the GPU (the CPU split fills before it runs), off\n", __func__);
             }
             // predictive prefetch: with the slot maps on the GPU the prediction is posted through the host-bank hook

@@ -556,9 +556,18 @@ static ggml_cuda_device_info ggml_cuda_init() {
             int host_ptr = 0;
             int pageable = 0;
             int host_pt  = 0;
-            CUDA_CHECK(cudaDeviceGetAttribute(&host_ptr, cudaDevAttrCanUseHostPointerForRegisteredMem, physical_id));
-            CUDA_CHECK(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, physical_id));
-            CUDA_CHECK(cudaDeviceGetAttribute(&host_pt,  cudaDevAttrPageableMemoryAccessUsesHostPageTables, physical_id));
+            if (cudaDeviceGetAttribute(&host_ptr, cudaDevAttrCanUseHostPointerForRegisteredMem, physical_id) != cudaSuccess) {
+                host_ptr = 0;
+                (void) cudaGetLastError();
+            }
+            if (cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, physical_id) != cudaSuccess) {
+                pageable = 0;
+                (void) cudaGetLastError();
+            }
+            if (cudaDeviceGetAttribute(&host_pt,  cudaDevAttrPageableMemoryAccessUsesHostPageTables, physical_id) != cudaSuccess) {
+                host_pt = 0;
+                (void) cudaGetLastError();
+            }
             const bool coherent = prop.integrated || (pageable && host_pt);
             info.devices[id].host_bank = host_ptr && (coherent || ggml_cuda_env_flag("GGML_CUDA_FORCE_HOST_BANK")) && !ggml_cuda_env_flag("GGML_CUDA_NO_HOST_BANK");
             GGML_LOG_INFO("%s: device %d: host bank %s (integrated = %d, host pointer for registered memory = %d, pageable access = %d, host page tables = %d)\n",
@@ -2738,7 +2747,11 @@ void ggml_backend_cuda_set_host_bank_hook(ggml_backend_cuda_host_bank_hook_t fn,
             g_bank_poller = std::thread(ggml_cuda_bank_poller_main);
         }
         GGML_LOG_INFO("%s: host bank hook: %s%s\n", __func__, g_bank_mb != nullptr ?
-            "asynchronous (GPU-side wait on a mapped mailbox, graphs stay on)" :
+#if defined(GGML_USE_HIP)
+            "asynchronous (GPU-side wait on a mapped mailbox, HIP graphs off for hook nodes)" :
+#else
+            "asynchronous (GPU-side wait on a mapped mailbox, CUDA graphs stay on)" :
+#endif
             (!swv_ok ? "synchronous (device lacks stream wait-value support)" : "synchronous (mailbox allocation failed)"),
             g_bank_device_live > 0 && ggml_cuda_host_bank_launcher_wait() ? "; device bank: eager launches wait for each lookup's answer" : "");
     }

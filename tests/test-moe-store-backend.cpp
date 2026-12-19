@@ -25,7 +25,6 @@
 
 #if defined(__linux__)
 #include <unistd.h>
-#endif
 
 static const uint32_t N_VOCAB  = 32;
 static const uint32_t N_EMBD   = 256;
@@ -159,6 +158,7 @@ static void build_tiny_store(const std::filesystem::path & dir, const std::strin
     out.write((const char *) f.data(), (std::streamsize) f.size());
     GGML_ASSERT(out.good());
 }
+#endif
 
 int main() {
 #if !defined(__linux__)
@@ -190,6 +190,7 @@ int main() {
     setenv("LLAMA_EXPERT_STORE_PREFILL_BANK", "1", 1);
     setenv("LLAMA_EXPERT_STORE_BYTE_STRIDE", "1", 1);
     setenv("LLAMA_EXPERT_STORE_SPLIT", "1", 1);
+    setenv("LLAMA_EXPERT_STORE_SELF_PREFETCH", "1", 1);
     setenv("LLAMA_EXPERT_STORE_DEVICE_BANK", "1", 1);
     unsetenv("LLAMA_EXPERT_STORE_GPU");
     unsetenv("LLAMA_EXPERT_STORE_STRICT_BACKEND");
@@ -234,23 +235,22 @@ int main() {
         printf("  LLAMA_EXPERT_STORE_STRICT_BACKEND=1: OK (hard error naming missing backend)\n");
     }
 
-    // 3. Explicit CPU opt-out (LLAMA_EXPERT_STORE_GPU=0): no fallback warning.
+    // 3. Explicit CPU opt-out (LLAMA_EXPERT_STORE_GPU=0): no fallback warning even with GPU-only knobs set.
     {
         unsetenv("LLAMA_EXPERT_STORE_STRICT_BACKEND");
-        unsetenv("LLAMA_EXPERT_STORE_DEVICE_BANK");
-        unsetenv("LLAMA_EXPERT_STORE_SPLIT");
         setenv("LLAMA_EXPERT_STORE_GPU", "0", 1);
         { std::lock_guard<std::mutex> lock(g_log_m); g_log.clear(); }
         llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
         GGML_ASSERT(ctx != nullptr);
         std::string log;
         { std::lock_guard<std::mutex> lock(g_log_m); log = g_log; }
-        if (count_substr(log, "falling back to CPU expert bank") != 0) {
-            fprintf(stderr, "FAIL explicit GPU=0 check (unexpected fallback warning):\n%s\n", log.c_str());
+        if (count_substr(log, "falling back to CPU expert bank") != 0 ||
+            count_substr(log, "needs the slot maps on the GPU") != 0) {
+            fprintf(stderr, "FAIL explicit GPU=0 check (unexpected warning):\n%s\n", log.c_str());
             std::filesystem::remove_all(dir);
             return 1;
         }
-        printf("  LLAMA_EXPERT_STORE_GPU=0: OK (0 fallback warnings)\n");
+        printf("  LLAMA_EXPERT_STORE_GPU=0: OK (0 fallback warnings with GPU-only knobs set)\n");
     }
 
     model.reset();

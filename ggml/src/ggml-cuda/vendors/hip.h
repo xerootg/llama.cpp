@@ -164,7 +164,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
 #define CUstream hipStream_t
 #define CU_STREAM_WAIT_VALUE_EQ hipStreamWaitValueEq
 #define CU_STREAM_WRITE_VALUE_DEFAULT 0
-#define cuStreamWaitValue32(stream, addr, val, flags) hipStreamWaitValue32((stream), (void *)(addr), (val), (flags))
+#define cuStreamWaitValue32(stream, addr, val, flags) hipStreamWaitValue32((stream), (void *)(addr), (val), (flags), 0xFFFFFFFFu)
 #define cuStreamWriteValue32(stream, addr, val, flags) hipStreamWriteValue32((stream), (void *)(addr), (val), (flags))
 #define cudaSuccess hipSuccess
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
