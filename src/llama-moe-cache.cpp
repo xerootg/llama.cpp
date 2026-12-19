@@ -3589,7 +3589,7 @@ struct llama_moe_cache::impl {
                     const bool has_dev_hooks = dev_bank_alloc != nullptr && dev_bank_upload != nullptr && dev_bank_memset != nullptr;
                     const bool dev_avail = has_dev_hooks && (dev_bank_avail == nullptr || dev_bank_avail());
                     if (!dev_avail) {
-                        const char * why = !has_dev_hooks ? "missing device-bank hooks" : "device lacks stream wait-value support";
+                        const char * why = !has_dev_hooks ? "missing device-bank hooks" : "backend/device lacks stream wait-value support";
                         if (strict_backend) {
                             throw std::runtime_error(std::string("expert store: LLAMA_EXPERT_STORE_DEVICE_BANK unavailable (") + why + "; LLAMA_EXPERT_STORE_STRICT_BACKEND=1)");
                         }
@@ -3978,9 +3978,7 @@ struct llama_moe_cache::impl {
             std::vector<llama_moe_remote_box_cfg> cfg;
             std::string err;
             if (!split_req || store.n_expert == 0) {
-                if (gpu_host_bank_ok) {
-                    LLAMA_LOG_ERROR("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_CONFIG needs LLAMA_EXPERT_STORE_SPLIT=1: remote experts off\n", __func__);
-                }
+                LLAMA_LOG_ERROR("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_CONFIG needs LLAMA_EXPERT_STORE_SPLIT=1: remote experts off\n", __func__);
             } else if (!llama_moe_remote_load_config(env_remote_config, cfg, err)) {
                 LLAMA_LOG_ERROR("%s: expert store: remote config: %s: remote experts off\n", __func__, err.c_str());
             } else {
