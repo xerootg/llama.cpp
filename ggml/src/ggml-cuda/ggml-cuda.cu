@@ -545,21 +545,42 @@ static ggml_cuda_device_info ggml_cuda_init() {
             GGML_LOG_INFO("%s: device %d: zero-copy host weights %s (integrated = %d, pageable access = %d, host page tables = %d)\n",
                 __func__, id, info.devices[id].zero_copy_host ? "enabled" : "not available", (int) prop.integrated, pageable, host_pt);
         }
+#endif
         info.devices[id].host_bank = false;
+        info.devices[id].stream_wait_value = false;
+#if !defined(GGML_USE_MUSA)
         {
             // kernels read registered host memory in place where the fabric makes that fast: an integrated device
-            // (GB10) or a discrete one whose pageable access goes through the host page tables (Grace Hopper's
-            // NVLink-C2C); a PCIe device with HMM has the pointer but not the bandwidth
+            // (GB10, Ryzen AI Max / Strix Halo) or a discrete one whose pageable access goes through the host page
+            // tables (Grace Hopper's NVLink-C2C); a PCIe device with HMM has the pointer but not the bandwidth
             int host_ptr = 0;
             int pageable = 0;
             int host_pt  = 0;
-            CUDA_CHECK(cudaDeviceGetAttribute(&host_ptr, cudaDevAttrCanUseHostPointerForRegisteredMem, physical_id));
-            CUDA_CHECK(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, physical_id));
-            CUDA_CHECK(cudaDeviceGetAttribute(&host_pt,  cudaDevAttrPageableMemoryAccessUsesHostPageTables, physical_id));
+            if (cudaDeviceGetAttribute(&host_ptr, cudaDevAttrCanUseHostPointerForRegisteredMem, physical_id) != cudaSuccess) {
+                host_ptr = 0;
+                (void) cudaGetLastError();
+            }
+            if (cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, physical_id) != cudaSuccess) {
+                pageable = 0;
+                (void) cudaGetLastError();
+            }
+            if (cudaDeviceGetAttribute(&host_pt,  cudaDevAttrPageableMemoryAccessUsesHostPageTables, physical_id) != cudaSuccess) {
+                host_pt = 0;
+                (void) cudaGetLastError();
+            }
             const bool coherent = prop.integrated || (pageable && host_pt);
             info.devices[id].host_bank = host_ptr && (coherent || ggml_cuda_env_flag("GGML_CUDA_FORCE_HOST_BANK")) && !ggml_cuda_env_flag("GGML_CUDA_NO_HOST_BANK");
             GGML_LOG_INFO("%s: device %d: host bank %s (integrated = %d, host pointer for registered memory = %d, pageable access = %d, host page tables = %d)\n",
                 __func__, id, info.devices[id].host_bank ? "enabled" : "not available", (int) prop.integrated, host_ptr, pageable, host_pt);
+#if defined(GGML_USE_HIP)
+            int swv = 0;
+            if (hipDeviceGetAttribute(&swv, hipDeviceAttributeCanUseStreamWaitValue, physical_id) == hipSuccess) {
+                info.devices[id].stream_wait_value = !!swv;
+            }
+            (void) hipGetLastError();
+#elif defined(GGML_USE_VMM)
+            info.devices[id].stream_wait_value = true;
+#endif
         }
 #endif
         info.devices[id].nsm        = prop.multiProcessorCount;
@@ -2510,7 +2531,7 @@ static void *                             g_host_bank_hook_ud = nullptr;
 // host memory and waits on a flag (cuStreamWaitValue32); a CPU thread spinning on the mailbox runs the hook and sets
 // the flag. Nothing on the stream blocks the host, so the graph stays capturable and a decode token replays as one
 // CUDA graph instead of ~18k individual launches. One mailbox per stream of the context.
-#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if (defined(GGML_USE_VMM) || defined(GGML_USE_HIP)) && !defined(GGML_USE_MUSA)
 #define GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
 #endif
 
@@ -2699,17 +2720,22 @@ void ggml_backend_cuda_set_host_bank_hook(ggml_backend_cuda_host_bank_hook_t fn,
     g_host_bank_hook_ud = user_data;
 #ifdef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
     const char * e = getenv("GGML_CUDA_HOST_BANK_ASYNC");
+    const bool swv_ok = ggml_cuda_info().device_count > 0 && ggml_cuda_info().devices[0].stream_wait_value;
     if (fn != nullptr && !(e != nullptr && e[0] == '0')) {
-        if (g_bank_mb == nullptr) {
+        if (swv_ok && g_bank_mb == nullptr) {
             void * p = nullptr;
-            if (cudaHostAlloc(&p, sizeof(ggml_cuda_bank_mailbox)*2*GGML_CUDA_MAX_STREAMS, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+            unsigned int alloc_flags = cudaHostAllocMapped | cudaHostAllocPortable;
+#if defined(GGML_USE_HIP)
+            alloc_flags |= hipHostMallocCoherent;
+#endif
+            if (cudaHostAlloc(&p, sizeof(ggml_cuda_bank_mailbox)*2*GGML_CUDA_MAX_STREAMS, alloc_flags) == cudaSuccess) {
                 memset(p, 0, sizeof(ggml_cuda_bank_mailbox)*2*GGML_CUDA_MAX_STREAMS);
                 void * d = nullptr;
                 if (cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess) {
                     g_bank_mb   = (ggml_cuda_bank_mailbox *) p;
                     g_bank_mb_d = (ggml_cuda_bank_mailbox *) d;
                 } else {
-                    cudaFreeHost(p);
+                    (void) cudaFreeHost(p);
                     (void) cudaGetLastError();
                 }
             } else {
@@ -2720,8 +2746,13 @@ void ggml_backend_cuda_set_host_bank_hook(ggml_backend_cuda_host_bank_hook_t fn,
             g_bank_poller_stop = false;
             g_bank_poller = std::thread(ggml_cuda_bank_poller_main);
         }
-        GGML_LOG_INFO("%s: host bank hook: %s%s\n", __func__, g_bank_mb != nullptr ?
-            "asynchronous (GPU-side wait on a mapped mailbox, CUDA graphs stay on)" : "synchronous (mailbox allocation failed)",
+#if defined(GGML_USE_HIP)
+        const char * async_desc = "asynchronous (GPU-side wait on a mapped mailbox, HIP graphs off for hook nodes)";
+#else
+        const char * async_desc = "asynchronous (GPU-side wait on a mapped mailbox, CUDA graphs stay on)";
+#endif
+        GGML_LOG_INFO("%s: host bank hook: %s%s\n", __func__, g_bank_mb != nullptr ? async_desc :
+            (!swv_ok ? "synchronous (device lacks stream wait-value support)" : "synchronous (mailbox allocation failed)"),
             g_bank_device_live > 0 && ggml_cuda_host_bank_launcher_wait() ? "; device bank: eager launches wait for each lookup's answer" : "");
     }
 #endif
@@ -3039,8 +3070,12 @@ static void ggml_cuda_op_profile_flush(ggml_backend_cuda_context & ctx) {
     g_op_prof_graphs = 0;
 }
 
+static bool ggml_backend_cuda_host_bank_available() {
+    return ggml_cuda_info().device_count > 0 && ggml_cuda_info().devices[0].host_bank;
+}
+
 static ggml_backend_buffer_t ggml_backend_cuda_host_bank_buffer_impl(void * ptr, size_t size, bool prefill_alias) {
-    if (!ggml_cuda_info().devices[0].host_bank) {
+    if (!ggml_backend_cuda_host_bank_available()) {
         if (prefill_alias) { GGML_ABORT("prefill bank: memfd alias registration unavailable: host bank unsupported"); }
         return nullptr;
     }
@@ -3074,10 +3109,14 @@ static ggml_backend_buffer_t ggml_backend_cuda_prefill_bank_buffer_from_ptr(void
 // treat it exactly as the registered bank; only the address the kernels read from changes.
 ggml_backend_buffer_t ggml_backend_cuda_device_bank_buffer_alloc(size_t size) {
 #ifndef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
-    GGML_LOG_ERROR("%s: the device bank needs the CUDA driver API (stream memory operations)\n", __func__);
+    GGML_LOG_ERROR("%s: the device bank needs stream memory operations (CUDA driver API or HIP stream wait/write)\n", __func__);
     GGML_UNUSED(size);
     return nullptr;
 #else
+    if (ggml_cuda_info().device_count == 0 || !ggml_cuda_info().devices[0].stream_wait_value) {
+        GGML_LOG_ERROR("%s: the device bank needs stream memory operations (unsupported on device 0)\n", __func__);
+        return nullptr;
+    }
     ggml_cuda_set_device(0);
     void * p = nullptr;
     cudaError_t err = cudaMalloc(&p, size);
@@ -3117,8 +3156,12 @@ static ggml_cuda_bank_copy_state & ggml_cuda_bank_copy() {
     std::call_once(once, [] {
         ggml_cuda_set_device(0);
         void * p = nullptr;
+        unsigned int alloc_flags = cudaHostAllocMapped | cudaHostAllocPortable;
+#if defined(GGML_USE_HIP)
+        alloc_flags |= hipHostMallocCoherent;
+#endif
         if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) == cudaSuccess &&
-            cudaHostAlloc(&p, 4096, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+            cudaHostAlloc(&p, 4096, alloc_flags) == cudaSuccess) {
             void * d = nullptr;
             memset(p, 0, 4096);
             if (cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess) {
@@ -4727,7 +4770,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                 }
             }
         }
-        if ((ggml_cuda_host_bank_hook_node(node) && !ggml_cuda_host_bank_async_enabled()) || ggml_cuda_op_profile_every() > 0) {
+        // On HIP (ROCm 7.1), capturing hipStreamWaitValue32/hipStreamWriteValue32 into a HIP graph hangs on replay;
+        // keep graphs off for graphs containing host-bank hook nodes on HIP (eager async mailbox still runs).
+#if defined(GGML_USE_HIP)
+        const bool host_bank_blocks_graph = ggml_cuda_host_bank_hook_node(node);
+#else
+        const bool host_bank_blocks_graph = ggml_cuda_host_bank_hook_node(node) && !ggml_cuda_host_bank_async_enabled();
+#endif
+        if (host_bank_blocks_graph || ggml_cuda_op_profile_every() > 0) {
             // the MoE cache fills its bank on the host right before the lookup, which cannot be captured
             // (and the op profiler times nodes with events between them)
             use_cuda_graph = false;
@@ -6731,6 +6781,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_q8_reuse_stats") == 0) {
         return (void *)ggml_backend_cuda_q8_reuse_stats;
+    }
+    if (strcmp(name, "ggml_backend_cuda_host_bank_available") == 0) {
+        return (void *)ggml_backend_cuda_host_bank_available;
     }
     if (strcmp(name, "ggml_backend_cuda_set_host_bank_hook") == 0) {
         return (void *)ggml_backend_cuda_set_host_bank_hook;
