@@ -48,7 +48,7 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 
 ## Expert store backend support
 
-The expert store (`LLAMA_EXPERT_STORE`) registers its host-RAM cache bank and lookup hooks with the GPU backend on **CUDA** and **HIP (ROCm)** devices that support coherent host-bank access (integrated GPUs such as GB10 and Ryzen AI Max / Strix Halo, or host-page-table-coherent discrete GPUs such as Grace Hopper). On HIP, asynchronous GPU-side mailbox waits (`hipStreamWaitValue32`) are enabled automatically when the device reports stream wait-value support, otherwise the synchronous host-bank hook is used.
+The expert store (`LLAMA_EXPERT_STORE`) registers its host-RAM cache bank and lookup hooks with the GPU backend on **CUDA** and **HIP (ROCm)** devices that support coherent host-bank access (integrated GPUs such as GB10 and Ryzen AI Max / Strix Halo, or discrete GPUs with host-page-table coherence). On HIP, asynchronous GPU-side mailbox waits (`hipStreamWaitValue32`) are enabled automatically when the device reports stream wait-value support, otherwise the synchronous host-bank hook is used.
 
 On any other backend (Vulkan, Metal, SYCL, CPU-only) or on a CUDA/HIP device without coherent host-bank support, the expert store logs one runtime warning naming the active backend and what is missing, disables the GPU-only host-bank options (`PREFILL_BANK`, `BYTE_STRIDE`, `SPLIT`, `DEVICE_BANK`), and falls back to the CPU expert bank. Set `LLAMA_EXPERT_STORE_STRICT_BACKEND=1` to turn that fallback into a hard error instead. Set `LLAMA_EXPERT_STORE_GPU=0` to request the CPU expert bank explicitly without a warning.
 
