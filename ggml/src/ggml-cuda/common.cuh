@@ -1438,6 +1438,7 @@ struct ggml_cuda_device_info {
         enum ggml_backend_dev_type type;        // GPU or IGPU, from cudaDeviceProp::integrated
         bool    zero_copy_host;                 // kernels may read memory-mapped host weights in place (GGML_CUDA_HOST_ZERO_COPY)
         bool    host_bank;                      // kernels may read registered host memory in place (integrated device, host pointers usable)
+        bool    stream_wait_value;              // stream memory ops (cuStreamWaitValue32 / hipStreamWaitValue32) available for async host-bank hook
         bool    vmm;                            // virtual memory support
         size_t  vmm_granularity;                // granularity of virtual memory
         size_t  total_vram;

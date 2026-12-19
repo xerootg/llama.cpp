@@ -273,9 +273,18 @@ static run_result run(llama_model * model, size_t n_slots) {
     return r;
 }
 
+static ggml_backend_reg_t gpu_host_bank_reg() {
+    for (const char * name : { "CUDA", "ROCm" }) {
+        if (ggml_backend_reg_t reg = ggml_backend_reg_by_name(name)) {
+            return reg;
+        }
+    }
+    return nullptr;
+}
+
 static bool cuda_prefill_bank_available() {
 #if defined(__linux__)
-    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    ggml_backend_reg_t reg = gpu_host_bank_reg();
     if (reg == nullptr) {
         return false;
     }
@@ -318,7 +327,7 @@ int main(int argc, char ** argv) {
     // split, the hook never sees the ids ("the expert store cannot fill them") and the bank stays empty, so there is
     // nothing to compare without a GPU; the plain MoE cache (no store) needs a GPU as well.
     if (!cuda_prefill_bank_available()) {
-        printf("test-moe-bank-invariant: no CUDA device that registers host banks, skipping (the expert store needs a GPU split)\n");
+        printf("test-moe-bank-invariant: no CUDA/ROCm device that registers host banks, skipping (the expert store needs a GPU split)\n");
         return 0;
     }
 
@@ -353,9 +362,11 @@ int main(int argc, char ** argv) {
 
     const char * sk = getenv("GGML_CUDA_MMQ_STREAM_K_BLOCKS");
     const char * sl = getenv("GGML_CUDA_MMQ_SLOTMAP_LOGICAL");
-    printf("test-moe-bank-invariant: CUDA, batch-invariant, prefill bank, %u experts (%u used), %s experts, record %zu bytes, "
+    ggml_backend_reg_t reg = gpu_host_bank_reg();
+    const char * backend_name = reg != nullptr ? ggml_backend_reg_name(reg) : "GPU";
+    printf("test-moe-bank-invariant: %s, batch-invariant, prefill bank, %u experts (%u used), %s experts, record %zu bytes, "
         "stream-k blocks %s, slot map logical %s\n",
-        N_EXPERT, N_USED, ggml_type_name(EXP_TYPE), record_bytes(), sk != nullptr ? sk : "-", sl != nullptr && strcmp(sl, "0") == 0 ? "off" : "on");
+        backend_name, N_EXPERT, N_USED, ggml_type_name(EXP_TYPE), record_bytes(), sk != nullptr ? sk : "-", sl != nullptr && strcmp(sl, "0") == 0 ? "off" : "on");
 
     const size_t slots[] = { 64, 28, 12 };
     std::vector<run_result> res;
