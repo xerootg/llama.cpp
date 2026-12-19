@@ -3585,13 +3585,17 @@ struct llama_moe_cache::impl {
                     dev_bank_alloc  = (ggml_backend_buffer_t (*)(size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_device_bank_buffer_alloc");
                     dev_bank_upload = (bool (*)(void *, const void *, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_upload");
                     dev_bank_memset = (bool (*)(void *, int, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_bank_memset");
-                    if (dev_bank_alloc == nullptr || dev_bank_upload == nullptr || dev_bank_memset == nullptr) {
+                    auto * dev_bank_avail = (bool (*)()) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_device_bank_available");
+                    const bool has_dev_hooks = dev_bank_alloc != nullptr && dev_bank_upload != nullptr && dev_bank_memset != nullptr;
+                    const bool dev_avail = has_dev_hooks && (dev_bank_avail == nullptr || dev_bank_avail());
+                    if (!dev_avail) {
+                        const char * why = !has_dev_hooks ? "missing device-bank hooks" : "device lacks stream wait-value support";
                         if (strict_backend) {
-                            throw std::runtime_error("expert store: LLAMA_EXPERT_STORE_DEVICE_BANK needs the CUDA/HIP backend's device bank (LLAMA_EXPERT_STORE_STRICT_BACKEND=1)");
+                            throw std::runtime_error(std::string("expert store: LLAMA_EXPERT_STORE_DEVICE_BANK unavailable (") + why + "; LLAMA_EXPERT_STORE_STRICT_BACKEND=1)");
                         }
                         const char * bname = ggml_backend_reg_name(gpu_reg);
-                        LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_DEVICE_BANK=1 unavailable on backend '%s' (missing device-bank hooks); using host expert bank (set LLAMA_EXPERT_STORE_STRICT_BACKEND=1 to make this a hard error)\n",
-                            __func__, bname != nullptr ? bname : "unknown");
+                        LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_DEVICE_BANK=1 unavailable on backend '%s' (%s); using host expert bank (set LLAMA_EXPERT_STORE_STRICT_BACKEND=1 to make this a hard error)\n",
+                            __func__, bname != nullptr ? bname : "unknown", why);
                     } else {
                         device_bank = true;
                         ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(ggml_backend_reg_dev_get(gpu_reg, 0));
@@ -3964,7 +3968,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        if (has_remote_config) {
+        if (has_remote_config && gpu_host_bank_ok) {
             // the remote boxes compute gate/up/down SwiGLU experts from their own records
             for (const group & g : groups) {
                 if (g.ref.size() != 3) {
@@ -7154,7 +7158,7 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_ERROR("%s: expert store: failed to allocate %zu MiB of staging: %s\n", __func__, staging_size/1024/1024, err.c_str());
             return false;
         }
-        if (gpu_reg != nullptr) {
+        if (gpu_host_bank_ok && gpu_reg != nullptr) {
             // registered the same way as the cache regions (upstream's ggml_backend_register_host_buffer is gated
             // on GGML_CUDA_REGISTER_HOST and registers read-only, which the GB10 refused for this region)
             auto * bank_from_ptr = (ggml_backend_buffer_t (*)(void *, size_t)) ggml_backend_reg_get_proc_address(gpu_reg, "ggml_backend_cuda_host_bank_buffer_from_ptr");

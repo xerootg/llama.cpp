@@ -3101,6 +3101,14 @@ static ggml_backend_buffer_t ggml_backend_cuda_prefill_bank_buffer_from_ptr(void
     return ggml_backend_cuda_host_bank_buffer_impl(ptr, size, true);
 }
 
+static bool ggml_backend_cuda_device_bank_available() {
+#ifndef GGML_CUDA_HOST_BANK_ASYNC_SUPPORTED
+    return false;
+#else
+    return ggml_cuda_info().device_count > 0 && ggml_cuda_info().devices[0].stream_wait_value;
+#endif
+}
+
 // kimi-k3-spark patch 0078: the expert bank in device memory. On the GB10 the host bank (anonymous memory registered
 // with cudaHostRegister, read through the host page tables) streams at ~165 GB/s where the same kernel reads a
 // cudaMalloc allocation at ~227 GB/s (tools: mmvq-bench2, 2026-11-27). The CPU cannot write device memory, so the
@@ -6784,6 +6792,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_host_bank_available") == 0) {
         return (void *)ggml_backend_cuda_host_bank_available;
+    }
+    if (strcmp(name, "ggml_backend_cuda_device_bank_available") == 0) {
+        return (void *)ggml_backend_cuda_device_bank_available;
     }
     if (strcmp(name, "ggml_backend_cuda_set_host_bank_hook") == 0) {
         return (void *)ggml_backend_cuda_set_host_bank_hook;

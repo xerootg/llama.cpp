@@ -192,6 +192,7 @@ int main() {
     setenv("LLAMA_EXPERT_STORE_SPLIT", "1", 1);
     setenv("LLAMA_EXPERT_STORE_SELF_PREFETCH", "1", 1);
     setenv("LLAMA_EXPERT_STORE_DEVICE_BANK", "1", 1);
+    setenv("LLAMA_EXPERT_STORE_REMOTE_CONFIG", "/nonexistent/remote.conf", 1);
     unsetenv("LLAMA_EXPERT_STORE_GPU");
     unsetenv("LLAMA_EXPERT_STORE_STRICT_BACKEND");
 
@@ -245,7 +246,8 @@ int main() {
         std::string log;
         { std::lock_guard<std::mutex> lock(g_log_m); log = g_log; }
         if (count_substr(log, "falling back to CPU expert bank") != 0 ||
-            count_substr(log, "needs the slot maps on the GPU") != 0) {
+            count_substr(log, "needs the slot maps on the GPU") != 0 ||
+            count_substr(log, "remote config:") != 0) {
             fprintf(stderr, "FAIL explicit GPU=0 check (unexpected warning):\n%s\n", log.c_str());
             std::filesystem::remove_all(dir);
             return 1;
