@@ -2746,12 +2746,12 @@ void ggml_backend_cuda_set_host_bank_hook(ggml_backend_cuda_host_bank_hook_t fn,
             g_bank_poller_stop = false;
             g_bank_poller = std::thread(ggml_cuda_bank_poller_main);
         }
-        GGML_LOG_INFO("%s: host bank hook: %s%s\n", __func__, g_bank_mb != nullptr ?
 #if defined(GGML_USE_HIP)
-            "asynchronous (GPU-side wait on a mapped mailbox, HIP graphs off for hook nodes)" :
+        const char * async_desc = "asynchronous (GPU-side wait on a mapped mailbox, HIP graphs off for hook nodes)";
 #else
-            "asynchronous (GPU-side wait on a mapped mailbox, CUDA graphs stay on)" :
+        const char * async_desc = "asynchronous (GPU-side wait on a mapped mailbox, CUDA graphs stay on)";
 #endif
+        GGML_LOG_INFO("%s: host bank hook: %s%s\n", __func__, g_bank_mb != nullptr ? async_desc :
             (!swv_ok ? "synchronous (device lacks stream wait-value support)" : "synchronous (mailbox allocation failed)"),
             g_bank_device_live > 0 && ggml_cuda_host_bank_launcher_wait() ? "; device bank: eager launches wait for each lookup's answer" : "");
     }
