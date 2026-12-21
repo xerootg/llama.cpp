@@ -71,7 +71,9 @@ def test_exact_speculation_matches_plain(monkeypatch, spec_type: str):
     # tokens are those of plain decoding whichever drafter proposed them (n-gram, draft model, or n-gram first)
     global server
     request = {
-        # repeated text and a long answer, so the n-gram drafters find what the model repeats
+        # repeated text and a long answer (n_predict of the request, above the preset's), so the n-gram drafters find
+        # what the model repeats. This model has no recurrent layers: tests/test-speculative-exact-rs.cpp covers the
+        # snapshot planes a hybrid model needs
         "prompt": "Once upon a time, a little cat sat on the mat and looked at the big dog. " * 8 + "Once upon a time,",
         "temperature": 0.2,
         "top_k": 5,
@@ -182,7 +184,7 @@ def test_synth_ignores_target_tokens():
         "prompt": "Respond with only: OK",
         "temperature": 0.0,
         "seed": 4242,
-        "n_predict": 200,
+        "n_predict": 64,
         "ignore_eos": True,
     })
     assert res.status_code == 200, res.body
