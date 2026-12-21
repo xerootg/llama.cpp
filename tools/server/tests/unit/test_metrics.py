@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from utils import *
 
@@ -229,8 +231,6 @@ def test_metrics_embedding_prompt_is_counted():
 
 def parse_decode_cells(text: str) -> dict:
     """the decode window gauges as {(ctx, decoders, prefill): (tokens, seconds)}"""
-    import re
-
     cells = {}
     for line in text.splitlines():
         m = re.match(r'llamacpp:decode_window_(tokens|seconds)\{ctx="([^"]+)",decoders="([^"]+)",prefill="([^"]+)"\} (.+)$', line)
@@ -270,18 +270,21 @@ def test_metrics_decode_window_cells():
 def test_metrics_decode_window_two_decoders():
     global server
     server.start()
-    from concurrent.futures import ThreadPoolExecutor
 
     def ask(prompt, n_predict):
         return server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": n_predict})
 
-    # two conversations at once, one after a prompt longer than a batch (32 tokens)
-    long_prompt = " ".join(["the story goes on"] * 24)
+    # two conversations at once, one after a prompt longer than a batch (32 tokens). A slot holds 256
+    # tokens here (n_ctx 512 over two slots): the prompt and its answer have to fit.
+    long_prompt = " ".join(["the story goes on"] * 12)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(ask, long_prompt, 64)
         second = pool.submit(ask, "I believe", 64)
         assert first.result().status_code == 200
         assert second.result().status_code == 200
+        # both answers ran to n_predict: the context limit did not cut them
+        assert first.result().body["truncated"] is False
+        assert second.result().body["truncated"] is False
 
     cells = parse_decode_cells(fetch_metrics(server))
     assert any(decoders == "2" for (_, decoders, _) in cells), cells

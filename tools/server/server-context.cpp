@@ -6398,6 +6398,9 @@ private:
             if (n_dec > 0) {
                 const int d = std::min(n_dec, server_metrics::n_dec_buckets) - 1;
                 for (int b = 0; b < server_metrics::n_ctx_buckets; ++b) {
+                    if (n_ctx[b] == 0) {
+                        continue; // the step's time belongs to the cells that have a decoder
+                    }
                     metrics.decode_cells[b][d][overlap].tokens += n_ctx[b];
                     metrics.decode_cells[b][d][overlap].time  += t_step_us;
                 }
