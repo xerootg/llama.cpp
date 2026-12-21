@@ -108,7 +108,9 @@ public:
     // split_late_rows() entries.
     // Remote experts (LLAMA_EXPERT_STORE_REMOTE_CONFIG, layers with experts in the remote set only, else nullptr): kind 6 the
     // map of the "moe_rpost-<il>" post, 7 the layer's expert input (F32 [n_in]) the graph copies there before the
-    // post, 8 the remote rows (F32 [n_out, n_remote_rows]), 9 their merge positions (I32 [1, n_expert], by position)
+    // post, 8 the remote rows (F32 [n_out, n_remote_rows]), 9 their merge positions (I32 [1, n_expert], by position).
+    // An N-token decode (LLAMA_EXPERT_STORE_SPLIT_COLS=1 and LLAMA_EXPERT_STORE_REMOTE_COLS=1) has no kind 6, and its
+    // own 7 (the inputs of the N tokens, F32 [8*n_in]), 8 and 9: the batched remote tier.
     ggml_tensor * get_split_map(int32_t il, int64_t n_tokens, int kind) const;
     int split_late_rows() const;
     // remote experts: true (the default) when the early lookup itself sends the remote requests, so the graph copies
