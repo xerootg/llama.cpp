@@ -6078,9 +6078,10 @@ private:
                 std::vector<llama_token> accepted;
                 if (server_spec_exact()) {
                     // patch 0070: one sample and one accept per emitted token, as without drafts
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    // the batch indices were moved out of the slot above (spec_i_batch is local here)
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                     for (size_t i = 0; i < accepted.size(); ++i) {
-                        server_spec_trace(slot.id, slot.stats.n_gen + (int64_t) i, accepted[i], slot.ctx_tgt, slot.spec_i_batch[i]);
+                        server_spec_trace(slot.id, slot.stats.n_gen + (int64_t) i, accepted[i], slot.ctx_tgt, spec_i_batch[i]);
                     }
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
