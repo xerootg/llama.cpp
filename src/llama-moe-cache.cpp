@@ -3074,6 +3074,28 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // release HBM-tier slots so that `bytes` of device memory can be taken without going under the HBM reserve
+    size_t make_room_device(size_t bytes) {
+        if (!valve_thread.joinable()) {
+            return 0;
+        }
+        const int hn = hbm_node();
+        if (hn < 0) {
+            return 0;
+        }
+        const size_t hbm = node_free(hn);
+        if (hbm == SIZE_MAX) {
+            return 0;
+        }
+        const size_t want = valve_hbm_reserve + valve_hbm_reserve/4 + bytes;
+        if (hbm >= want) {
+            return 0;
+        }
+        const size_t before = valve_released_bytes_hbm;
+        valve_release(true, want - hbm, hbm, "compute buffer");
+        return valve_released_bytes_hbm - before;
+    }
+
     // patch 0060: host bytes valve_release() could still free, down to the valve floor (protected and busy slots are
     // counted too, so this is an upper bound; the burst check keeps a margin)
     size_t releasable_host() {
@@ -7906,6 +7928,12 @@ void llama_moe_cache_make_room(size_t bytes) {
     if (owner != nullptr) {
         owner->make_room(bytes);
     }
+}
+
+size_t llama_moe_cache_make_room_device(size_t bytes) {
+    std::lock_guard<std::mutex> lock(moe_cache_elastic_mutex);
+    llama_moe_cache::impl * owner = moe_cache_elastic_owner.load();
+    return owner != nullptr ? owner->make_room_device(bytes) : 0;
 }
 
 size_t llama_moe_cache_releasable() {
