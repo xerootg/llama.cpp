@@ -225,3 +225,43 @@ def test_metrics_embedding_prompt_is_counted():
     assert metrics["llamacpp:prompt_tokens_total"][1] > 0
     assert metrics["llamacpp:n_decode_total"][1] > 0
     assert metrics["llamacpp:tokens_predicted_total"][1] == 0
+
+
+def parse_decode_cells(text: str) -> dict:
+    """the decode window gauges as {(ctx, decoders, prefill): (tokens, seconds)}"""
+    import re
+
+    cells = {}
+    for line in text.splitlines():
+        m = re.match(r'llamacpp:decode_window_(tokens|seconds)\{ctx="([^"]+)",decoders="([^"]+)",prefill="([^"]+)"\} (.+)$', line)
+        if m is None:
+            continue
+        kind, ctx, decoders, prefill, value = m.groups()
+        tokens, seconds = cells.setdefault((ctx, decoders, prefill), [None, None])
+        if kind == "tokens":
+            tokens = int(float(value))
+        else:
+            seconds = float(value)
+        cells[(ctx, decoders, prefill)] = [tokens, seconds]
+    return {k: tuple(v) for k, v in cells.items()}
+
+
+def test_metrics_decode_window_cells():
+    global server
+    server.start()
+
+    # nothing decoded yet: no cell
+    assert parse_decode_cells(fetch_metrics(server)) == {}
+
+    server.make_request("POST", "/completion", data={"prompt": "I believe", "n_predict": 8})
+    cells = parse_decode_cells(fetch_metrics(server))
+    assert len(cells) == 1, cells
+    (ctx, decoders, prefill), (tokens, seconds) = next(iter(cells.items()))
+    # a short prompt, one decoder, nothing being read next to it
+    assert (ctx, decoders, prefill) == ("<16k", "1", "0")
+    # the steps after the first token: one token each
+    assert tokens == 7, cells
+    assert seconds > 0.0
+
+    # the window is reset by the scrape: no traffic, no cell
+    assert parse_decode_cells(fetch_metrics(server)) == {}
