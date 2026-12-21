@@ -1310,8 +1310,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:n_tokens_max` | Counter | High watermark of the context size observed. |
 | `llamacpp:n_decode_total` | Counter | Total Number of llama_decode() calls. |
 | `llamacpp:n_busy_slots_per_decode` | Gauge | Average number of busy slots per llama_decode() call. |
-| `llamacpp:decode_window_tokens` | Gauge | Tokens decoded in the last scrape window, by `ctx` (context bucket of the decoders), `decoders` (sequences in the step) and `prefill` (a prompt was read meanwhile). Only the cells that ran are present. |
-| `llamacpp:decode_window_seconds` | Gauge | Time of those decode steps, same labels. Tokens / seconds is one decoder's speed in a cell. |
+| `llamacpp:decode_window_steps` | Gauge | Decode steps of the last scrape window, by `ctx` (context bucket of the decoders), `decoders` (sequences in the step) and `prefill` (a prompt was read meanwhile): one step per decoder. Only the cells that ran are present. |
+| `llamacpp:decode_window_seconds` | Gauge | Time of those decode steps, same labels. Steps / seconds is one decoder's speed in a cell without speculation (a step then emits several tokens). |
 | `llamacpp:spec_decode_num_draft_tokens_total` | Counter | Total draft tokens generated (0 when spec-decode is off). |
 | `llamacpp:spec_decode_num_accepted_tokens_total` | Counter | Total draft tokens accepted by the target model (0 when spec-decode is off). |
 | `llamacpp:spec_decode_num_drafts_total` | Counter | Total speculative decoding verification steps (0 when spec-decode is off). |

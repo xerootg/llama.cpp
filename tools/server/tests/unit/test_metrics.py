@@ -230,15 +230,15 @@ def test_metrics_embedding_prompt_is_counted():
 
 
 def parse_decode_cells(text: str) -> dict:
-    """the decode window gauges as {(ctx, decoders, prefill): (tokens, seconds)}"""
+    """the decode window gauges as {(ctx, decoders, prefill): (steps, seconds)}"""
     cells = {}
     for line in text.splitlines():
-        m = re.match(r'llamacpp:decode_window_(tokens|seconds)\{ctx="([^"]+)",decoders="([^"]+)",prefill="([^"]+)"\} (.+)$', line)
+        m = re.match(r'llamacpp:decode_window_(steps|seconds)\{ctx="([^"]+)",decoders="([^"]+)",prefill="([^"]+)"\} (.+)$', line)
         if m is None:
             continue
         kind, ctx, decoders, prefill, value = m.groups()
         tokens, seconds = cells.setdefault((ctx, decoders, prefill), [None, None])
-        if kind == "tokens":
+        if kind == "steps":
             tokens = int(float(value))
         else:
             seconds = float(value)
@@ -259,7 +259,7 @@ def test_metrics_decode_window_cells():
     (ctx, decoders, prefill), (tokens, seconds) = next(iter(cells.items()))
     # a short prompt, one decoder, nothing being read next to it
     assert (ctx, decoders, prefill) == ("<16k", "1", "0")
-    # the steps after the first token: one token each
+    # the steps after the first token: one per token here (no speculation)
     assert tokens == 7, cells
     assert seconds > 0.0
 
@@ -282,9 +282,9 @@ def test_metrics_decode_window_two_decoders():
         second = pool.submit(ask, "I believe", 64)
         assert first.result().status_code == 200
         assert second.result().status_code == 200
-        # both answers ran to n_predict: the context limit did not cut them
-        assert first.result().body["truncated"] is False
-        assert second.result().body["truncated"] is False
+        # both answers ran to n_predict: the context limit cut neither
+        assert first.result().body["timings"]["predicted_n"] == 64
+        assert second.result().body["timings"]["predicted_n"] == 64
 
     cells = parse_decode_cells(fetch_metrics(server))
     assert any(decoders == "2" for (_, decoders, _) in cells), cells

@@ -6401,7 +6401,7 @@ private:
                     if (n_ctx[b] == 0) {
                         continue; // the step's time belongs to the cells that have a decoder
                     }
-                    metrics.decode_cells[b][d][overlap].tokens += n_ctx[b];
+                    metrics.decode_cells[b][d][overlap].steps += n_ctx[b];
                     metrics.decode_cells[b][d][overlap].time  += t_step_us;
                 }
             }
