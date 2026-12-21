@@ -69,6 +69,8 @@ def test_with_and_without_draft():
 def test_exact_speculation_matches_plain(monkeypatch, spec_type: str):
     # LLAMA_SPEC_EXACT=1: the draft is verified with the slot's own sampler, one sample per emitted token, so the
     # tokens are those of plain decoding whichever drafter proposed them (n-gram, draft model, or n-gram first)
+    # Here that also rests on the CPU arithmetic not depending on the batch size, as in test_with_and_without_draft:
+    # the per-token exact-verify graph exists for glm5-next only, and this model is a llama-arch MoE
     global server
     request = {
         # repeated text and a long answer (n_predict of the request, above the preset's), so the n-gram drafters find
