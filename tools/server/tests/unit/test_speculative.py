@@ -65,6 +65,48 @@ def test_with_and_without_draft():
     assert res.body["tokens"] == tokens_no_draft
 
 
+@pytest.mark.parametrize("spec_type", ["draft-simple", "ngram-mod", "ngram-cache", "ngram-mod,draft-simple"])
+def test_exact_speculation_matches_plain(monkeypatch, spec_type: str):
+    # LLAMA_SPEC_EXACT=1: the draft is verified with the slot's own sampler, one sample per emitted token, so the
+    # tokens are those of plain decoding whichever drafter proposed them (n-gram, draft model, or n-gram first)
+    # Here that also rests on the CPU arithmetic not depending on the batch size, as in test_with_and_without_draft:
+    # the per-token exact-verify graph exists for glm5-next only, and this model is a llama-arch MoE
+    global server
+    request = {
+        # repeated text and a long answer (n_predict of the request, above the preset's), so the n-gram drafters find
+        # what the model repeats. This model has no recurrent layers: tests/test-speculative-exact-rs.cpp covers the
+        # snapshot planes a hybrid model needs
+        "prompt": "Once upon a time, a little cat sat on the mat and looked at the big dog. " * 8 + "Once upon a time,",
+        "temperature": 0.2,
+        "top_k": 5,
+        "seed": 4242,
+        "n_predict": 200,
+        "return_tokens": True,
+    }
+
+    server.model_draft = None
+    server.spec_type = None
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    tokens_plain = res.body["tokens"]
+    server.stop()
+
+    monkeypatch.setenv("LLAMA_SPEC_EXACT", "1")
+    monkeypatch.setenv("LLAMA_PREFILL_ISOLATE", "1")
+    monkeypatch.setenv("LLAMA_RS_KEEP_TAIL", "0")
+    monkeypatch.setenv("LLAMA_SPEC_EXACT_COLS", "8")  # up to 7 draft tokens per step, above the draft n_min of 4
+    create_server()
+    if "draft-simple" not in spec_type:
+        server.model_draft = None
+    server.spec_type = spec_type
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+    assert res.body["tokens"] == tokens_plain
+
+
 def test_different_draft_min_draft_max():
     global server
     test_values = [

@@ -1453,6 +1453,13 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (server_spec_exact()) {
+            // exact speculation rolls back with the recurrent snapshots only: give the target one plane per draft
+            // token a step can verify, for n-gram drafters as well (upstream gives those none, and a hybrid model then
+            // falls back to checkpoints, which the exact verification refuses)
+            params_base.speculative.n_rs_seq_override =
+                common_speculative_exact_n_rs_seq(params_base.speculative, server_spec_exact_cols());
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -6071,9 +6078,10 @@ private:
                 std::vector<llama_token> accepted;
                 if (server_spec_exact()) {
                     // patch 0070: one sample and one accept per emitted token, as without drafts
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    // the batch indices were moved out of the slot above (spec_i_batch is local here)
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                     for (size_t i = 0; i < accepted.size(); ++i) {
-                        server_spec_trace(slot.id, slot.stats.n_gen + (int64_t) i, accepted[i], slot.ctx_tgt, slot.spec_i_batch[i]);
+                        server_spec_trace(slot.id, slot.stats.n_gen + (int64_t) i, accepted[i], slot.ctx_tgt, spec_i_batch[i]);
                     }
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first

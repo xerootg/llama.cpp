@@ -3117,6 +3117,11 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
     return n_max;
 }
 
+int32_t common_speculative_exact_n_rs_seq(const common_params_speculative & spec, int32_t n_cols) {
+    // exact speculation rolls a rejected draft back with the recurrent snapshots only, whichever type drafted it
+    return std::max(0, std::min(common_speculative_n_max(&spec), n_cols - 1));
+}
+
 int32_t common_speculative_n_max(const common_speculative * spec) {
     int32_t n_max = 0;
 
