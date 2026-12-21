@@ -595,9 +595,12 @@ struct server_metrics {
     }
 
     // The decode steps of the window between two scrapes, by the context the decoders hold, how many decoded in
-    // the step, and whether a prompt was being read elsewhere meanwhile. Each decoder of a step adds one token
-    // and the step's time to the cell of its context, so tokens / time is one decoder's speed in that cell.
-    // A gauge pair per cell (decode_window_tokens, decode_window_seconds) is rendered for the cells that ran.
+    // the step, and whether a prompt was being read meanwhile. Every decoder of a step adds one token to the cell
+    // of its context, and the step's time is added once to each cell that has a decoder (so tokens / time is
+    // one decoder's speed in a cell; the time is not to be summed over contexts). A gauge pair per cell
+    // (decode_window_tokens, decode_window_seconds) is rendered for the cells that ran. Filled on the server's
+    // main thread after each decode and reset when /metrics is rendered: the metrics task runs on the queue's
+    // worker thread while a decode yields, and a yield never overlaps the code that fills these.
     static constexpr int n_ctx_buckets = 7;    // under 16k, to 64k, 128k, 224k, 320k, 480k, and more
     static constexpr int n_dec_buckets = 5;    // 1, 2, 3, 4, and 5 or more decoders in the step
     struct cell {
@@ -619,7 +622,7 @@ struct server_metrics {
     }
 
     static const char * ctx_bucket_label(int b) {
-        static const char * labels[n_ctx_buckets] = { "<16k", "16k-64k", "64k-128k", "128k-224k", "224k-320k", "320k-480k", ">480k" };
+        static const char * labels[n_ctx_buckets] = { "<16k", "16k-64k", "64k-128k", "128k-224k", "224k-320k", "320k-480k", "480k+" };
         return labels[b];
     }
 

@@ -6387,11 +6387,13 @@ private:
                 counted[t.id_slot] = true;
                 n_dec++;
                 const auto & slot = slots[t.id_slot];
-                n_ctx[server_metrics::ctx_bucket(slot.prompt.n_tokens() + slot.stats.n_gen)]++;
+                // prompt.tokens holds the generated tokens too: every sampled one is appended to it
+                n_ctx[server_metrics::ctx_bucket(slot.prompt.n_tokens())]++;
             }
-            // a prompt read in pieces between the decode steps: its slot is processing a prompt while the others decode
-            const bool overlap = std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
-                return !counted[&slot - &slots[0]] && slot.state == SLOT_STATE_PROCESSING_PROMPT;
+            // A prompt was being read in this step or between its pieces: its tokens are in the batch, or
+            // its slot is still on a prompt (a prompt read in pieces stays pending after its last piece).
+            const bool overlap = n_prompt_tokens > 0 || std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
+                return !counted[&slot - &slots[0]] && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.pp_pending);
             });
             if (n_dec > 0) {
                 const int d = std::min(n_dec, server_metrics::n_dec_buckets) - 1;

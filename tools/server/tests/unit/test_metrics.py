@@ -265,3 +265,26 @@ def test_metrics_decode_window_cells():
 
     # the window is reset by the scrape: no traffic, no cell
     assert parse_decode_cells(fetch_metrics(server)) == {}
+
+
+def test_metrics_decode_window_two_decoders():
+    global server
+    server.start()
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(prompt, n_predict):
+        return server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": n_predict})
+
+    # two conversations at once, one after a prompt longer than a batch (32 tokens)
+    long_prompt = " ".join(["the story goes on"] * 24)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ask, long_prompt, 64)
+        second = pool.submit(ask, "I believe", 64)
+        assert first.result().status_code == 200
+        assert second.result().status_code == 200
+
+    cells = parse_decode_cells(fetch_metrics(server))
+    assert any(decoders == "2" for (_, decoders, _) in cells), cells
+    for (ctx, _, _), (tokens, seconds) in cells.items():
+        assert ctx == "<16k", cells
+        assert tokens >= 1 and seconds > 0.0, cells
