@@ -26,6 +26,10 @@ std::string common_speculative_type_to_str(enum common_speculative_type type);
 // return the max number of draft tokens based on the speculative parameters
 int32_t common_speculative_n_max(const common_params_speculative * spec);
 
+// recurrent snapshot planes a target context needs for exact speculation: one per draft token a step of n_cols columns
+// can verify (n_cols - 1), and no more than the longest draft of the configured types, n-gram drafters included
+int32_t common_speculative_exact_n_rs_seq(const common_params_speculative & spec, int32_t n_cols);
+
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 

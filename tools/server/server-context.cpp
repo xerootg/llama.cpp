@@ -1453,6 +1453,13 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (server_spec_exact()) {
+            // exact speculation rolls back with the recurrent snapshots only: give the target one plane per draft
+            // token a step can verify, for n-gram drafters as well (upstream gives those none, and a hybrid model then
+            // falls back to checkpoints, which the exact verification refuses)
+            params_base.speculative.n_rs_seq_override =
+                common_speculative_exact_n_rs_seq(params_base.speculative, server_spec_exact_cols());
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;

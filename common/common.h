@@ -420,7 +420,15 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // recurrent snapshot planes of the target context; -1 = derived from the draft types below. Exact speculation
+    // (tools/server, LLAMA_SPEC_EXACT=1) sets it, see common_speculative_exact_n_rs_seq
+    int32_t n_rs_seq_override = -1;
+
     uint32_t need_n_rs_seq() const {
+        if (n_rs_seq_override >= 0) {
+            return (uint32_t) n_rs_seq_override;
+        }
+
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
