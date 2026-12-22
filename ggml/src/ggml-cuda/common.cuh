@@ -1541,6 +1541,10 @@ struct ggml_cuda_graph_key {
     bool operator==(const ggml_cuda_graph_key & other) const {
         return first_node == other.first_node && n_nodes == other.n_nodes;
     }
+
+    bool operator!=(const ggml_cuda_graph_key & other) const {
+        return !(*this == other);
+    }
 };
 
 struct ggml_cuda_graph_key_hash {
