@@ -2659,7 +2659,7 @@ struct llama_moe_cache::impl {
     // pairs per box per layer. A pair that does not arrive by the deadline is computed by the late matmul (its expert
     // read first if it is not resident), so the output never depends on the network. The two tiers share the boxes and
     // the wire, not their tensors: a one-token step goes through the single-token tier, with the same bytes as
-    // without this flag.
+    // without this flag; an N-token step without it reads its misses locally.
     const bool remote_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_COLS"); return e && strcmp(e, "1") == 0; }();
     bool     remote_cols_resident = true;     // LLAMA_EXPERT_STORE_REMOTE_OFFLOAD=0: only non-resident experts go remote
     uint32_t remote_nd_magic = remote_client::ND_MAGIC; // patch 0067: ND_MAGIC_MOE under GGML_CUDA_BATCH_INVARIANT=1
@@ -7754,12 +7754,11 @@ struct llama_moe_cache::impl {
 
     // the maps of the split GEMV for a decode of layer il (kind 1 early, 2 late, 3 merge, 4 the group's
     // zero-record slot, 5 the iota; 6-9 the remote tier's post map, input, rows and merge map), nullptr if the split
-    // does not apply. One token: the single-token remote tier. N tokens (N >= split_cols_min): the columns' maps and,
-    // with the boxes on and LLAMA_EXPERT_STORE_REMOTE_COLS=1, the batched remote tier; with boxes on and that flag
-    // unset an N-token step keeps the single lookup, as without LLAMA_EXPERT_STORE_SPLIT_COLS.
+    // does not apply. One token: the single-token remote tier. N tokens (N >= split_cols_min): the columns' maps,
+    // their misses read locally, and with the boxes on and LLAMA_EXPERT_STORE_REMOTE_COLS=1 the batched remote tier.
     ggml_tensor * get_split_map(int32_t il, int64_t n_tokens, int kind) const {
         const bool rcols = remote_on() && remote_cols && split_cols;
-        if (!split || n_tokens < 1 || (n_tokens != 1 && (!split_cols || n_tokens < split_cols_min || n_tokens > 8 || n_expert_used != 8 || (remote_on() && !rcols))) || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+        if (!split || n_tokens < 1 || (n_tokens != 1 && (!split_cols || n_tokens < split_cols_min || n_tokens > 8 || n_expert_used != 8)) || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
             return nullptr;
         }
         const layer & l = layers[il];
