@@ -440,18 +440,27 @@ static bool server_spec_exact_coupled() {
 }
 
 // LLAMA_SPEC_PROFILE=1 (exact speculation, diagnostics): wall time of the host phases of every generation step with
-// draft tokens, logged as means every 256 such steps. Phases: the draft (common_speculative_draft, including its own
-// synchronize), the wait for the draft context before the target decode, the target decode call (host work that
-// queues the graph), the wait for the target's compute, the draft context's catch-up (common_speculative_process),
-// the sampler copy kept for checkpoint replays, the verify sampling (sample and accept), the emit loop, and the whole
-// step (one update_slots call). "other" is the step minus the named phases. Changes nothing that is computed.
+// draft tokens, logged as means every LLAMA_SPEC_PROFILE_STEPS (default 256) such steps. Phases: the draft
+// (common_speculative_draft, including its own synchronize), the wait for the draft context before the target decode,
+// the target decode call (host work that queues the graph), the wait for the target's compute, the draft context's
+// catch-up (common_speculative_process), the verify sampling (sample and accept), the emit loop, and the whole step
+// (one update_slots call). "other" is the step minus the named phases. A step whose draft came out empty has no draft
+// tokens to verify and is left out, so the time of such failed drafts is in no mean. Changes nothing that is computed.
 struct server_spec_prof {
-    enum phase { DRAFT, DFT_SYNC, TGT_LAUNCH, TGT_SYNC, CATCHUP, SMPL_SAVE, SAMPLE, EMIT, STEP, N_PHASE };
+    enum phase { DRAFT, DFT_SYNC, TGT_LAUNCH, TGT_SYNC, CATCHUP, SAMPLE, EMIT, STEP, N_PHASE };
 
     static bool on() {
         static const bool v = [] {
             const char * e = std::getenv("LLAMA_SPEC_PROFILE");
             return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        return v;
+    }
+
+    static int64_t steps_per_log() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SPEC_PROFILE_STEPS");
+            return e != nullptr ? std::max<int64_t>(1, atoll(e)) : (int64_t) 256;
         }();
         return v;
     }
@@ -476,11 +485,11 @@ struct server_spec_prof {
         }
         in_step = false;
         std::fill(std::begin(cur_us), std::end(cur_us), 0);
-        if (n_steps < 256) {
+        if (n_steps < steps_per_log()) {
             return;
         }
         static const char * names[N_PHASE] = {
-            "draft", "dft_sync", "tgt_launch", "tgt_sync", "catchup", "smpl_save", "sample", "emit", "step" };
+            "draft", "dft_sync", "tgt_launch", "tgt_sync", "catchup", "sample", "emit", "step" };
         int64_t named = 0;
         std::string msg;
         for (int i = 0; i < N_PHASE; ++i) {
@@ -6156,7 +6165,6 @@ private:
                 // the copy is only for a checkpoint replay, which exact speculation never does (asserted below)
                 common_sampler_ptr smpl_save;
                 if (!server_spec_exact()) {
-                    server_spec_prof_timer t(spec_prof, server_spec_prof::SMPL_SAVE);
                     smpl_save.reset(common_sampler_clone(slot.smpl.get()));
                 }
 
