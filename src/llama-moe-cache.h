@@ -54,6 +54,35 @@ inline size_t llama_moe_cache_landing_align(bool prefill_bank, size_t align, siz
     return prefill_bank && page_size > align ? page_size : align;
 }
 
+// Which maps the split GEMV has for a decode step of n_tokens tokens: the decision of llama_moe_cache::get_split_map
+// as a pure function of the store's switches, so a build without a GPU can test it (the split itself needs one).
+// kind: 1 early map, 2 late map, 3 merge map, 4 the zero record's slot, 5 the iota; 6-9 the remote tier's post map,
+// input, rows and merge map. split_cols_min: the smallest N-token step that takes the split (split_cols on), at most 8.
+// One token, with the split on: kinds 1-5, and 6-9 whenever boxes are configured (remote_on), whatever remote_cols is.
+// Several tokens (split_cols on, at least split_cols_min, at most 8, and 8 experts used per token): kinds 1-5 with
+// the misses read locally; kinds 7-9 only when the batched tier is on too (boxes configured and remote_cols); never
+// kind 6.
+inline bool llama_moe_cache_split_map_kind(bool split, int64_t n_tokens, int kind, bool split_cols, int64_t split_cols_min,
+                                           int64_t n_expert_used, bool remote_on, bool remote_cols) {
+    if (!split || n_tokens < 1 ||
+        (n_tokens != 1 && (!split_cols || n_tokens < split_cols_min || n_tokens > 8 || n_expert_used != 8))) {
+        return false;
+    }
+    const bool rcols = remote_on && remote_cols && split_cols;
+    if (n_tokens > 1) {
+        switch (kind) {
+            case 1: case 2: case 3: case 4: case 5: return true;
+            case 7: case 8: case 9:                   return rcols;
+            default:                                   return false;
+        }
+    }
+    switch (kind) {
+        case 1: case 2: case 3: case 4: case 5: return true;
+        case 6: case 7: case 8: case 9:          return remote_on;
+        default:                                return false;
+    }
+}
+
 struct llama_model;
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer

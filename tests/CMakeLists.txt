@@ -396,6 +396,11 @@ llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 llama_build_and_test(test-moe-landing-align.cpp LABEL behavior)
 target_include_directories(test-moe-landing-align PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
+# which maps the expert store's split GEMV has for a decode step: the gate of llama_moe_cache::get_split_map as a
+# pure function (the split itself needs a GPU that registers host banks and has no CPU path: test-moe-remote-tiers
+# runs that part by hand)
+llama_build_and_test(test-moe-split-map.cpp LABEL behavior)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

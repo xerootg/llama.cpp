@@ -7758,7 +7758,10 @@ struct llama_moe_cache::impl {
     // their misses read locally, and with the boxes on and LLAMA_EXPERT_STORE_REMOTE_COLS=1 the batched remote tier.
     ggml_tensor * get_split_map(int32_t il, int64_t n_tokens, int kind) const {
         const bool rcols = remote_on() && remote_cols && split_cols;
-        if (!split || n_tokens < 1 || (n_tokens != 1 && (!split_cols || n_tokens < split_cols_min || n_tokens > 8 || n_expert_used != 8)) || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+        // whether the split has a map of that kind for such a step: llama_moe_cache_split_map_kind; the switches below
+        // then hand out the layer's tensor (the gate has already decided the remote kinds)
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 ||
+            !llama_moe_cache_split_map_kind(split, n_tokens, kind, split_cols, split_cols_min, n_expert_used, remote_on(), remote_cols)) {
             return nullptr;
         }
         const layer & l = layers[il];
