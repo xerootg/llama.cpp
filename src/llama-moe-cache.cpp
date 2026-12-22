@@ -3741,6 +3741,13 @@ struct llama_moe_cache::impl {
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
+        if (split_cols && n_expert_used != 8) {
+            // the columns' path numbers a step's tokens by 8 selected experts each (the wire's tokens, the merge
+            // map's col*9 + pos encoding, the 8*8 buffers): with another width it stays off
+            split_cols = false;
+            LLAMA_LOG_INFO("%s: split columns off: the model uses %d selected experts, the columns' path takes 8\n",
+                __func__, n_expert_used);
+        }
         if (use_store && store.n_expert != model.hparams.n_expert) {
             throw std::runtime_error(format("expert store: expert count mismatch (store has %u, model has %u)",
                 store.n_expert, model.hparams.n_expert));
@@ -4505,9 +4512,7 @@ struct llama_moe_cache::impl {
                 }
                 split_miss.assign((size_t) store.n_expert, 0);
                 if (split_cols) {
-                    if (n_expert_used != 8) {
-                        throw std::runtime_error("LLAMA_EXPERT_STORE_SPLIT_COLS requires 8 selected experts");
-                    }
+                    GGML_ASSERT(n_expert_used == 8); // gated at setup
                     int32_t io[8*8];
                     for (int i = 0; i < 8*8; ++i) { io[i] = i; }
                     ggml_backend_tensor_set(cols_iota, io, 0, sizeof(io));
@@ -5655,7 +5660,8 @@ struct llama_moe_cache::impl {
     // Plan the union once; each column keeps its own merge positions and scratch row.
     void fill_early_cols(int32_t il, const int32_t * ids_data, size_t n_ids) {
         lock_memory_once();
-        GGML_ASSERT(split_cols && n_ids > 8 && n_ids <= 8*8 && n_ids % 8 == 0);
+        GGML_ASSERT(split_cols && n_ids > (size_t) n_expert_used && n_ids <= 8*(size_t) n_expert_used &&
+                    n_ids % (size_t) n_expert_used == 0);
         trace_fill(il, ids_data, n_ids, TRACE_DECODE_COLS);
         layer & l = layers[il];
         group & g = groups[l.ig];
@@ -5708,15 +5714,15 @@ struct llama_moe_cache::impl {
             split_miss[x] = 0;
         }
         for (size_t i = 0; i < n_ids; ++i) {
-            const size_t col = i/8;
-            merge[i] = (int32_t) (col*9 + (late[ids_data[i]] != g.n_slots ? i%8 : 8));
+            const size_t col = i/(size_t) n_expert_used;
+            merge[i] = (int32_t) (col*9 + (late[ids_data[i]] != g.n_slots ? i%(size_t) n_expert_used : 8));
         }
         if (n_rpairs) {
             for (size_t i = 0; i < n_union; ++i) {
                 rc_mark[cols_ids[i]] = 0;
             }
         }
-        cols_calls[n_ids/8]++;
+        cols_calls[n_ids/(size_t) n_expert_used]++;
         cols_union += n_union;
         cols_reads += jobs.size();
         n_split_early_hits += n_union - missing;
@@ -6056,7 +6062,7 @@ struct llama_moe_cache::impl {
             if (remote_usable[bx]) {
                 usable_mask |= (uint64_t(1) << bx);
             }
-            cap_per_box[bx] = remote_adapt ? remote_cap_cur[(n_ids/8)*nb + bx] : remote_box_rows[bx];
+            cap_per_box[bx] = remote_adapt ? remote_cap_cur[(n_ids/(size_t) n_expert_used)*nb + bx] : remote_box_rows[bx];
             any = any || remote_usable[bx];
         }
         if (!any) {
@@ -6112,14 +6118,14 @@ struct llama_moe_cache::impl {
                 const int bx = rc_mark[x] - 1;
                 const int k = remote_fill_at[bx]++;
                 rc_gid[k] = il*(int32_t) store.n_expert + x;
-                rc_col[k] = (int32_t) (i/8);
+                rc_col[k] = (int32_t) (i/(size_t) n_expert_used); // the token of position i
                 rc_pos[k] = (int32_t) i;
                 rc_exp[k] = x;
             }
         }
         memcpy(remote_cols_ids, ids_data, n_ids*sizeof(int32_t));
         remote_cols_nids = n_ids;
-        remote_cols_nc = n_ids/8;
+        remote_cols_nc = n_ids/(size_t) n_expert_used;
         remote_cols_nunion = n_union;
         remote_il = il;
         remote_is_cols = true;
@@ -6313,7 +6319,7 @@ struct llama_moe_cache::impl {
             }
             for (size_t i = 0; i < remote_cols_nids; ++i) {
                 if (std::binary_search(rc_fallback.begin(), rc_fallback.end(), remote_cols_ids[i])) {
-                    merge[i] = (int32_t) ((i/8)*9 + i%8);
+                    merge[i] = (int32_t) ((i/(size_t) n_expert_used)*9 + i%(size_t) n_expert_used);
                     n_rc_pairs_fallback++;
                 }
             }

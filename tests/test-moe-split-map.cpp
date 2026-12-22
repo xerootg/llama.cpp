@@ -51,6 +51,7 @@ static const switches BOXES         = { true,  false, 2, 8, true,  false }; // b
 static const switches BOXES_COLS    = { true,  true,  2, 8, true,  false }; // boxes on, REMOTE_COLS unset
 static const switches BOXES_COLS_RC = { true,  true,  2, 8, true,  true  }; // boxes on, REMOTE_COLS=1
 static const switches BOXES_RC      = { true,  false, 2, 8, true,  true  }; // boxes on, REMOTE_COLS=1
+static const switches BOXES_COLS_USED4 = { true,  true,  2, 4, true,  false }; // boxes on, REMOTE_COLS unset, 4 experts used
 static const switches RC_ONLY       = { true,  true,  2, 8, false, true  }; // REMOTE_COLS=1, no boxes
 static const switches NO_SPLIT      = { false, true,  2, 8, true,  true  }; // the split off, all the rest on
 
@@ -112,6 +113,8 @@ int main() {
             { { 1, "123456789" }, { 2, "" }, { 8, "" } }, false },
         { "boxes on, REMOTE_COLS unset, split columns on: several tokens take the split (regression)", BOXES_COLS,
             { { 1, "123456789" }, { 2, "12345" }, { 4, "12345" }, { 8, "12345" } }, true },
+        { "boxes on, REMOTE_COLS unset, 4 experts used: several tokens take no map (the columns' path takes 8), one token the remote kinds", BOXES_COLS_USED4,
+            { { 1, "123456789" }, { 2, "" }, { 4, "" } }, false },
         { "boxes on, REMOTE_COLS=1, split columns on: both tiers (regression at one token)", BOXES_COLS_RC,
             { { 1, "123456789" }, { 2, "12345789" }, { 4, "12345789" }, { 8, "12345789" } }, true },
         { "boxes on, REMOTE_COLS=1, split columns off: the one-token tier only", BOXES_RC,

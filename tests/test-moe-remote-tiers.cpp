@@ -409,19 +409,20 @@ static const int BOX_WRONG_DEADLINE_US = 2000000; // the runs with wrong rows: t
 // logits stay the reference's.
 struct step_capture {
     std::mutex m;
-    // The last two steps per layer: llama_process returns before a step's last lookups are serviced, so a request can
-    // reach a box after the step moved on and the next step's tensors are captured. Keyed by step, a match against
-    // either step counts, and a late-serviced request is not counted against the step that followed it.
-    static constexpr int STEPS = 2;
+    // Every step of the run is kept: llama_process returns before a step's last lookups are serviced, so a request
+    // can reach a box long after its step moved on, and a match against any step of the run counts. A lagged request
+    // is therefore never counted as stale; only an input no step fed that layer is.
+    struct slot {
+        int64_t              n_tokens = 0;
+        std::vector<int32_t> selected; // [n_tokens][n_used]: the experts each token routes to (ne is [n_used, n_tokens])
+        std::vector<float>   x;        // [n_tokens][N_EMBD]: the experts' input of each token
+        std::vector<int32_t> dropped;  // by token: with the capture short an expert, the one taken out of its set
+    };
     struct layer {
-        int64_t              n_tokens[STEPS] = {};
-        std::vector<int32_t> selected[STEPS]; // [n_tokens][n_used]: the experts each token routes to (ne is [n_used, n_tokens])
-        std::vector<float>   x[STEPS];        // [n_tokens][N_EMBD]: the experts' input of each token
-        uint64_t             step[STEPS] = {}; // the step each slot holds
-        int                  next = 0;        // the slot the next capture of the layer writes
+        std::vector<slot> by_step;     // by step: the captures of the run, filled in the order of the steps
     } l[N_LAYER];
     uint64_t captures = 0;
-    uint64_t step    = 0;                     // the step in flight; decode_schedule bumps it before each llama_process
+    uint64_t step    = 0;              // the step in flight; decode_schedule bumps it before each llama_process
 };
 static step_capture g_step;
 static std::atomic<bool> g_capture{false};   // read by the box threads while the runs set it
@@ -446,26 +447,19 @@ static bool eval_cb(ggml_tensor * t, bool ask, void *) {
         return true;
     }
     const int64_t n_tokens = topk ? t->ne[1] : (ggml_n_dims(t) > 1 ? t->ne[1] : 1);
-    std::lock_guard<std::mutex> lock(g_step.m);
-    step_capture::layer & L = g_step.l[il];
-    // both tensors of the step go into the slot the step's first capture took; the next capture of the layer
-    // overwrites the older of the two slots
-    int s = -1;
-    for (int i = 0; i < step_capture::STEPS && s < 0; ++i) {
-        s = L.step[i] == g_step.step ? i : -1;
-    }
-    if (s < 0) {
-        s = L.next;
-    }
+    // the copy runs without the step's lock: a device sync inside the lock could stall a box thread that waits to
+    // check and reply under the same lock
+    step_capture::slot s;
     if (topk) {
-        L.selected[s].resize((size_t) ggml_nelements(t));
-        ggml_backend_tensor_get(t, L.selected[s].data(), 0, ggml_nbytes(t));
+        s.selected.resize((size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, s.selected.data(), 0, ggml_nbytes(t));
         // the routing the capture records is the routing the graph used: with one expert of each token's set replaced
         // by one it did not route to, the boxes must count the pairs that name the taken expert as unrouted
         if (g_sabotage) {
-            const size_t n_used = L.selected[s].size()/(size_t) n_tokens;
+            const size_t n_used = s.selected.size()/(size_t) n_tokens;
+            s.dropped.assign((size_t) n_tokens, -1);
             for (int64_t j = 0; j < n_tokens; ++j) {
-                int32_t * set = L.selected[s].data() + (size_t) j*n_used;
+                int32_t * set = s.selected.data() + (size_t) j*n_used;
                 int32_t instead = -1;
                 for (int32_t e = 0; instead < 0 && e < (int32_t) N_EXPERT; ++e) {
                     instead = e;
@@ -477,16 +471,28 @@ static bool eval_cb(ggml_tensor * t, bool ask, void *) {
                     }
                 }
                 GGML_ASSERT(instead >= 0);
-                set[0] = instead; // the expert the token routed to first is out of the capture's set
+                s.dropped[j] = set[0]; // the expert the token routed to first is out of the capture's set
+                set[0]       = instead;
             }
         }
     } else {
-        L.x[s].resize((size_t) n_tokens*N_EMBD);
-        ggml_backend_tensor_get(t, L.x[s].data(), 0, sizeof(float)*L.x[s].size());
+        s.x.resize((size_t) n_tokens*N_EMBD);
+        ggml_backend_tensor_get(t, s.x.data(), 0, sizeof(float)*s.x.size());
     }
-    L.n_tokens[s] = n_tokens;
-    L.step[s]     = g_step.step;
-    L.next        = (s + 1) % step_capture::STEPS;
+    s.n_tokens = n_tokens;
+    std::lock_guard<std::mutex> lock(g_step.m);
+    step_capture::layer & L = g_step.l[il];
+    if (L.by_step.size() < (size_t) g_step.step) {
+        L.by_step.resize((size_t) g_step.step);
+    }
+    step_capture::slot & S = L.by_step[(size_t) g_step.step - 1];
+    if (topk) {
+        S.selected = std::move(s.selected);
+        S.dropped  = std::move(s.dropped);
+    } else {
+        S.x = std::move(s.x);
+    }
+    S.n_tokens = n_tokens;
     g_step.captures++;
     return true;
 }
@@ -497,6 +503,7 @@ struct box_stats {
     uint64_t bad_inputs = 0;      // requests with a value that is not finite, or with a token's input all zero
     uint64_t stale_inputs = 0;    // requests with a token's input that is not one the step fed that layer (runs with wrong rows)
     uint64_t unrouted = 0;        // pairs whose expert is not one their token routed to (runs with wrong rows)
+    uint64_t unrouted_dropped = 0;// of those, pairs naming the expert the capture's sabotage took out of their token's set
     uint64_t unchecked = 0;       // requests that came before the step's tensors were captured (runs with wrong rows)
     uint64_t by_ntok[9] = {};     // requests by the ntok of their header (1..8)
     uint64_t rows_one   = 0;      // rows asked for by the requests of one token
@@ -522,6 +529,7 @@ struct box_stats {
         bad_inputs += o.bad_inputs;
         stale_inputs += o.stale_inputs;
         unrouted += o.unrouted;
+        unrouted_dropped += o.unrouted_dropped;
         unchecked += o.unchecked;
         rows_one   += o.rows_one;
         rows_multi += o.rows_multi;
@@ -598,6 +606,7 @@ struct fake_box {
     uint64_t bad_inputs  = 0;   // requests whose inputs fail the check above
     uint64_t stale_inputs = 0;  // requests with a token's input that is not one the step fed that layer
     uint64_t unrouted    = 0;   // pairs whose expert is not one their token routed to
+    uint64_t unrouted_dropped = 0; // of those, pairs naming the expert the capture's sabotage took out
     uint64_t unchecked   = 0;   // requests that came before the step's tensors were captured
     uint64_t by_ntok[9]  = {};   // requests by the ntok of their header
 
@@ -667,6 +676,7 @@ struct fake_box {
         s.bad_inputs = bad_inputs;
         s.stale_inputs = stale_inputs;
         s.unrouted = unrouted;
+        s.unrouted_dropped = unrouted_dropped;
         s.unchecked = unchecked;
         for (int i = 0; i < 9; ++i) {
             s.by_ntok[i] = by_ntok[i];
@@ -782,23 +792,25 @@ private:
                 bad_inputs++;
             }
             if (g_capture.load()) {
-                // against what the steps fed that layer: every input of the request is one token's input of a step,
-                // and every pair's expert is one its token routed to in that step. A request can be serviced after
-                // its step moved on, so the last two steps are kept and a match against either counts.
+                // against what the steps of the run fed that layer: every input of the request is one token's input
+                // of a step, and every pair's expert is one its token routed to in that step. A request can be
+                // serviced long after its step moved on, so every step is kept and a match against any counts: a
+                // lagged request is not counted as stale.
                 std::lock_guard<std::mutex> lock(g_step.m);
                 const step_capture::layer & L = g_step.l[layer];
-                if (L.n_tokens[0] == 0 && L.n_tokens[1] == 0) {
+                if (L.by_step.empty()) {
                     unchecked++;
                 } else {
-                    int slot_of[8];
+                    int step_of[8];
                     int token_of[8];
                     for (int t = 0; t < ntok; ++t) {
-                        slot_of[t] = -1;
+                        step_of[t]  = -1;
                         token_of[t] = -1;
-                        for (int s = 0; s < step_capture::STEPS && token_of[t] < 0; ++s) {
-                            for (int64_t j = 0; j < L.n_tokens[s]; ++j) {
-                                if (memcmp(x.data() + (size_t) t*N_EMBD, L.x[s].data() + (size_t) j*N_EMBD, N_EMBD*sizeof(float)) == 0) {
-                                    slot_of[t]  = s;
+                        for (size_t s = 0; s < L.by_step.size() && token_of[t] < 0; ++s) {
+                            const step_capture::slot & S = L.by_step[s];
+                            for (int64_t j = 0; j < S.n_tokens; ++j) {
+                                if (memcmp(x.data() + (size_t) t*N_EMBD, S.x.data() + (size_t) j*N_EMBD, N_EMBD*sizeof(float)) == 0) {
+                                    step_of[t]  = (int) s;
                                     token_of[t] = (int) j;
                                     break;
                                 }
@@ -812,13 +824,18 @@ private:
                         const int32_t gid = hdr[4 + 2*r];
                         const int32_t tok = hdr[5 + 2*r];
                         const int t = tok >= 0 && tok < ntok ? tok : -1;
-                        const int s = t >= 0 ? slot_of[t] : -1;
+                        const int s = t >= 0 ? step_of[t] : -1;
                         const int j = t >= 0 ? token_of[t] : -1;
                         bool routed = false;
                         if (j >= 0) {
-                            const size_t n_used = L.selected[s].size()/(size_t) L.n_tokens[s];
+                            const step_capture::slot & S = L.by_step[s];
+                            const int32_t e = gid - layer*(int32_t) N_EXPERT;
+                            const size_t n_used = S.selected.size()/(size_t) S.n_tokens;
                             for (size_t q = 0; q < n_used; ++q) {
-                                routed = routed || L.selected[s][(size_t) j*n_used + q] == gid - layer*(int32_t) N_EXPERT;
+                                routed = routed || S.selected[(size_t) j*n_used + q] == e;
+                            }
+                            if (g_sabotage && !routed && (size_t) j < S.dropped.size() && S.dropped[j] == e) {
+                                unrouted_dropped++; // a pair for the expert the capture's sabotage took out
                             }
                         }
                         if (!routed) {
@@ -1020,7 +1037,7 @@ static run_result run(llama_model * model, size_t n_slots, const std::string & c
     {
         std::lock_guard<std::mutex> lock(g_step.m);
         for (step_capture::layer & L : g_step.l) {
-            L = step_capture::layer();
+            L.by_step.clear();
         }
         g_step.step = 0;    // decode_schedule bumps it before each llama_process
         g_capture.store(capture); // the boxes of the run already serve: they read it without the step's lock
@@ -1182,8 +1199,11 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
         check(r.box.unchecked == 0, id + ": " + std::to_string(r.box.unchecked) + " requests came before the step's tensors were captured");
         check(r.box.stale_inputs == 0, id + ": " + std::to_string(r.box.stale_inputs) + " requests carried a token's input that is not one the step fed that layer");
         if (RUN_SABOT[run]) {
-            // the capture leaves one expert out of each token's set (see eval_cb): the pairs that name it must be counted
-            check(r.box.unrouted > 0, id + ": no pair was counted as naming an expert their token did not route to, although the capture left one out");
+            // The capture leaves one expert out of each token's set (see eval_cb): the pairs that name it must be
+            // counted. A count of zero means the setup never exercised the check: the bank held every dropped
+            // expert, so no box was asked for one.
+            check(r.box.unrouted_dropped > 0, id + ": no pair was posted for an expert the capture left out (the bank held the dropped experts, so no box was asked)");
+            check(r.box.unrouted > 0, id + ": the pairs that name an expert the capture left out were not counted as unrouted");
         } else {
             check(r.box.unrouted == 0, id + ": " + std::to_string(r.box.unrouted) + " pairs name an expert their token did not route to");
         }
