@@ -2077,7 +2077,7 @@ static void * store_region_alloc(size_t size, std::string & err, size_t hbm_byte
         const size_t page = store_page_size();
         if (landing_off > size || landing_off % page != 0 || (size - landing_off) % page != 0) {
             munmap(p, mapped_size);
-            err = "the landing area's offset and size are not multiples of the system page size";
+            err = format("the landing area is not whole pages: offset %zu, size %zu, page size %zu", landing_off, landing_off <= size ? size - landing_off : 0, page);
             return nullptr;
         }
         if (mmap((char *) p + landing_off, size - landing_off, PROT_READ | PROT_WRITE,

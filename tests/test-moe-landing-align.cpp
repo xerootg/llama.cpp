@@ -129,7 +129,34 @@ int main() {
         check(landing_off + mapped == region, what + "rounded up to whole pages, the mapping ends with the region");
     }
 
-    // 4. this host's own page size
+    // 4. the block size: the store pads the stride further, by whole alignment steps, until it is a multiple of every
+    //    part's block size. With the prefill bank on a step is a whole page, so a block size with prime factors that
+    //    do not all divide the page size costs pages: on a 64 KiB-page host Q4_K (144-byte blocks) takes the stride to
+    //    a multiple of 9 pages, Q6_K (210) of 105 and Q8_K (292) of 73. These rows pin that price of the landing area.
+    struct block_row {
+        size_t       page;
+        size_t       block;
+        int64_t      pages; // the stride of a 324 KiB record, in pages
+        const char * what;
+    };
+    const block_row blocks[] = {
+        { KiB64, 144, 9,   "block size, Q4_K on a 64 KiB-page host" },
+        { KiB64, 210, 105, "block size, Q6_K on a 64 KiB-page host" },
+        { KiB64, 292, 73,  "block size, Q8_K on a 64 KiB-page host" },
+        { KiB4,  144, 81,  "block size, Q4_K on a 4 KiB-page host: the record needs no step" },
+    };
+    for (const block_row & r : blocks) {
+        const size_t align  = llama_moe_cache_landing_align(true, KiB4, r.page);
+        size_t       stride = GGML_PAD((size_t) 331776, align);
+        while (stride % r.block != 0) {
+            stride += align;
+        }
+        const std::string what(r.what);
+        check(stride % r.page == 0 && stride % r.block == 0, what + ": a multiple of the page size and of the block size");
+        check(stride == (size_t) r.pages*r.page, what + ": the stride is " + std::to_string(r.pages) + " pages, got " + std::to_string(stride/r.page));
+    }
+
+    // 5. this host's own page size
 #if defined(__linux__)
     {
         const long page = sysconf(_SC_PAGESIZE);
