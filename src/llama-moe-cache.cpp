@@ -3745,7 +3745,7 @@ struct llama_moe_cache::impl {
             // the columns' path numbers a step's tokens by 8 selected experts each (the wire's tokens, the merge
             // map's col*9 + pos encoding, the 8*8 buffers): with another width it stays off
             split_cols = false;
-            LLAMA_LOG_INFO("%s: split columns off: the model uses %d selected experts, the columns' path takes 8\n",
+            LLAMA_LOG_WARN("%s: split columns off: the model uses %d selected experts, the columns' path takes 8\n",
                 __func__, n_expert_used);
         }
         if (use_store && store.n_expert != model.hparams.n_expert) {

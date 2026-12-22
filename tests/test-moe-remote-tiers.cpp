@@ -31,25 +31,28 @@
 //   3. a box, LLAMA_EXPERT_STORE_REMOTE_COLS=1;
 //   4. two boxes (64 rows for the 32 experts of a layer), LLAMA_EXPERT_STORE_REMOTE_COLS=1;
 //   5. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS unset, wrong rows;
-//   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows;
-//   7. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows, the capture short an expert of each token's set.
+//   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows, strict;
+//   7. as 6, with the capture short an expert: the unrouted check must fire.
 // The boxes are threads of the test process on the loopback interface. Each holds every expert, takes every pair it
 // is offered, checks what it is asked and answers in one of two ways, inside the calls of the schedule only. A call
 // lasts until its logits are read: the last lookups of a step are serviced after llama_process has returned, and
 // after a prompt the context runs one more pass of one token before its logits are there. So the single-token tier
 // serves prompt calls too. The check on what it is asked: the window-nd wire; every input finite and no token's input
 // all zero; and in the runs with wrong rows, against what the steps fed that layer and routed to, which the test
-// captures through the context's eval callback. Every step of the run is kept, because a request can reach a box
-// after its step has moved on. Every input of a request must be one token's input of a step of the run, and every
-// pair's expert one its token routed to in the step whose input it carries. So the graph's copy of the input has to
-// be done before the early lookup posts: moved after it, the first request of a layer carries the buffer's zeros,
-// which no step fed it (a later one carries the step before's input, which a step of the run fed it: not told).
+// captures through the context's eval callback. Every input of a request must be one token's input of a recent step
+// (the last few are kept; an input older than that window is counted separately, not as stale), and every pair's
+// expert one its token routed to in that step. So the graph's copy of the input has to be done before the early
+// lookup posts: moved after it, the first request of a layer carries the buffer's zeros, and a later one the step
+// before's input, which a recent step fed: a window run counts the first separately and may miss the second in the
+// step before's routing. The strict runs (run 6, or TEST_MOE_TIERS_STRICT=1) drain the boxes before each step bumps
+// and match the step in flight only: an input the step in flight did not feed is stale, which is how the mutation
+// check proves the copy's place.
 // - Runs 2-4, NaN rows: the cache refuses every row, so each remote expert is computed locally by the late matmul.
 //   Every logit vector must equal the reference's bytewise, and the references of the three bank sizes must be equal.
-// - Runs 5-6, wrong rows (finite, values no expert computes): the cache places every row. It must count as placed every
+// - Runs 5-7, wrong rows (finite, values no expert computes): the cache places every row. It must count as placed every
 //   row the boxes answered, and the logits must differ from the reference: in a one-token step of the single sequence
 //   (the single-token tier's rows) and in the schedule's first step, a prompt (the pass of one token that follows it).
-//   With the batched tier on as well (run 6) at least three of four posted pairs must be placed (the boxes answer at
+//   With the batched tier on as well (runs 6-7) at least three of four posted pairs must be placed (the boxes answer at
 //   once under a deadline of seconds; a loaded host can still be late), and the steps of several tokens must have
 //   other logits than in run 5 (the batched tier's rows).
 // - Run 7 is run 6 with a capture that leaves one expert out of each token's set: the boxes must count the pairs
@@ -124,7 +127,7 @@ enum {
     RUN_ONE_NAN_COLS,    // a box, NaN rows, the batched tier
     RUN_TWO_NAN_COLS,    // two boxes, NaN rows, the batched tier
     RUN_TWO_WRONG,       // two boxes, wrong rows
-    RUN_TWO_WRONG_COLS,  // two boxes, wrong rows, the batched tier
+    RUN_TWO_WRONG_COLS,  // two boxes, wrong rows, the batched tier, strict: the boxes drain before each step bumps
     RUN_WRONG_UNROUTED,  // two boxes, wrong rows, the batched tier, the capture short an expert: the unrouted check fires
     N_RUNS
 };
@@ -132,13 +135,14 @@ static const int  RUN_BOXES[N_RUNS] = { 0, 1, 1, 2, 2, 2, 2 };
 static const bool RUN_COLS[N_RUNS]  = { false, false, true, true, false, true, true };
 static const bool RUN_WRONG[N_RUNS] = { false, false, false, false, true, true, true };
 static const bool RUN_SABOT[N_RUNS] = { false, false, false, false, false, false, true };
+static const bool RUN_STRICT[N_RUNS] = { false, false, false, false, false, true, false };
 static const char * const RUN_NAMES[N_RUNS] = {
     "no boxes",
     "a box, NaN rows",
     "a box, NaN rows, COLS=1",
     "two boxes, NaN rows, COLS=1",
     "two boxes, wrong rows",
-    "two boxes, wrong rows, COLS=1",
+    "two boxes, wrong rows, COLS=1, strict",
     "two boxes, wrong rows, unrouted",
 };
 
@@ -182,6 +186,7 @@ static int g_failures = 0;
 static std::vector<size_t> g_banks(std::begin(BANK_SLOTS), std::end(BANK_SLOTS));
 static bool g_run[N_RUNS] = {};
 static int  g_arm_at = -1;    // TEST_MOE_TIERS_ARM_AT=<call>: wrong rows in that call of the schedule only
+static bool g_strict_env = false; // TEST_MOE_TIERS_STRICT=1: every run drains its boxes before each step bumps and matches the step in flight only
 
 template <typename F> static auto list_of(const char * text, F parse) -> std::vector<decltype(parse(std::string()))> {
     std::vector<decltype(parse(std::string()))> out;
@@ -414,9 +419,11 @@ static const int BOX_WRONG_DEADLINE_US = 2000000; // the runs with wrong rows: t
 // logits stay the reference's.
 struct step_capture {
     std::mutex m;
-    // Every step of the run is kept: llama_process returns before a step's last lookups are serviced, so a request
-    // can reach a box long after its step moved on, and a match against any step of the run counts. A lagged request
-    // is therefore never counted as stale; only an input no step fed that layer is.
+    // The last steps of the run are kept: llama_process returns before a step's last lookups are serviced, so a
+    // request can reach a box after its step moved on, and a match against a recent step counts. An input older than
+    // the window is counted separately, not as stale: only a strict run, whose boxes are drained before each step
+    // bumps and which matches the step in flight only, can tell a lagged request from a stale one.
+    static constexpr size_t WINDOW = 4; // steps a box may still match
     struct slot {
         int64_t              n_tokens = 0;
         std::vector<int32_t> selected; // [n_tokens][n_used]: the experts each token routes to (ne is [n_used, n_tokens])
@@ -424,7 +431,8 @@ struct step_capture {
         std::vector<int32_t> dropped;  // by token: with the capture short an expert, the one taken out of its set
     };
     struct layer {
-        std::vector<slot> by_step;     // by step: the captures of the run, filled in the order of the steps
+        std::vector<slot> by_step;     // by step: by_step[i] holds step base + i, the newest last
+        uint64_t          base = 1;    // the step by_step[0] holds
     } l[N_LAYER];
     uint64_t captures = 0;
     uint64_t step    = 0;              // the step in flight; decode_schedule bumps it before each llama_process
@@ -434,6 +442,9 @@ static std::atomic<bool> g_capture{false};   // read by the box threads while th
 // the routing check of the boxes is proven on a run whose capture leaves one expert out of each token's set: the
 // boxes are then asked for an expert the capture says the token did not route to, and must count every such pair
 static bool g_sabotage = false;
+// the strict runs drain the boxes before each step bumps and match the step in flight only: a stale input cannot
+// hide in a recent step, which is what the mutation check runs on (TEST_MOE_TIERS_STRICT=1 stricts every run)
+static bool g_strict = false;
 
 // the two tensors of a layer that the remote tiers work from: the routed experts and the experts' input
 static bool eval_cb(ggml_tensor * t, bool ask, void *) {
@@ -487,10 +498,13 @@ static bool eval_cb(ggml_tensor * t, bool ask, void *) {
     s.n_tokens = n_tokens;
     std::lock_guard<std::mutex> lock(g_step.m);
     step_capture::layer & L = g_step.l[il];
-    if (L.by_step.size() < (size_t) g_step.step) {
-        L.by_step.resize((size_t) g_step.step);
+    size_t i = (size_t) (g_step.step - L.base);
+    if (i == L.by_step.size()) {
+        L.by_step.emplace_back();
+    } else if (i > L.by_step.size()) { // a step the layer captured nothing in (should not happen): keep the order
+        L.by_step.resize(i + 1);
     }
-    step_capture::slot & S = L.by_step[(size_t) g_step.step - 1];
+    step_capture::slot & S = L.by_step[i];
     if (topk) {
         S.selected = std::move(s.selected);
         S.dropped  = std::move(s.dropped);
@@ -498,6 +512,11 @@ static bool eval_cb(ggml_tensor * t, bool ask, void *) {
         S.x = std::move(s.x);
     }
     S.n_tokens = n_tokens;
+    if (L.by_step.size() > step_capture::WINDOW) {
+        const size_t trim = L.by_step.size() - step_capture::WINDOW;
+        L.by_step.erase(L.by_step.begin(), L.by_step.begin() + trim);
+        L.base += trim;
+    }
     g_step.captures++;
     return true;
 }
@@ -506,7 +525,8 @@ struct box_stats {
     uint64_t connects   = 0;      // links the engine made
     uint64_t bad        = 0;      // requests that are not the window-nd wire
     uint64_t bad_inputs = 0;      // requests with a value that is not finite, or with a token's input all zero
-    uint64_t stale_inputs = 0;    // requests with a token's input that is not one the step fed that layer (runs with wrong rows)
+    uint64_t stale_inputs = 0;    // strict runs: requests with a token's input that is not what the step in flight fed that layer
+    uint64_t not_in_window = 0;   // other runs: a token's input that is not among the last steps' captures (a request lagging past the window, or a stale one)
     uint64_t unrouted = 0;        // pairs whose expert is not one their token routed to (runs with wrong rows)
     uint64_t unrouted_dropped = 0;// of those, pairs naming the expert the capture's sabotage took out of their token's set
     uint64_t unchecked = 0;       // requests that came before the step's tensors were captured (runs with wrong rows)
@@ -533,6 +553,7 @@ struct box_stats {
         bad        += o.bad;
         bad_inputs += o.bad_inputs;
         stale_inputs += o.stale_inputs;
+        not_in_window += o.not_in_window;
         unrouted += o.unrouted;
         unrouted_dropped += o.unrouted_dropped;
         unchecked += o.unchecked;
@@ -609,11 +630,17 @@ struct fake_box {
     uint64_t rows_multi  = 0;   // by those of several tokens
     uint64_t bad         = 0;   // requests that are not the wire above
     uint64_t bad_inputs  = 0;   // requests whose inputs fail the check above
-    uint64_t stale_inputs = 0;  // requests with a token's input that is not one the step fed that layer
+    uint64_t stale_inputs = 0;  // strict runs: a token's input that is not what the step in flight fed that layer
+    uint64_t not_in_window = 0; // other runs: a token's input that is not among the last steps' captures
     uint64_t unrouted    = 0;   // pairs whose expert is not one their token routed to
     uint64_t unrouted_dropped = 0; // of those, pairs naming the expert the capture's sabotage took out
     uint64_t unchecked   = 0;   // requests that came before the step's tensors were captured
     uint64_t by_ntok[9]  = {};   // requests by the ntok of their header
+
+    // the request being serviced, from its header to its reply, and the link it is served on: the strict runs drain
+    // on both, so a request can only match the step it was posted in
+    std::atomic<int> in_flight{0};
+    std::atomic<int> link_fd{-1};
 
     void start() {
         lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -641,6 +668,33 @@ struct fake_box {
         }
     }
     ~fake_box() { halt(); }
+
+    // True when a request of the engine sits in the link unread.
+    bool socket_pending() const {
+        const int fd = link_fd.load();
+        if (fd < 0) {
+            return false;
+        }
+        char b;
+        return recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT) > 0; // 0 or an error (EAGAIN, a closed link) is quiet
+    }
+
+    // Waits until no request of the box is unserviced: none is being read or answered, and none sits in the link
+    // unread. Quiet twice, a millisecond apart, for a request still on the wire. The strict runs drain before each
+    // step bumps, so a request can only match the step it was posted in.
+    bool drain(int ms) const {
+        const auto t0 = std::chrono::steady_clock::now();
+        bool quiet = false;
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < ms) {
+            const bool now_quiet = in_flight.load() == 0 && !socket_pending();
+            if (now_quiet && quiet) {
+                return true;
+            }
+            quiet = now_quiet;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
 
     // The engine's client connects from its own thread. Wait until the cache's log says the link is up: the client
     // sets its connected flag right before it writes that line, so a step that starts after it finds the box usable,
@@ -680,6 +734,7 @@ struct fake_box {
         s.bad        = bad;
         s.bad_inputs = bad_inputs;
         s.stale_inputs = stale_inputs;
+        s.not_in_window = not_in_window;
         s.unrouted = unrouted;
         s.unrouted_dropped = unrouted_dropped;
         s.unchecked = unchecked;
@@ -749,13 +804,22 @@ private:
         // a receive gives up after 100 ms and starts again: so stop is seen on an idle link as well
         const timeval tv = { 0, 100000 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        link_fd = fd;
         using remote_client = llama_moe_remote::remote_client;
         int32_t hdr[4 + 2*remote_client::KND];
         std::vector<float> x, reply;
+        // counts the request being serviced, from its header to its reply, whatever way it ends
+        struct in_service {
+            fake_box * b;
+            ~in_service() { b->in_flight.fetch_sub(1); }
+        };
         while (!stop.load()) {
             if (!recv_all(fd, hdr, sizeof hdr, stop)) {
+                link_fd = -1;
                 return; // the engine closed the link: its context is gone
             }
+            in_flight.fetch_add(1);
+            in_service guard{this};
             const uint32_t word0 = (uint32_t) hdr[0];
             const int k     = (int) (word0 & 0xffffu);
             const int ntok  = hdr[1];
@@ -798,9 +862,10 @@ private:
             }
             if (g_capture.load()) {
                 // against what the steps of the run fed that layer: every input of the request is one token's input
-                // of a step, and every pair's expert is one its token routed to in that step. A request can be
-                // serviced long after its step moved on, so every step is kept and a match against any counts: a
-                // lagged request is not counted as stale.
+                // of a step, and every pair's expert is one its token routed to in that step. A strict run matches
+                // the step in flight only (its boxes were drained before the step bumped, so every request belongs
+                // to it); the others match the last steps, and an input older than the window is counted separately,
+                // not as stale.
                 std::lock_guard<std::mutex> lock(g_step.m);
                 const step_capture::layer & L = g_step.l[layer];
                 if (L.by_step.empty()) {
@@ -808,21 +873,29 @@ private:
                 } else {
                     int step_of[8];
                     int token_of[8];
+                    const int cur = g_strict ? (int) (g_step.step - L.base) : -1; // by_step index of the step in flight
                     for (int t = 0; t < ntok; ++t) {
                         step_of[t]  = -1;
                         token_of[t] = -1;
-                        for (size_t s = 0; s < L.by_step.size() && token_of[t] < 0; ++s) {
-                            const step_capture::slot & S = L.by_step[s];
+                        for (int i = (int) L.by_step.size() - 1; i >= 0 && token_of[t] < 0; --i) { // newest first
+                            if (g_strict && i != cur) {
+                                continue;
+                            }
+                            const step_capture::slot & S = L.by_step[i];
                             for (int64_t j = 0; j < S.n_tokens; ++j) {
                                 if (memcmp(x.data() + (size_t) t*N_EMBD, S.x.data() + (size_t) j*N_EMBD, N_EMBD*sizeof(float)) == 0) {
-                                    step_of[t]  = (int) s;
+                                    step_of[t]  = i;
                                     token_of[t] = (int) j;
                                     break;
                                 }
                             }
                         }
                         if (token_of[t] < 0) {
-                            stale_inputs++;
+                            if (g_strict) {
+                                stale_inputs++;
+                            } else {
+                                not_in_window++;
+                            }
                         }
                     }
                     for (int r = 0; r < k; ++r) {
@@ -842,6 +915,8 @@ private:
                             if (g_sabotage && !routed && (size_t) j < S.dropped.size() && S.dropped[j] == e) {
                                 unrouted_dropped++; // a pair for the expert the capture's sabotage took out
                             }
+                        } else {
+                            continue; // no step the box may use matched the token: the routing cannot be checked
                         }
                         if (!routed) {
                             unrouted++;
@@ -868,9 +943,11 @@ private:
                 }
             }
             if (!send_all(fd, reply.data(), reply.size()*sizeof(float))) {
+                link_fd = -1;
                 return;
             }
         }
+        link_fd = -1;
     }
 };
 
@@ -1070,8 +1147,16 @@ static run_result run(llama_model * model, size_t n_slots, const std::string & c
     }
     // The wrong rows are answered inside the calls of the schedule only (see decode_schedule): the boxes are armed when
     // a call begins and disarmed once its logits are in. LLAMA_EXPERT_STORE_REMOTE_DISCARD and the like are the
-    // cache's own switches; these are the test's.
+    // cache's own switches; these are the test's. A strict run drains its boxes before the call's step bumps (see
+    // decode_schedule), so a request can only match the step it was posted in.
     const on_call_t on_call = [&boxes](int call, bool before) {
+        if (before && g_strict) {
+            for (fake_box * b : boxes) {
+                if (!b->drain(2000)) {
+                    GGML_ABORT("the boxes did not drain before a step of a strict run");
+                }
+            }
+        }
         for (fake_box * b : boxes) {
             if (before && (g_arm_at < 0 || call == g_arm_at)) {
                 b->arm();
@@ -1440,6 +1525,7 @@ int main(int argc, char ** argv) {
     if (const char * e = getenv("TEST_MOE_TIERS_ARM_AT")) {
         g_arm_at = atoi(e);
     }
+    g_strict_env = getenv("TEST_MOE_TIERS_STRICT") != nullptr;
 
     const std::vector<std::string> labels = schedule_labels();
     // of the single sequence: its prompt step (6 tokens), then its three one-token steps
@@ -1461,6 +1547,7 @@ int main(int argc, char ** argv) {
                 unsetenv("LLAMA_EXPERT_STORE_REMOTE_COLS");
             }
             g_sabotage = RUN_SABOT[k];
+            g_strict   = g_strict_env || RUN_STRICT[k];
             fake_box storage[2];
             std::vector<fake_box *> boxes;
             for (int i = 0; i < RUN_BOXES[k]; ++i) {
