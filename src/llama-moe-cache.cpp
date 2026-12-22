@@ -2035,13 +2035,16 @@ static void store_thp_populate(void * p, size_t size, bool regrow = false) {
 #endif
 }
 
-#if defined(__linux__)
-// the system's page size: the kernel maps the landing area in whole pages of this size
+// the system's page size: the kernel maps the landing area in whole pages of this size. Where there is no such query
+// (and no shared landing area: it needs Linux) it is the 4 KiB every store alignment already covers
 static size_t store_page_size() {
+#if defined(__linux__)
     const long page = sysconf(_SC_PAGESIZE);
     return page > 0 ? (size_t) page : 4096;
-}
+#else
+    return 4096;
 #endif
+}
 
 static void * store_region_alloc(size_t size, std::string & err, size_t hbm_bytes = 0, int landing_fd = -1, size_t landing_off = 0, bool thp_bank = false) {
 #if defined(__linux__)
