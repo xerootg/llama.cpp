@@ -552,7 +552,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         {
             // kernels read registered host memory in place where the fabric makes that fast: an integrated device
             // (GB10, Ryzen AI Max / Strix Halo) or a discrete one whose pageable access goes through the host page
-            // tables (over the coherent link); a PCIe device with HMM has the pointer but not the bandwidth
+            // tables (over a coherent CPU-GPU link); a PCIe device with HMM has the pointer but not the bandwidth
             int host_ptr = 0;
             int pageable = 0;
             int host_pt  = 0;

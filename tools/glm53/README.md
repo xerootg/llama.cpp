@@ -3,7 +3,7 @@
 `GGML_CUDA_MMVQ_EXACT_COLS=1` is read once per MMVQ type, default off; use a new process for each mode.
 For every multi-column MUL_MAT_ID reaching this MMVQ dispatcher, dispatch each column through the existing ncols=1 dispatcher.
 This preserves the device/type-dependent singleton nwarps (four on GB10 for these normal expert shapes), small-K decision, K stride, ordered shared-memory additions, warp reduction and fusion.
-Activation q8_1 quantization is unchanged: quantize.cu:54 reduces independent 32-element blocks; batch count changes grid.z and addresses, not arithmetic within a block.
+Activation q8_1 quantization is unchanged: ggml/src/ggml-cuda/quantize.cu (quantize_q8_1) reduces independent 32-element blocks; batch count changes grid.z and addresses, not arithmetic within a block.
 Quantized activation column offsets are in block_q8_1 units; IDs are in int32 units; outputs are in float units; bank offsets remain byte strides.
 Shared expert weights stay fixed and shared_dst advances by shared_stride_col_dst per column. Biases remain expert-indexed, not token-indexed.
 The ncols=1 dispatch and kernel are unchanged. All types reaching the MoE MMVQ dispatcher are covered; the harness below tests the original five-type corpus.
