@@ -389,6 +389,24 @@ inline uint64_t remote_ns() {
 inline std::atomic<int> remote_trace_sig{0};
 inline void remote_trace_on_sigusr1(int) { remote_trace_sig.store(1); }
 #endif
+// What to tell the user of a box that closed the link on its first request, before any reply: a box that does not
+// know the request's magic does that, every time. The hint follows the kind of request in flight. A batched request
+// (the batched tier, LLAMA_EXPERT_STORE_REMOTE_COLS) is known by its slot's flag, not by its token count: it carries
+// the box's distinct tokens, which can be one. With the batched tier on, the old wire is no way out for a single-token
+// request either, since it cannot carry that tier: the hint then says to unset the flag first.
+enum llama_moe_remote_closed_hint {
+    LLAMA_MOE_REMOTE_CLOSED_BATCHED,          // the box closed the link on a batched request
+    LLAMA_MOE_REMOTE_CLOSED_SINGLE_NO_OLD,    // ... on a single-token request, the batched tier on
+    LLAMA_MOE_REMOTE_CLOSED_SINGLE,           // ... on a single-token request, the batched tier off
+};
+
+inline llama_moe_remote_closed_hint llama_moe_remote_closed_hint_of(bool batched_inflight, bool client_batched) {
+    if (batched_inflight) {
+        return LLAMA_MOE_REMOTE_CLOSED_BATCHED;
+    }
+    return client_batched ? LLAMA_MOE_REMOTE_CLOSED_SINGLE_NO_OLD : LLAMA_MOE_REMOTE_CLOSED_SINGLE;
+}
+
 struct remote_trace_rec {
     int64_t  seq;
     int32_t  il, k, n_ok, flags;       // flags: 1 done by the deadline, 2 abandoned, 4 slot freed by a broken link
@@ -456,6 +474,7 @@ struct remote_client {
         std::vector<int32_t> phdr;     // { PF_MAGIC, npairs, ntok, seq, layer, T, nch, 0, (gid, tok, z, rank) x npairs }
         int              k = 0;        // rows the reply carries
         int              ntok = 1;     // inputs the request carries (batched protocol)
+        bool             cols = false; // a request of the batched tier (window nd): k pairs over ntok tokens
         std::vector<float> x;
         std::vector<float> rows;
         std::chrono::steady_clock::time_point t_post, t_done;
@@ -586,13 +605,32 @@ struct remote_client {
             return nullptr;
         }
         s.pf = false;
+        s.cols = false;
         return &s;
     }
+    // poller: a request of the batched tier (window nd). k pairs (global id, token) over nt distinct tokens, each
+    // token below nt naming its input in x (nt inputs of n_in floats); the reply is k rows
+    void set_cols(slot * s, uint32_t magic, int32_t il, int k, int nt, const int32_t * gids, const int32_t * toks, const float * x) const {
+        s->k = k;
+        s->ntok = nt;
+        s->cols = true;
+        s->hdr[0] = (int32_t) (magic | (uint32_t) k);
+        s->hdr[1] = nt;
+        s->hdr[2] = (int32_t) n_posts;
+        s->hdr[3] = il;
+        for (int r = 0; r < KND; ++r) {
+            s->hdr[4 + 2*r] = r < k ? gids[r] : 0;
+            s->hdr[5 + 2*r] = r < k ? toks[r] : 0;
+        }
+        memcpy(s->x.data(), x, (size_t) nt*n_in*sizeof(float));
+    }
+
     // poller: the header of a single-token request of k <= KMAX global expert ids (layer*n_expert + expert): the
     // window-nd wire (magic|k, ntok = 1, seq, layer, (gid, 0) x KND) or, without nd, the old 17-int one (k, gids)
     void set_single(slot * s, uint32_t magic, int32_t il, int k, const int32_t * gids) const {
         s->k = k;
         s->ntok = 1;
+        s->cols = false;
         if (nd) {
             s->hdr[0] = (int32_t) (magic | (uint32_t) k);
             s->hdr[1] = 1;
@@ -794,22 +832,26 @@ struct remote_client {
                 // the message names the kind of request the box closed on: both tiers share this link and the nd wire
                 bool batched_inflight = false;
                 for (const slot & s : slots) {
-                    batched_inflight = batched_inflight || (s.sent && !s.pf && s.ntok > 1);
+                    batched_inflight = batched_inflight || (s.sent && !s.pf && s.cols);
                 }
-                if (batched_inflight) {
+                switch (llama_moe_remote_closed_hint_of(batched_inflight, batched)) {
+                case LLAMA_MOE_REMOTE_CLOSED_BATCHED:
                     LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first batched request, "
                         "before any reply: it may not know the window-nd request (LLAMA_EXPERT_STORE_REMOTE_COLS=1) or this "
                         "engine's row-order magic; until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
-                } else if (batched) {
+                    break;
+                case LLAMA_MOE_REMOTE_CLOSED_SINGLE_NO_OLD:
                     LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first single-token request, "
                         "before any reply: it may not know the window-nd request or this engine's row-order magic. A box that speaks "
                         "only the old 17-int header cannot serve the batched tier: to use it for one-token steps, unset "
                         "LLAMA_EXPERT_STORE_REMOTE_COLS and set LLAMA_EXPERT_STORE_REMOTE_WIRE=old; until then its experts are read locally\n",
                         id, name.c_str(), host.c_str(), port);
-                } else {
+                    break;
+                default:
                     LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first single-token request, "
                         "before any reply: if this box speaks only the old 17-int header, set LLAMA_EXPERT_STORE_REMOTE_WIRE=old; "
                         "until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
+                    break;
                 }
             }
             pf_inflight = 0;
@@ -1036,6 +1078,9 @@ struct remote_client {
     slot * next_free() { return nullptr; }
     void post(slot * s) { GGML_UNUSED(s); }
     void set_single(slot * s, uint32_t magic, int32_t il, int k, const int32_t * gids) const { GGML_UNUSED(s); GGML_UNUSED(magic); GGML_UNUSED(il); GGML_UNUSED(k); GGML_UNUSED(gids); }
+    void set_cols(slot * s, uint32_t magic, int32_t il, int k, int nt, const int32_t * gids, const int32_t * toks, const float * x) const {
+        GGML_UNUSED(s); GGML_UNUSED(magic); GGML_UNUSED(il); GGML_UNUSED(k); GGML_UNUSED(nt); GGML_UNUSED(gids); GGML_UNUSED(toks); GGML_UNUSED(x);
+    }
     void ring() {}
     bool abandon(slot * s) { GGML_UNUSED(s); return false; }
     int collect(slot * s, int k, bool wait, bool & done) { GGML_UNUSED(s); GGML_UNUSED(k); GGML_UNUSED(wait); done = false; return 0; }

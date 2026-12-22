@@ -6147,26 +6147,22 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int off = remote_off[bx];
-            int tmap[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+            // the tokens the box's pairs name, numbered as they first appear, and their inputs one after the other
+            int tmap[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }; // a step has at most 8 tokens
+            static thread_local std::vector<float> xbuf;
+            xbuf.resize((size_t) (sizeof(tmap)/sizeof(tmap[0]))*rc.n_in);
+            int32_t toks[remote_client::KND];
             int nt = 0;
             for (int r = 0; r < k; ++r) {
                 const int c = rc_col[off + r];
                 if (tmap[c] < 0) {
                     tmap[c] = nt;
-                    memcpy(s->x.data() + (size_t) nt*rc.n_in, xin + (size_t) c*rc.n_in, (size_t) rc.n_in*sizeof(float));
+                    memcpy(xbuf.data() + (size_t) nt*rc.n_in, xin + (size_t) c*rc.n_in, (size_t) rc.n_in*sizeof(float));
                     nt++;
                 }
+                toks[r] = tmap[c];
             }
-            s->hdr[0] = (int32_t) (remote_nd_magic | (uint32_t) k);
-            s->hdr[1] = nt;
-            s->hdr[2] = (int32_t) rc.n_posts;
-            s->hdr[3] = il;
-            for (int r = 0; r < remote_client::KND; ++r) {
-                s->hdr[4 + 2*r] = r < k ? rc_gid[off + r] : 0;
-                s->hdr[5 + 2*r] = r < k ? tmap[rc_col[off + r]] : 0;
-            }
-            s->k = k;
-            s->ntok = nt;
+            rc.set_cols(s, remote_nd_magic, il, k, nt, rc_gid + off, toks, xbuf.data());
             s->tseq = -1;
             rc.post(s);
             remote_slot[bx] = s;
