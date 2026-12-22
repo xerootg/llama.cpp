@@ -552,7 +552,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         {
             // kernels read registered host memory in place where the fabric makes that fast: an integrated device
             // (GB10, Ryzen AI Max / Strix Halo) or a discrete one whose pageable access goes through the host page
-            // tables (NVLink-C2C); a PCIe device with HMM has the pointer but not the bandwidth
+            // tables (a coherent CPU-GPU link); a PCIe device with HMM has the pointer but not the bandwidth
             int host_ptr = 0;
             int pageable = 0;
             int host_pt  = 0;
@@ -1748,7 +1748,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc_backed(int d
 // the GPU reads and writes directly: anonymous mmap, optionally MADV_HUGEPAGE, bound to the NUMA nodes that have CPUs
 // when there is more than one node (on one such host node 1 is the HBM; this keeps the pages in host memory), populated
 // on the CPU so no GPU access ever faults, then cudaHostRegister'ed (the expert host bank's path, 345 GB/s over
-// NVLink-C2C in docs/uvm-experiment.md; cudaMallocManaged can migrate pages to HBM and cudaHostAlloc gives no node
+// the coherent link, in docs/uvm-experiment.md; cudaMallocManaged can migrate pages to HBM and cudaHostAlloc gives no node
 // control). With unified addressing the device address equals the host address. nullptr on failure.
 static ggml_backend_buffer_t ggml_backend_cuda_host_kv_buffer_alloc(int device, size_t size, int thp) {
 #if defined(__linux__)
@@ -4120,7 +4120,7 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
 // patch 0057: GGML_CUDA_KV_STAGE=1 (exact value, inert when unset). Prompt attention over a KV cache in
 // host memory (patch 0051, LLAMA_KV_HOST=1) first copies the viewed KV of the layer into a device scratch buffer and runs
 // the same kernel on the copy: the gather of a prompt ubatch re-reads the selected cells many times, which over
-// NVLink-C2C costs about half of the prefill speed (a CUDA host, window bi), while one streaming copy of the stream's KV
+// the coherent link costs about half of the prefill speed (a CUDA host, window bi), while one streaming copy of the stream's KV
 // costs ~1 ms per layer at 100k cells. Same kernel, same values: same bytes. Decode (fewer than
 // GGML_CUDA_KV_STAGE_MIN_TOKENS queries, default 32) reads the host memory directly as before. A copy larger than
 // GGML_CUDA_KV_STAGE_MAX_MIB (default 1024, a 1M-cell stream of 1 KiB cells) is not made. The scratch comes from the
