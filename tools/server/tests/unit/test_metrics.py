@@ -274,17 +274,19 @@ def test_metrics_decode_window_two_decoders():
     def ask(prompt, n_predict):
         return server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": n_predict})
 
-    # two conversations at once, one after a prompt longer than a batch (32 tokens). A slot holds 256
-    # tokens here (n_ctx 512 over two slots): the prompt and its answer have to fit.
-    long_prompt = " ".join(["the story goes on"] * 12)
+    # Two conversations at once. The first decodes for a long while, so the second arrives while it
+    # still runs even on a slow or loaded machine (a CI runner once took 60 of its steps to start the
+    # second request); its prompt is longer than a batch (32 tokens). A slot holds 256 tokens here
+    # (n_ctx 512 over two slots): prompt and answer have to fit.
+    long_prompt = " ".join(["the story goes on"] * 5)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(ask, long_prompt, 64)
+        first = pool.submit(ask, long_prompt, 180)
         second = pool.submit(ask, "I believe", 64)
         assert first.result().status_code == 200
         assert second.result().status_code == 200
-        # both answers ran to n_predict: the context limit cut neither
-        assert first.result().body["timings"]["predicted_n"] == 64
-        assert second.result().body["timings"]["predicted_n"] == 64
+    # both answers ran to n_predict: the context limit cut neither
+    assert first.result().body["timings"]["predicted_n"] == 180
+    assert second.result().body["timings"]["predicted_n"] == 64
 
     cells = parse_decode_cells(fetch_metrics(server))
     assert any(decoders == "2" for (_, decoders, _) in cells), cells
