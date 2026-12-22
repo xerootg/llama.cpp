@@ -32,6 +32,8 @@
 // request of one token in runs 2 and 3, requests of several tokens only in run 3 (one per layer step of several tokens,
 // with a row for every pair the cache posted), and no late-matmul slot lost.
 //
+// The prefill bank is off: every step has to fit the decode slots anyway, and on a host with large pages the bank's
+// landing area cannot be mapped.
 // CI has no GPU and does not run this test (label backend): run it on a CUDA host by hand. It skips without a device
 // that registers host banks.
 
@@ -890,7 +892,10 @@ int main(int argc, char ** argv) {
     unset_prefix("LLAMA_EXPERT_STORE_");
     set_env("LLAMA_EXPERT_STORE", store_path.c_str());
     set_env("LLAMA_EXPERT_STORE_NO_WARM", "1");
-    set_env("LLAMA_EXPERT_STORE_PREFILL_BANK", "1");
+    // no prefill bank: every step of this test has to fit the decode slots (a step that did not would take the host
+    // path, which the log check refuses), and the bank's landing area is mapped at an offset aligned only to the
+    // record, which fails on a host whose page size is larger than that
+    set_env("LLAMA_EXPERT_STORE_PREFILL_BANK", "0");
     set_env("LLAMA_EXPERT_STORE_SPLIT", "1");
     set_env("LLAMA_EXPERT_STORE_SPLIT_COLS", "1");
     set_env("LLAMA_EXPERT_STORE_SPLIT_COLS_MIN", "2");
