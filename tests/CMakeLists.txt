@@ -490,6 +490,9 @@ if (NOT WIN32)
     llama_build_and_test(test-moe-remote.cpp  LABEL behavior  LINK llama)
     # the expert store's bank size must not change the logits (batch-invariant contract); the CUDA/HIP leg needs a GPU
     llama_build_and_test(test-moe-bank-invariant.cpp LABEL "behavior backend")
+    # the expert store's two remote tiers next to a server without boxes must give the same logits; it needs a CUDA/HIP
+    # device that registers host banks, so CI does not run it (label backend): run it on such a host by hand
+    llama_build_and_test(test-moe-remote-tiers.cpp LABEL "behavior backend")
     # expert store backend fallback warning and LLAMA_EXPERT_STORE_STRICT_BACKEND=1
     llama_build_and_test(test-moe-store-backend.cpp LABEL behavior)
 endif()
