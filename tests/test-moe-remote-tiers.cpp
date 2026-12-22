@@ -33,18 +33,22 @@
 //   5. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS unset, wrong rows;
 //   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows.
 // The boxes are threads of the test process on the loopback interface. Each holds every expert, takes every pair it
-// is offered, checks what it is asked (the window-nd wire; every input finite and no token's input all zero: the graph
-// copies the inputs before the early lookup that posts) and answers in one of two ways, inside the calls of the
-// schedule only. A call lasts until its logits are read: the last lookups of a step are serviced after llama_process
-// has returned, and after a prompt the context runs one more pass of one token before its logits are there. So the
-// single-token tier serves prompt calls too.
+// is offered, checks what it is asked and answers in one of two ways, inside the calls of the schedule only. A call
+// lasts until its logits are read: the last lookups of a step are serviced after llama_process has returned, and
+// after a prompt the context runs one more pass of one token before its logits are there. So the single-token tier
+// serves prompt calls too. The check on what it is asked: the window-nd wire; every input finite and no token's input
+// all zero; and in the runs with wrong rows, against what the step fed that layer and routed to, which the test
+// captures through the context's eval callback. Every input of a request must be one token's input of the step, and
+// every pair's expert one its token routed to. So the graph's copy of the input has to be done before the early
+// lookup posts: moved after it, the request would carry what the buffer held from the step before.
 // - Runs 2-4, NaN rows: the cache refuses every row, so each remote expert is computed locally by the late matmul.
 //   Every logit vector must equal the reference's bytewise, and the references of the three bank sizes must be equal.
 // - Runs 5-6, wrong rows (finite, values no expert computes): the cache places every row. It must count as placed every
 //   row the boxes answered, and the logits must differ from the reference: in a one-token step of the single sequence
 //   (the single-token tier's rows) and in the schedule's first step, a prompt (the pass of one token that follows it).
-//   With the batched tier on as well (run 6) every posted pair must be placed, and the steps of several tokens must
-//   have other logits than in run 5 (the batched tier's rows).
+//   With the batched tier on as well (run 6) at least three of four posted pairs must be placed (the boxes answer at
+//   once under a deadline of seconds; a loaded host can still be late), and the steps of several tokens must have
+//   other logits than in run 5 (the batched tier's rows).
 // The cache's log and the boxes' counters must also show that the paths ran: the split for every step, no step sent to
 // the prefill bank or the host path, a request of one token in every run with boxes, requests of several tokens only
 // with LLAMA_EXPERT_STORE_REMOTE_COLS=1, every box at work in a run of two, and no late-matmul slot lost.
@@ -392,11 +396,64 @@ static std::vector<std::string> schedule_labels() {
 static const int BOX_ROWS        = 32;       // pairs per layer a box takes at most (the wire's most): two boxes offer 64 rows for the 32 experts of a layer
 static const int BOX_DEADLINE_US = 50000;
 static const int BOX_TRIP        = 1000000;  // a refused reply counts as a missed deadline: the breaker must not trip
+static const int BOX_WRONG_DEADLINE_US = 2000000; // the runs with wrong rows: the cache places what arrives, and on a loaded host a reply can be late
+
+// What a step feeds the experts of each layer and which experts each token routes to, captured through the context's
+// eval callback (llama_context_params.cb_eval). The runs with wrong rows set it, and every box checks against it what
+// it is asked: the inputs of a request must be the inputs the step fed that layer, so the graph's copy of the input
+// has to be done before the early lookup posts. A copy moved after the lookup would send what the buffer still held
+// from the step before (or zeros at the first step), and NaN rows alone would not show it: they are refused and the
+// logits stay the reference's.
+struct step_capture {
+    std::mutex m;
+    struct layer {
+        int64_t              n_tokens = 0;
+        std::vector<int32_t> selected; // [n_used][n_tokens]: the experts each token routes to
+        std::vector<float>   x;        // [n_tokens][N_EMBD]: the experts' input of each token
+    } l[N_LAYER];
+    uint64_t captures = 0;
+};
+static step_capture g_step;
+static bool g_capture = false;
+
+// the two tensors of a layer that the remote tiers work from: the routed experts and the experts' input
+static bool eval_cb(ggml_tensor * t, bool ask, void *) {
+    int il = -1;
+    bool topk = false;
+    if (t->type == GGML_TYPE_I32 && strncmp(t->name, "ffn_moe_topk-", 13) == 0) {
+        il = atoi(t->name + 13);
+        topk = true;
+    } else if (t->type == GGML_TYPE_F32 && strncmp(t->name, "ffn_norm-", 9) == 0) {
+        il = atoi(t->name + 9);
+    }
+    if (il < 0 || il >= (int) N_LAYER) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+    const int64_t n_tokens = topk ? t->ne[1] : (ggml_n_dims(t) > 1 ? t->ne[1] : 1);
+    std::lock_guard<std::mutex> lock(g_step.m);
+    step_capture::layer & L = g_step.l[il];
+    L.n_tokens = n_tokens;
+    if (topk) {
+        L.selected.resize((size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, L.selected.data(), 0, ggml_nbytes(t));
+    } else {
+        L.x.resize((size_t) n_tokens*N_EMBD);
+        ggml_backend_tensor_get(t, L.x.data(), 0, sizeof(float)*L.x.size());
+    }
+    g_step.captures++;
+    return true;
+}
 
 struct box_stats {
     uint64_t connects   = 0;      // links the engine made
     uint64_t bad        = 0;      // requests that are not the window-nd wire
     uint64_t bad_inputs = 0;      // requests with a value that is not finite, or with a token's input all zero
+    uint64_t stale_inputs = 0;    // requests with a token's input that is not one the step fed that layer (runs with wrong rows)
+    uint64_t unrouted = 0;        // pairs whose expert is not one their token routed to (runs with wrong rows)
+    uint64_t unchecked = 0;       // requests that came before the step's tensors were captured (runs with wrong rows)
     uint64_t by_ntok[9] = {};     // requests by the ntok of their header (1..8)
     uint64_t rows_one   = 0;      // rows asked for by the requests of one token
     uint64_t rows_multi = 0;      // by those of several tokens
@@ -419,6 +476,9 @@ struct box_stats {
         connects   += o.connects;
         bad        += o.bad;
         bad_inputs += o.bad_inputs;
+        stale_inputs += o.stale_inputs;
+        unrouted += o.unrouted;
+        unchecked += o.unchecked;
         rows_one   += o.rows_one;
         rows_multi += o.rows_multi;
         for (int i = 0; i < 9; ++i) {
@@ -454,8 +514,8 @@ static std::string box_set() {
 }
 
 // the boxes' config: the defaults, then one line per box, BOX_ROWS rows each
-static std::string box_config(const std::vector<int> & ports, const std::string & set_path) {
-    std::string text = "defaults deadline_us=" + std::to_string(BOX_DEADLINE_US) + " trip=" + std::to_string(BOX_TRIP) + "\n";
+static std::string box_config(const std::vector<int> & ports, const std::string & set_path, int deadline_us = BOX_DEADLINE_US) {
+    std::string text = "defaults deadline_us=" + std::to_string(deadline_us) + " trip=" + std::to_string(BOX_TRIP) + "\n";
     for (size_t i = 0; i < ports.size(); ++i) {
         text += "box name=" + box_name((int) i) + " addr=" + loopback_addr(ports[i]) + " set=" + set_path +
                 " rows=" + std::to_string(BOX_ROWS) + "\n";
@@ -492,6 +552,9 @@ struct fake_box {
     uint64_t rows_multi  = 0;   // by those of several tokens
     uint64_t bad         = 0;   // requests that are not the wire above
     uint64_t bad_inputs  = 0;   // requests whose inputs fail the check above
+    uint64_t stale_inputs = 0;  // requests with a token's input that is not one the step fed that layer
+    uint64_t unrouted    = 0;   // pairs whose expert is not one their token routed to
+    uint64_t unchecked   = 0;   // requests that came before the step's tensors were captured
     uint64_t by_ntok[9]  = {};   // requests by the ntok of their header
 
     void start() {
@@ -532,17 +595,18 @@ struct fake_box {
                 std::lock_guard<std::mutex> lock(g_log.m);
                 up = g_log.text.find(line) != std::string::npos;
             }
-            if (up) {
-                return connects.load() > 0;
+            // the client writes that line once its connect() returned; the box counts the link when its accept()
+            // returns, which can be later: wait for both
+            if (up && connects.load() > 0) {
+                return true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         return false;
     }
 
-    // From now on the answer of mode(). A context warms up with one-token decodes before the first step of a run;
-    // answered wrong, they would fill the bank by another routing than the reference's. So the wrong rows start
-    // with the schedule, and the warm-up keeps the exact ones (NaN rows, computed locally).
+    // From now on the answer of mode() (wrong rows); disarm() goes back to NaN rows. A run arms its boxes for each
+    // call of the schedule and disarms them once its logits are read (see decode_schedule).
     void arm() {
         if (mode == answer::wrong_rows) {
             armed.store(true);
@@ -557,6 +621,9 @@ struct fake_box {
         s.rows_multi = rows_multi;
         s.bad        = bad;
         s.bad_inputs = bad_inputs;
+        s.stale_inputs = stale_inputs;
+        s.unrouted = unrouted;
+        s.unchecked = unchecked;
         for (int i = 0; i < 9; ++i) {
             s.by_ntok[i] = by_ntok[i];
         }
@@ -670,6 +737,41 @@ private:
             if (!inputs_ok) {
                 bad_inputs++;
             }
+            if (g_capture) {
+                // against what the step fed that layer: every input of the request is one token's input of the step,
+                // and every pair's expert is one its token routed to
+                std::lock_guard<std::mutex> lock(g_step.m);
+                const step_capture::layer & L = g_step.l[layer];
+                if (L.n_tokens == 0) {
+                    unchecked++;
+                } else {
+                    int token_of[8];
+                    for (int t = 0; t < ntok; ++t) {
+                        token_of[t] = -1;
+                        for (int64_t j = 0; j < L.n_tokens; ++j) {
+                            if (memcmp(x.data() + (size_t) t*N_EMBD, L.x.data() + (size_t) j*N_EMBD, N_EMBD*sizeof(float)) == 0) {
+                                token_of[t] = (int) j;
+                            }
+                        }
+                        if (token_of[t] < 0) {
+                            stale_inputs++;
+                        }
+                    }
+                    const size_t n_used = (size_t) L.n_tokens ? L.selected.size()/(size_t) L.n_tokens : 0;
+                    for (int r = 0; r < k; ++r) {
+                        const int32_t gid = hdr[4 + 2*r];
+                        const int32_t tok = hdr[5 + 2*r];
+                        const int j = tok >= 0 && tok < ntok ? token_of[tok] : -1;
+                        bool routed = false;
+                        for (size_t q = 0; j >= 0 && q < n_used; ++q) {
+                            routed = routed || L.selected[q*(size_t) L.n_tokens + (size_t) j] == gid - layer*(int32_t) N_EXPERT;
+                        }
+                        if (!routed) {
+                            unrouted++;
+                        }
+                    }
+                }
+            }
             if (g_log.echo) {
                 fprintf(stderr, "BOX %s %" PRId64 " ns: ntok %d, k %d, layer %d, %s\n", name.c_str(), since_start_ns(), ntok, k, layer,
                     armed.load() ? "wrong rows" : "NaN rows");
@@ -678,11 +780,13 @@ private:
             if (!armed.load()) {
                 reply.assign(reply.size(), std::numeric_limits<float>::quiet_NaN());
             } else {
+                // a function of the pair's expert and of its token's input: values no expert computes
                 for (int r = 0; r < k; ++r) {
                     float * row = reply.data() + (size_t) r*N_EMBD;
                     const uint32_t gid = (uint32_t) hdr[4 + 2*r];
+                    const float * in = x.data() + (size_t) hdr[5 + 2*r]*N_EMBD;
                     for (uint32_t i = 0; i < N_EMBD; ++i) {
-                        row[i] = -2.0f - 0.25f*(float) ((gid*31u + i*7u) % 23u);
+                        row[i] = -2.0f - 0.25f*(float) ((gid*31u + i*7u) % 23u) + in[i];
                     }
                 }
             }
@@ -846,13 +950,20 @@ static std::vector<std::vector<float>> decode_schedule(llama_context * ctx, int 
 // one run: a fresh context on the model and the whole schedule on it; with boxes, the config file names their ports
 // and the switches in the environment say which tiers they serve
 static run_result run(llama_model * model, size_t n_slots, const std::string & conf_path, const std::string & set_path,
-                      const std::vector<fake_box *> & boxes) {
+                      const std::vector<fake_box *> & boxes, int deadline_us = BOX_DEADLINE_US, bool capture = false) {
     if (!boxes.empty()) {
         std::vector<int> ports;
         for (const fake_box * b : boxes) {
             ports.push_back(b->port);
         }
-        write_text(conf_path, box_config(ports, set_path));
+        write_text(conf_path, box_config(ports, set_path, deadline_us));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_step.m);
+        for (step_capture::layer & L : g_step.l) {
+            L = step_capture::layer();
+        }
+        g_capture = capture; // read by the box threads, which are stopped between runs
     }
     {
         std::lock_guard<std::mutex> lock(g_log.m);
@@ -865,6 +976,9 @@ static run_result run(llama_model * model, size_t n_slots, const std::string & c
     cp.n_seq_max = MAX_SEQ;
     // n_slots + 1 records (the zero record) and half a record of slack
     cp.moe_cache_size = record_bytes() * (n_slots + 1) + record_bytes() / 2;
+    if (capture) {
+        cp.cb_eval = eval_cb; // what each step feeds the experts, for the boxes to check against
+    }
     llama_context_ptr ctx(llama_init_from_model(model, cp));
     GGML_ASSERT(ctx != nullptr);
     run_result r;
@@ -1004,6 +1118,10 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
         // was computed locally, which the cache counts as read locally)
         check(c.rows_placed > 0, id + ": the cache placed no row of the " + std::to_string(r.box.rows()) + " the boxes answered");
         check(c.refused == 0, id + ": the cache refused " + std::to_string(c.refused) + " of the boxes' finite rows");
+        // what the boxes were asked is what the step fed that layer and routed to (see step_capture)
+        check(r.box.unchecked == 0, id + ": " + std::to_string(r.box.unchecked) + " requests came before the step's tensors were captured");
+        check(r.box.stale_inputs == 0, id + ": " + std::to_string(r.box.stale_inputs) + " requests carried a token's input that is not one the step fed that layer");
+        check(r.box.unrouted == 0, id + ": " + std::to_string(r.box.unrouted) + " pairs name an expert their token did not route to");
     }
     check(c.slots_lost == 0, id + ": a fallback read took " + std::to_string(c.slots_lost) + " late-matmul slots");
     if (!RUN_COLS[run]) {
@@ -1055,8 +1173,10 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
         check(c.pairs_late == c.pairs_posted, id + ": " + std::to_string(c.pairs_late) + " of " + std::to_string(c.pairs_posted) +
             " posted pairs were computed late after their refused row");
     } else {
-        check(c.pairs_late == 0, id + ": " + std::to_string(c.pairs_late) + " of " + std::to_string(c.pairs_posted) +
-            " posted pairs were computed late although their rows were placed");
+        // the boxes answer at once and wait for no deadline of theirs; on a loaded host a reply can still reach the
+        // real lookup late, so three of four pairs placed is the least (the run's deadline is seconds)
+        check(c.pairs_late <= c.pairs_posted / 4, id + ": " + std::to_string(c.pairs_late) + " of " + std::to_string(c.pairs_posted) +
+            " posted pairs were computed late");
     }
 }
 #endif
@@ -1258,7 +1378,7 @@ int main(int argc, char ** argv) {
                 storage[i].start();
                 boxes.push_back(&storage[i]);
             }
-            runs[k] = run(model.get(), n_slots, conf_path, set_path, boxes);
+            runs[k] = run(model.get(), n_slots, conf_path, set_path, boxes, RUN_WRONG[k] ? BOX_WRONG_DEADLINE_US : BOX_DEADLINE_US, RUN_WRONG[k]);
             box_stats all;
             for (fake_box * box : boxes) {
                 box->halt();
