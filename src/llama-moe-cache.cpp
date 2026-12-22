@@ -2035,6 +2035,14 @@ static void store_thp_populate(void * p, size_t size, bool regrow = false) {
 #endif
 }
 
+#if defined(__linux__)
+// the system's page size: the kernel maps the landing area in whole pages of this size
+static size_t store_page_size() {
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? (size_t) page : 4096;
+}
+#endif
+
 static void * store_region_alloc(size_t size, std::string & err, size_t hbm_bytes = 0, int landing_fd = -1, size_t landing_off = 0, bool thp_bank = false) {
 #if defined(__linux__)
     const size_t mapped_size = size;
@@ -2061,6 +2069,14 @@ static void * store_region_alloc(size_t size, std::string & err, size_t hbm_byte
         p = (void *) aligned;
     }
     if (landing_fd >= 0) {
+        // whole pages, or nothing: the kernel refuses an offset between pages, and a length it has to round up would
+        // make the mapping cover the pages after the region as well
+        const size_t page = store_page_size();
+        if (landing_off > size || landing_off % page != 0 || (size - landing_off) % page != 0) {
+            munmap(p, mapped_size);
+            err = "the landing area's offset and size are not multiples of the system page size";
+            return nullptr;
+        }
         if (mmap((char *) p + landing_off, size - landing_off, PROT_READ | PROT_WRITE,
                  MAP_SHARED | MAP_FIXED, landing_fd, 0) == MAP_FAILED) {
             err = strerror(errno);
@@ -3818,7 +3834,9 @@ struct llama_moe_cache::impl {
                         g.byte_stride = false;
                     }
                 }
-                const size_t align = thp_bank ? store_thp_size : 4096;
+                // with the prefill bank on, every slot is a multiple of the system page size: the landing area that follows
+                // the zero record is mapped from a shared file, which needs whole pages
+                const size_t align = llama_moe_cache_landing_align(prefill_bank, thp_bank ? store_thp_size : 4096, store_page_size());
                 if (g.record_size > SIZE_MAX - align) { throw std::runtime_error("expert store: slot stride overflow"); }
                 g.slot_stride = GGML_PAD(g.record_size, align);
                 while (!g.byte_stride && std::any_of(g.ref.begin(), g.ref.end(), [&](const ggml_tensor * t) {
@@ -4018,7 +4036,9 @@ struct llama_moe_cache::impl {
         if (prefill_bank) {
             for (group & g : groups) {
                 g.prefill_slots = g.ref[0]->ne[2];
-                landing_bytes = std::max(landing_bytes, GGML_PAD((size_t) g.prefill_slots*g.slot_stride + 512, (size_t) 4096));
+                // whole pages too: the kernel would round a length between pages up, over the pages after the region
+                landing_bytes = std::max(landing_bytes, GGML_PAD((size_t) g.prefill_slots*g.slot_stride + 512,
+                    llama_moe_cache_landing_align(true, 4096, store_page_size())));
             }
 #if defined(__linux__)
             landing.fd = (int) syscall(SYS_memfd_create, "moe-prefill-landing", 0);
