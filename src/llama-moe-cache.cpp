@@ -6035,12 +6035,13 @@ struct llama_moe_cache::impl {
     }
 
     // window nd: choose the layer's remote experts for an N-token step (per box at most remote_box_rows pairs; experts
-    // used by one token first: the box's cost is per pair, the Spark's saving per expert), lay out the pairs grouped by
+    // used by one token first: the box's cost is per pair, the host's saving per expert), lay out the pairs grouped by
     // box (rc_*), reset the remote merge positions to the scratch row and post. Returns the pairs posted (0: none);
     // rc_mark[x] = box + 1 for the chosen experts (the caller clears it).
     size_t remote_select_cols(int32_t il, group & g, const int32_t * ids_data, size_t n_ids, size_t n_union) {
         layer & l = layers[il];
         int32_t * rm = (int32_t *) l.cols_rmerge_map->data;
+        GGML_ASSERT(remote_cols_rmax <= l.cols_rmerge_map->ne[1]); // a merge row for every remote row (the boxes' rows in all)
         for (int r = 0; r < remote_cols_rmax; ++r) {
             rm[r] = n_expert_used; // col 0's scratch row
         }
@@ -6178,7 +6179,9 @@ struct llama_moe_cache::impl {
 
     // window nd, at the real lookup: wait for each box until its deadline, place the rows that arrived, and give every
     // pair that did not arrive to the late matmul (all positions of its expert; an expert that is not resident is read
-    // here first). A pair that arrived and whose expert is also computed late gets the same bits twice.
+    // here first). A pair that arrived whose expert is also computed late keeps its merge position aimed at its remote
+    // row, and the late matmul computes that position too: the graph's post (ggml_set_rows) replaces the late matmul's
+    // row with the box's, it does not add to it.
     void remote_resolve_cols(int32_t il, layer & l, group & g) {
         const auto t0 = std::chrono::steady_clock::now();
         const size_t row = (size_t) l.cols_remote_rows->ne[0];
