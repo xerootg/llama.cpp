@@ -2409,7 +2409,7 @@ struct llama_moe_cache::impl {
         // their merge rows (column*9 + the token's expert, or the scratch row)
         ggml_tensor * cols_remote_x    = nullptr; // F32 [8*n_in]
         ggml_tensor * cols_remote_rows = nullptr; // F32 [n_out, remote_cols_rmax]
-        ggml_tensor * cols_rmerge_map  = nullptr; // I32 [1, n_expert], by remote row
+        ggml_tensor * cols_rmerge_map  = nullptr; // I32 [1, max(n_expert, remote_cols_rmax)], by remote row
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
     };
 
@@ -4373,7 +4373,8 @@ struct llama_moe_cache::impl {
                         if (remote_cols && split_cols) {
                             l.cols_remote_x    = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, n_in*8);
                             l.cols_remote_rows = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_F32, n_out, remote_cols_rmax);
-                            l.cols_rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                            // by remote row, and the boxes' rows in all can exceed the experts (two boxes of 32 rows for 32)
+                            l.cols_rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, std::max<int64_t>(g.ref[0]->ne[2], remote_cols_rmax));
                             ggml_format_name(l.cols_remote_x,    "moe_cache.cols_remote_x-%d", il);
                             ggml_format_name(l.cols_remote_rows, "moe_cache.cols_remote_rows-%d", il);
                             ggml_format_name(l.cols_rmerge_map,  "moe_cache.cols_rmerge_map-%d", il);
@@ -4561,7 +4562,8 @@ struct llama_moe_cache::impl {
                     memset(l.remote_x->data, 0, ggml_nbytes(l.remote_x));
                     if (l.cols_remote_x != nullptr) {
                         // the batched tier's: every merge position is column 0's scratch row, the rows and inputs are zero
-                        ggml_backend_tensor_set(l.cols_rmerge_map, m.data(), 0, ggml_nbytes(l.cols_rmerge_map));
+                        std::vector<int32_t> mc((size_t) l.cols_rmerge_map->ne[1], n_expert_used);
+                        ggml_backend_tensor_set(l.cols_rmerge_map, mc.data(), 0, ggml_nbytes(l.cols_rmerge_map));
                         memset(l.cols_remote_rows->data, 0, ggml_nbytes(l.cols_remote_rows));
                         memset(l.cols_remote_x->data, 0, ggml_nbytes(l.cols_remote_x));
                     }
