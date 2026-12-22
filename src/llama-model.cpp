@@ -2027,7 +2027,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    // kimi-k3-spark patch 0003: with an expert store the host experts are read from the store with O_DIRECT
+    // patch 0003: with an expert store the host experts are read from the store with O_DIRECT
     // and never from the mapping, so keep them out of its prefetch (a MAP_POPULATE of ~545 GB that only
     // evicts itself again); the spine and any RPC-bound experts are still prefetched
     if (const char * store = getenv("LLAMA_EXPERT_STORE"); store != nullptr && store[0] != '\0' && ml.use_mmap) {
@@ -2203,7 +2203,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
 #if defined(__linux__) && defined(MADV_PAGEOUT)
-    // kimi-k3-spark patch 0003: with the expert store the mapping serves nothing after the load (the spine was
+    // patch 0003: with the expert store the mapping serves nothing after the load (the spine was
     // copied to the device, the experts come from the store), so give its page cache back right away: the MoE
     // cache is sized against that RAM. A CPU tensor still in the mapping (the token embeddings) faults its page
     // back in when read. LLAMA_EXPERT_STORE_KEEP_PAGE_CACHE=1 keeps it.

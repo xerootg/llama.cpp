@@ -1,9 +1,9 @@
 // Batch-invariant contract, bank size: the logits of a prompt and of the decode after it must not depend on the size
 // of the MoE expert bank (--moe-cache-mib). The expert store serves a ubatch from the decode
 // slots only if they can hold every expert it may select (llama_moe_cache::get_slot_map), so the bank size decides
-// which path a 4-32-token ubatch takes. Before the fix a ubatch the slots could not hold left the bank and ran the
-// host path (the CPU's MUL_MAT_ID from the host weights) while a larger bank ran it on the GPU: two arithmetics,
-// different logits (GLM-5.3-Flash on the Spark: a ~30-token prompt gave another md5 at 45000 MiB than at 78000).
+// which path a 4-32-token ubatch takes. Before the fix a ubatch the slots could not hold left the bank and ran the host
+// path (the CPU's MUL_MAT_ID from the host weights) while a larger bank ran it on the GPU: two arithmetics, different
+// logits (GLM-5.3-Flash on a unified-memory host: a ~30-token prompt gave another md5 at 45000 MiB than at 78000).
 //
 // The test builds a tiny llama MoE (32 experts, 4 used, Q4_K experts) and its K3XS expert store, then decodes prompts
 // of 6, 12 and 24 tokens plus three greedy decode steps after each, with banks of 64, 28 and 12 slots, and compares
@@ -170,7 +170,7 @@ static void build_model_and_store(const std::filesystem::path & dir, const std::
     }
     GGML_ASSERT(gguf_write_to_file(dst_g.get(), gguf_path.c_str(), false));
 
-    // K3XS v1 (format: kimi-k3-spark tools/repack-experts.py): header, index at 4096, then per layer n_expert
+    // K3XS v1 (format: the store's repack tool, repack-experts.py): header, index at 4096, then per layer n_expert
     // records of gate | up | down, each padded to 4096
     const size_t g_bytes = ggml_row_size(EXP_TYPE, N_EMBD) * N_FF;
     const size_t u_bytes = g_bytes;

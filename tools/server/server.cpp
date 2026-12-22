@@ -197,7 +197,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         params.server_connect_code.clear();
     }
 
-    // kimi-k3-spark patch 0055: client classes add their keys to the accepted API keys before the HTTP server copies them
+    // patch 0055: client classes add their keys to the accepted API keys before the HTTP server copies them
     try {
         server_client_classes_load(params);
     } catch (const std::exception & e) {

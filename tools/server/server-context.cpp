@@ -278,7 +278,7 @@ struct server_batch {
     }
 };
 
-// kimi-k3-spark patch 0055: per-client priority (see server-context.h)
+// patch 0055: per-client priority (see server-context.h)
 namespace {
 struct server_client_class {
     int         priority = 0;
@@ -372,7 +372,7 @@ int server_client_priority(const std::map<std::string, std::string> & headers, s
     return it->second.priority;
 }
 
-// kimi-k3-spark patch 0070: exact speculative decoding.
+// patch 0070: exact speculative decoding.
 //
 // LLAMA_SPEC_EXACT=1 (exact value, inert when unset) makes speculation invisible in the output: a slot's bytes are the
 // same with and without drafts, alone and batched. Three parts:
@@ -413,12 +413,12 @@ static int server_spec_exact_cols() {
     return cols;
 }
 
-// kimi-k3-spark patch 0070: the draft context shares the expert store and the backend's host-bank mailbox with the
+// patch 0070: the draft context shares the expert store and the backend's host-bank mailbox with the
 // target context, and its catch-up decode (common_speculative_process, after every target batch) is launched without
 // a synchronize. If it is still on the GPU when the target's next decode reaches its first expert lookup, the two
 // contexts' requests collide in the mailbox: wrong experts in a lookup, or the expert store's abort ("has slot -1
-// after the plan"; seen once on the Spark, window mtp2 leg S3). So the draft context is synchronized before every
-// target decode. LLAMA_SPEC_DFT_SYNC=0 turns that off (only to demonstrate the collision; the backend then aborts
+// after the plan"; seen once on a unified-memory host, window mtp2 leg S3). So the draft context is synchronized before
+// every target decode. LLAMA_SPEC_DFT_SYNC=0 turns that off (only to demonstrate the collision; the backend then aborts
 // by itself unless GGML_CUDA_HOST_BANK_OWNER_CHECK=0).
 static bool server_spec_dft_sync() {
     static const bool on = [] {
@@ -1402,7 +1402,7 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
-    // kimi-k3-spark patch 0061: a lower class's prompt ubatch computed in pieces (LLAMA_PREFILL_SLICE_LAYERS) while a
+    // patch 0061: a lower class's prompt ubatch computed in pieces (LLAMA_PREFILL_SLICE_LAYERS) while a
     // higher class generates, so the higher class keeps most of its decode speed and the prompt still moves:
     // the pieces get LLAMA_PREFILL_SLICE_SHARE (default 0.12) of the time while a higher class is generating.
     server_slot * pp_slot      = nullptr; // the slot whose prompt ubatch is pending
@@ -4173,10 +4173,10 @@ private:
         return v;
     }
 
-    // kimi-k3-spark patch 0064: LLAMA_PREFILL_SLICE_SHARE_SAME (default 0 = off): the share of the time a prompt gets
+    // patch 0064: LLAMA_PREFILL_SLICE_SHARE_SAME (default 0 = off): the share of the time a prompt gets
     // while a client of its own class is generating. Off, the prompt is read first and that client's answer stops
-    // until it is done (a 64k prompt: 49 s on the GH200; a 190k prompt: 12 minutes on the Spark). With 0.5 the prompt
-    // and the answers each get half the time.
+    // until it is done (a 64k prompt: 49 s on a CUDA host; a 190k prompt: 12 minutes on a unified-memory host).
+    // With 0.5 the prompt and the answers each get half the time.
     static double pp_share_same() {
         static const double v = [] {
             const char * e = std::getenv("LLAMA_PREFILL_SLICE_SHARE_SAME");
@@ -4186,7 +4186,7 @@ private:
         return v;
     }
 
-    // kimi-k3-spark patch 0065: LLAMA_PREFILL_TURNS=1: prompts of one class take turns, one ubatch each (the prompt
+    // patch 0065: LLAMA_PREFILL_TURNS=1: prompts of one class take turns, one ubatch each (the prompt
     // that waited longest goes next; a new prompt goes first), instead of each prompt running to its end before the
     // next one starts. A short prompt then waits for one ubatch of a long one, not for all of it. Every ubatch is
     // computed the same way whenever it runs (0055 already relies on this for a higher class's prompt).
@@ -4195,7 +4195,7 @@ private:
         return on;
     }
 
-    // kimi-k3-spark patch 0072: LLAMA_PREFILL_SHORT_FIRST=1 (with LLAMA_PREFILL_TURNS=1): a prompt whose rest fits in
+    // patch 0072: LLAMA_PREFILL_SHORT_FIRST=1 (with LLAMA_PREFILL_TURNS=1): a prompt whose rest fits in
     // one ubatch goes before a prompt that needs more, the one with the fewest tokens left first. The server reads a
     // prompt in two ubatches at least (all but its last tokens, a checkpoint, then the tail), and with the turns
     // alone the tail of a short prompt waited for a whole ubatch of a long prompt that arrived after it (a new
@@ -4213,14 +4213,14 @@ private:
         return slot.state == SLOT_STATE_STARTED ? n : std::max<int64_t>(0, n - (int64_t) slot.prompt.n_tokens());
     }
 
-    // kimi-k3-spark patch 0074: LLAMA_PREFILL_SLICE_SAME_FREE=<tokens> (default 0 = off): a prompt with at most that
+    // patch 0074: LLAMA_PREFILL_SLICE_SAME_FREE=<tokens> (default 0 = off): a prompt with at most that
     // many tokens left is not held to LLAMA_PREFILL_SLICE_SHARE_SAME, it is read at once as without the pieces. The
     // same-class share exists so that answers do not stop while a long prompt is read; for a prompt of a few tokens
     // there is nothing to protect (the answers wait for one or two short ubatches, as they always did), and holding
-    // it back costs time: the clients that already generate run in smaller batches until it has joined them (three
-    // to five short prompts arriving together: 1.2 to 2.6 % of a 256-token round on the GH200 in window nc6, 1.3 to
-    // 3 % on the Spark in window nc-s2). The share against a higher class (LLAMA_PREFILL_SLICE_SHARE) is not
-    // touched, and the prompt's time still counts in the accounts.
+    // it back costs time: the clients that already generate run in smaller batches until it has joined them (three to
+    // five short prompts arriving together: 1.2 to 2.6 % of a 256-token round on a CUDA host, 1.3 to 3 % on a
+    // unified-memory host). The share against a higher class (LLAMA_PREFILL_SLICE_SHARE) is not touched, and the
+    // prompt's time still counts in the accounts.
     static int64_t pp_same_free() {
         static const int64_t v = std::max(0, env_int("LLAMA_PREFILL_SLICE_SAME_FREE", 0));
         return v;
@@ -4287,7 +4287,7 @@ private:
         return false;
     }
 
-    // kimi-k3-spark patch 0069: the accounts belong to one generating class. When the top generating class changes (the
+    // patch 0069: the accounts belong to one generating class. When the top generating class changes (the
     // higher class's answer ends, or it starts), they start again: before, a prompt held to 12 % while the higher class
     // generated then ran alone until it had caught up to the same-class share (50 %) of that whole time, and the
     // answers of its own class stopped for seconds after the higher class was done.
@@ -4311,7 +4311,7 @@ private:
         return false;
     }
 
-    // kimi-k3-spark patch 0069: while a higher class generates (with the decode share), the lower classes' share of
+    // patch 0069: while a higher class generates (with the decode share), the lower classes' share of
     // the time is split between their prompt pieces and their decode steps by LLAMA_PREFILL_SLICE_SHARE_SAME, as it
     // is between them when the higher class is not there. Before, the prompt pieces took the share whenever it was
     // free and the lower classes' answers stopped until the higher class was done. true: the prompt goes next;
@@ -4781,7 +4781,7 @@ private:
             }
         });
 
-        // kimi-k3-spark patch 0052: with elastic KV per stream and a memory policy (LLAMA_ELASTIC_KV_REFUSE=1 or
+        // patch 0052: with elastic KV per stream and a memory policy (LLAMA_ELASTIC_KV_REFUSE=1 or
         // LLAMA_ELASTIC_KV_STREAM_MAX), map each slot's cells before its tokens enter the batch; a slot whose growth is
         // refused gets an error and gives its memory back, the others continue
         iterate(slots, [&](server_slot & slot) {
@@ -4810,8 +4810,8 @@ private:
                 // "give memory back": every other slot's floor is already covered with this conversation in place. The
                 // client can come back with the same conversation (or a shorter turn) without paying its prompt again;
                 // before, the 503 threw the cache away (window nc-s3: 79910 tokens re-read in 259 s; a 500k session
-                // would pay about an hour on the Spark). Without the floor (patch 0052's policies), and for a refusal
-                // in the middle of a prompt or an answer, the slot still gives its memory back as before.
+                // would pay about an hour on a unified-memory host). Without the floor (patch 0052's policies), and for
+                // a refusal in the middle of a prompt or an answer, the slot still gives its memory back as before.
                 const bool keep = floor_cells > 0 && slot.state == SLOT_STATE_STARTED;
                 if (keep) {
                     SLT_WRN(slot, "the refused request leaves the slot's conversation as it was (%d tokens)\n", slot.prompt.n_tokens());
@@ -4899,7 +4899,7 @@ private:
             }
         }
 
-        // kimi-k3-spark patch 0052: LLAMA_SLOT_SERIAL=1 serves one request at a time, the oldest (lowest task id),
+        // patch 0052: LLAMA_SLOT_SERIAL=1 serves one request at a time, the oldest (lowest task id),
         // prompt and generation, while the other slots wait with their KV kept. Every client then gets the bytes it
         // would get alone (batched decode changes them), and several conversations stay resident without re-reading.
         static const bool slot_serial = []() {
@@ -6383,7 +6383,7 @@ private:
             res = std::min(res, params_base.kv_unified_per_slot);
         }
 
-        // kimi-k3-spark patch 0053: LLAMA_CTX_PAST_TRAIN=1 lets a slot use its whole context past the model's training
+        // patch 0053: LLAMA_CTX_PAST_TRAIN=1 lets a slot use its whole context past the model's training
         // length (for measuring retrieval and coherence there; the model never saw such sequences)
         static const bool past_train = []() {
             const char * value = std::getenv("LLAMA_CTX_PAST_TRAIN");

@@ -134,7 +134,7 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 //   cls / last = result of the first / last span
 LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
 
-// kimi-k3-spark patch 0070: exact verification of speculative drafts.
+// patch 0070: exact verification of speculative drafts.
 // While set, a ubatch that holds several tokens per sequence computes every token with the arithmetic of a
 // single-token decode step (glm5-next: one attention call per token index, one query per stream), so its logits are
 // bitwise those of decoding the tokens one step at a time. Meant for generation-only batches (the sampled token plus

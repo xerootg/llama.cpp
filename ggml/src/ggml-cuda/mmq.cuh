@@ -1169,7 +1169,7 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I_dst - 1;
 
-        // kimi-k3-spark patch 0003: the sample and channel strides of x are bytes, applied to the pointers in 64 bits:
+        // patch 0003: the sample and channel strides of x are bytes, applied to the pointers in 64 bits:
         // a MoE bank of tens of thousands of expert slots overflows a 32-bit block index
         const int64_t x_offs      = int64_t(fastdiv(wt, sample_ratio))*stride_sample_x + int64_t(fastdiv(zt, channel_ratio))*stride_channel_x;
         const char *  x_tile      = x + x_offs;
@@ -1505,7 +1505,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
-    // kimi-k3-spark: the stream-k launch of the fork's gold fixtures: the IWZJ tile order and nsm blocks below 90 %
+    // fork: the stream-k launch of the fork's gold fixtures: the IWZJ tile order and nsm blocks below 90 %
     // tile efficiency (see ggml_cuda_mmq_legacy_order in mmq.cu)
     bool legacy_order = false;
 };

@@ -7,7 +7,7 @@
 #include <memory>
 #include <vector>
 
-// kimi-k3-spark patch 0058: LLAMA_KV_STREAM_HOLES=1 (exact value, inert when unset) lets one ubatch hold sequences whose
+// patch 0058: LLAMA_KV_STREAM_HOLES=1 (exact value, inert when unset) lets one ubatch hold sequences whose
 // KV streams are not contiguous; the model graph then pads the hole streams (glm5-next: build_dsa_layer)
 bool llama_kv_stream_holes();
 
@@ -103,7 +103,7 @@ public:
     // patch 0076: the scratch of kpool_build_state that is sized by the whole cache (one stamp of 4 bytes per cell of
     // every stream). It is kept here because the batch context, and with it the k-pool state, is made anew for every
     // llama_decode call: as a member of that state the array was allocated and zeroed once per decode step, 20 MiB
-    // with five slots of 1M cells (1.3-1.6 ms per step measured alone on the Spark and the GH200) against 3.9 MiB with
+    // with five slots of 1M cells (1.3-1.6 ms per step measured alone on two CUDA hosts) against 3.9 MiB with
     // five slots of 204800. A stamp only means something within the call that wrote it (the generation is bumped at
     // the start of every call), so sharing the array between contexts of this memory changes nothing.
     struct kpool_marks {

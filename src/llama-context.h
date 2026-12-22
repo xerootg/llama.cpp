@@ -279,7 +279,7 @@ private:
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 public:
-    // kimi-k3-spark patch 0061: a prompt ubatch computed in pieces (LLAMA_PREFILL_SLICE_LAYERS=<k>). decode() of a prompt
+    // patch 0061: a prompt ubatch computed in pieces (LLAMA_PREFILL_SLICE_LAYERS=<k>). decode() of a prompt
     // ubatch computes its first k layers and returns 3 (pending); decode_resume() computes the next k layers and returns
     // 3 until the last piece, then 0 with the outputs in place as decode() would have left them. Other decode() calls
     // (one token per sequence, other slots) may run between the pieces: they use their own scheduler and compute buffer,

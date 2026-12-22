@@ -1186,13 +1186,13 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
-    // kimi-k3-spark patch 0003: nodes that do not need the routed experts of the layer being built; with self-prefetch
+    // patch 0003: nodes that do not need the routed experts of the layer being built; with self-prefetch
     // build_moe_cache_slots expands them between the early post of the real ids and the real lookup
     mutable std::vector<ggml_tensor *> moe_overlap;
-    // kimi-k3-spark patch 0003: the predictive-prefetch post of the next layer, built by build_moe_cache_prefetch and
+    // patch 0003: the predictive-prefetch post of the next layer, built by build_moe_cache_prefetch and
     // expanded by build_moe_cache_slots right after the real lookup, where the drive goes idle
     mutable ggml_tensor * moe_prefetch_node = nullptr;
-    // kimi-k3-spark patch 0003: split expert GEMV (see llama_moe_cache::split_enabled). build_moe_cache_slots returns
+    // patch 0003: split expert GEMV (see llama_moe_cache::split_enabled). build_moe_cache_slots returns
     // the early ids (n_expert_used + 1, the last one the zero record) and leaves here the real lookup (not expanded
     // yet), the merge rows and the prefetch post to expand behind the real lookup; build_moe_ffn consumes them.
     mutable ggml_tensor * moe_split_late  = nullptr;
@@ -1377,7 +1377,7 @@ struct llm_graph_context {
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
 
-    // kimi-k3-spark patch 0003: predictive prefetch of layer il_next's experts (the MoE cache reads the predicted
+    // patch 0003: predictive prefetch of layer il_next's experts (the MoE cache reads the predicted
     // misses while the GPU works on the current layer). router_in is the current layer's router input, router_in_alt
     // an optional better guess of the next layer's (used with LLAMA_EXPERT_STORE_PREFETCH_INPUT=1), gate_inp /
     // exp_probs_b / gating_op those of layer il_next. Decode only, a no-op unless the cache has prefetch on. The post

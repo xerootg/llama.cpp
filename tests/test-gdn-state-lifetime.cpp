@@ -64,7 +64,7 @@ static void log_cb(enum ggml_log_level level, const char * text, void * user_dat
 static ggml_backend_dev_t find_cuda_device() {
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        // by registry name: an integrated GPU (GB10, GH200 host bank) reports GGML_BACKEND_DEVICE_TYPE_IGPU
+        // by registry name: an integrated GPU (unified memory, host bank) reports GGML_BACKEND_DEVICE_TYPE_IGPU
         if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), GGML_CUDA_NAME) == 0) {
             return dev;
         }

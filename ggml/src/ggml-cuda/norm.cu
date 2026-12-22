@@ -45,7 +45,7 @@ static __global__ void norm_f32(const float * x,
 
             for (int col = tid; col < ncols; col += block_size) {
                 float v = (xc[col] - mean) * inv_std;
-                // kimi-k3-spark: round the MUL and the ADD separately, as the unfused kernels do (a contracted
+                // fork: round the MUL and the ADD separately, as the unfused kernels do (a contracted
                 // FMA gives other bytes)
                 if constexpr (do_multiply) {
                     v = __fmul_rn(v, mul[col]);
@@ -464,7 +464,7 @@ static void norm_f32_cuda(const float * x,
                           const float * mul = nullptr,
                           const float * add = nullptr) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
-    // kimi-k3-spark: the fused NORM + MUL (+ ADD) keeps the block size of the plain NORM (it decides the reduction
+    // fork: the fused NORM + MUL (+ ADD) keeps the block size of the plain NORM (it decides the reduction
     // tree of the mean and variance), so fused and unfused rows have the same bytes
     if (ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);

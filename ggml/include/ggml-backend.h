@@ -383,7 +383,7 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
-    // kimi-k3-spark patch 0061: compute an allocated graph in pieces, so other graphs (of another scheduler on the same
+    // patch 0061: compute an allocated graph in pieces, so other graphs (of another scheduler on the same
     // backends) can run between them. `part` starts zeroed. Each call computes from where the previous one stopped, at
     // least min_nodes nodes, and stops before the first node j for which can_stop(nodes[j-1], nodes[j], ud) is true (or
     // at the end of the graph). Every piece runs the same kernels as a whole graph would, provided can_stop never cuts

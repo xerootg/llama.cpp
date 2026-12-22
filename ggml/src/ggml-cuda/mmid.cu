@@ -239,7 +239,7 @@ static __global__ void mm_ids_helper(
         return;
     }
 
-    // kimi-k3-spark: the first column of each expert, for the MoE MMQ tiles in the pre-#31047 order (see mmq.cu)
+    // fork: the first column of each expert, for the MoE MMQ tiles in the pre-#31047 order (see mmq.cu)
     if (expert_bounds && expert >= 0) {
         expert_bounds[expert] = nex_prev;
         if (expert == n_experts - 1) {

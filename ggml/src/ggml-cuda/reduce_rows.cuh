@@ -35,7 +35,7 @@ static __device__ __forceinline__ float reduce_row_f32(const float * x, const in
 
 #define CUDA_REDUCE_ROWS_SHORT_NCOLS 8
 
-// kimi-k3-spark: the one-thread-per-row kernels for short rows (upstream #33187, sum_rows and soft_max) sum in
+// fork: the one-thread-per-row kernels for short rows (upstream #33187, sum_rows and soft_max) sum in
 // another order than the block reduction, so they change bytes (the MoE weight sums of every prompt ubatch of
 // GLM-5.3-Flash). Opt-in with GGML_CUDA_SHORT_ROWS=1 (exact value, read once).
 [[maybe_unused]] static bool ggml_cuda_short_rows_enabled() {

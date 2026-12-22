@@ -101,7 +101,7 @@ static __device__ __forceinline__ void nvfp4_native_scale_error(
 #endif // CUDART_VERSION >= 12080
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
-// kimi-k3-spark: the Q8_1 block sum (the s of ds, read by the dot products of the types with a min, e.g. Q4_K/Q5_K)
+// fork: the Q8_1 block sum (the s of ds, read by the dot products of the types with a min, e.g. Q4_K/Q5_K)
 // is the float sum of the activations, as before upstream #31247 (which sums the quantized values times d). Same
 // math in exact arithmetic, other bytes: the fork's gold fixtures were made with the float sum.
 // GGML_CUDA_Q8_1_INT_SUM=1 (exact value, read once) takes upstream's sum instead.

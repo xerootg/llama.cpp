@@ -795,7 +795,7 @@ extern "C" {
             llama_memory_t mem,
                       bool data);
 
-    // kimi-k3-spark patch 0052: elastic KV per stream (LLAMA_ELASTIC_KV=1 with several sequences, non-unified KV).
+    // patch 0052: elastic KV per stream (LLAMA_ELASTIC_KV=1 with several sequences, non-unified KV).
     // Map the cells [0, n_cells) of seq_id's stream now. Returns false when the configured policy refuses
     // (LLAMA_ELASTIC_KV_REFUSE=1: the memory has run out; LLAMA_ELASTIC_KV_STREAM_MAX: over the fixed share); the
     // caller should then fail that sequence's request. Returns true when no policy is set or the KV is not elastic.
@@ -1061,7 +1061,7 @@ extern "C" {
               struct llama_batch   batch),
             "use llama_process with LLAMA_PROCESS_TYPE_DECODE instead");
 
-    // kimi-k3-spark patch 0061: with LLAMA_PREFILL_SLICE_LAYERS=<k> a prompt ubatch (one sequence, >= 32 tokens) may
+    // patch 0061: with LLAMA_PREFILL_SLICE_LAYERS=<k> a prompt ubatch (one sequence, >= 32 tokens) may
     // be computed in pieces of k layers: llama_decode (or llama_process) returns 3 after the first piece, and
     // llama_decode_resume computes the next piece, returning 3 while pieces remain and 0 when the outputs are ready (as
     // llama_decode would have returned). Decode batches of other sequences may be run in between; another prompt may

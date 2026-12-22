@@ -1,6 +1,6 @@
 // k3-pfdump: decode a chat prompt greedily and dump, per decode step and layer, the speculative prefetch
 // predictor's scores, the real router's selection scores and the real selected expert ids, for an offline
-// evaluation of prediction precision (kimi-k3-spark expert store).
+// evaluation of prediction precision (the fork's expert store).
 //
 // Output file records: int32 step, int32 layer, int32 kind, int32 n, then n elements
 //   kind 1: moe_prefetch_probs (f32)   kind 2: ffn_moe_probs_biased (f32)   kind 3: ffn_moe_topk (i32)

@@ -63,7 +63,7 @@ public:
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 
-    // kimi-k3-spark patch 0069: the cell of a prompt ubatch that is being computed in pieces (-1 = none). Its row is
+    // patch 0069: the cell of a prompt ubatch that is being computed in pieces (-1 = none). Its row is
     // built into the pending graph and is read and written layer by layer, piece by piece, so until the last piece no
     // other ubatch may have it in its cell range: find_slot() refuses such a range, llama_rs_frozen_split avoids it.
     int32_t frozen = -1;
@@ -99,7 +99,7 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
-    // kimi-k3-spark patch 0070: per-seq number of snapshot planes that the last ubatch of the sequence wrote, i.e. how
+    // patch 0070: per-seq number of snapshot planes that the last ubatch of the sequence wrote, i.e. how
     // many tokens seq_rm may roll back. A ubatch with n tokens of a sequence writes the states 0 .. min(n, 1 + n_rs_seq) - 1
     // tokens back; older planes keep what an earlier ubatch left there. Upstream relies on the batch split alone
     // ([TAG_RECURRENT_ROLLBACK_SPLITS]); the count makes a rollback into a stale plane fail instead of corrupting the state.
@@ -182,7 +182,7 @@ private:
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
 
-// kimi-k3-spark patch 0069: the ubatch split while a cell is frozen. A ubatch takes the contiguous cell range from its
+// patch 0069: the ubatch split while a cell is frozen. A ubatch takes the contiguous cell range from its
 // lowest to its highest cell and rewrites all of it, so the sequences of a batch are split into groups whose ranges
 // cannot contain the frozen cell: the sequences that own a cell below it, those that own a cell above it, and every
 // sequence without a cell of its own (new, or sharing one after a copy: it gets an empty cell) alone. Without a frozen

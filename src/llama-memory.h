@@ -41,7 +41,7 @@ struct llama_memory_bufs {
     // returns the buffer, for logging
     ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
 
-    // kimi-k3-spark patch 0045: take a buffer the caller allocated and placed the tensors of ctx in (elastic KV),
+    // patch 0045: take a buffer the caller allocated and placed the tensors of ctx in (elastic KV),
     // cleared like the ones emplace allocates; returns it
     ggml_backend_buffer_t emplace_buffer(ggml_context_ptr ctx, ggml_backend_buffer_t buf);
 
