@@ -24,23 +24,26 @@
 // Q4_K experts, hidden size 768) and its K3XS store. For 1, 2, 3 and 4 sequences it runs a prompt of 6 tokens per
 // sequence and 3 greedy steps of one token per sequence: steps of 1, 2, 3, 4 and 6 tokens, every one on the split (a
 // step of up to 32 tokens selects at most the 32 experts of a layer, which these banks hold). The bank has 40, 36 or 33
-// slots for the 64 experts of the two layers, so the steps have misses. Each bank size gets six runs, each a fresh
+// slots for the 64 experts of the two layers, so the steps have misses. Each bank size gets seven runs, each a fresh
 // context of the same model with the switches set between them:
 //   1. no boxes: the reference;
 //   2. a box, LLAMA_EXPERT_STORE_REMOTE_COLS unset;
 //   3. a box, LLAMA_EXPERT_STORE_REMOTE_COLS=1;
 //   4. two boxes (64 rows for the 32 experts of a layer), LLAMA_EXPERT_STORE_REMOTE_COLS=1;
 //   5. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS unset, wrong rows;
-//   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows.
+//   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows;
+//   7. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows, the capture short an expert of each token's set.
 // The boxes are threads of the test process on the loopback interface. Each holds every expert, takes every pair it
 // is offered, checks what it is asked and answers in one of two ways, inside the calls of the schedule only. A call
 // lasts until its logits are read: the last lookups of a step are serviced after llama_process has returned, and
 // after a prompt the context runs one more pass of one token before its logits are there. So the single-token tier
 // serves prompt calls too. The check on what it is asked: the window-nd wire; every input finite and no token's input
-// all zero; and in the runs with wrong rows, against what the step fed that layer and routed to, which the test
-// captures through the context's eval callback. Every input of a request must be one token's input of the step, and
-// every pair's expert one its token routed to. So the graph's copy of the input has to be done before the early
-// lookup posts: moved after it, the request would carry what the buffer held from the step before.
+// all zero; and in the runs with wrong rows, against what the steps fed that layer and routed to, which the test
+// captures through the context's eval callback. Every step of the run is kept, because a request can reach a box
+// after its step has moved on. Every input of a request must be one token's input of a step of the run, and every
+// pair's expert one its token routed to in the step whose input it carries. So the graph's copy of the input has to
+// be done before the early lookup posts: moved after it, the first request of a layer carries the buffer's zeros,
+// which no step fed it (a later one carries the step before's input, which a step of the run fed it: not told).
 // - Runs 2-4, NaN rows: the cache refuses every row, so each remote expert is computed locally by the late matmul.
 //   Every logit vector must equal the reference's bytewise, and the references of the three bank sizes must be equal.
 // - Runs 5-6, wrong rows (finite, values no expert computes): the cache places every row. It must count as placed every
@@ -49,6 +52,8 @@
 //   With the batched tier on as well (run 6) at least three of four posted pairs must be placed (the boxes answer at
 //   once under a deadline of seconds; a loaded host can still be late), and the steps of several tokens must have
 //   other logits than in run 5 (the batched tier's rows).
+// - Run 7 is run 6 with a capture that leaves one expert out of each token's set: the boxes must count the pairs
+//   that name it as unrouted, which shows that the routing check fires.
 // The cache's log and the boxes' counters must also show that the paths ran: the split for every step, no step sent to
 // the prefill bank or the host path, a request of one token in every run with boxes, requests of several tokens only
 // with LLAMA_EXPERT_STORE_REMOTE_COLS=1, every box at work in a run of two, and no late-matmul slot lost.
