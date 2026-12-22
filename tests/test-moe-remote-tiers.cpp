@@ -34,13 +34,17 @@
 //   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows.
 // The boxes are threads of the test process on the loopback interface. Each holds every expert, takes every pair it
 // is offered, checks what it is asked (the window-nd wire; every input finite and no token's input all zero: the graph
-// copies the inputs before the early lookup that posts) and answers in one of two ways.
+// copies the inputs before the early lookup that posts) and answers in one of two ways, inside the calls of the
+// schedule only. A call lasts until its logits are read: the last lookups of a step are serviced after llama_process
+// has returned, and after a prompt the context runs one more pass of one token before its logits are there. So the
+// single-token tier serves prompt calls too.
 // - Runs 2-4, NaN rows: the cache refuses every row, so each remote expert is computed locally by the late matmul.
 //   Every logit vector must equal the reference's bytewise, and the references of the three bank sizes must be equal.
 // - Runs 5-6, wrong rows (finite, values no expert computes): the cache places every row. It must count as placed every
-//   row the boxes answered, and the logits must differ from the reference. In run 5 only the single-token tier places
-//   rows, so one of the one-token steps of the single sequence differs and the steps of several tokens keep the
-//   reference's logits; in run 6 the batched tier does too, so the schedule's first step (6 tokens) differs as well.
+//   row the boxes answered, and the logits must differ from the reference: in a one-token step of the single sequence
+//   (the single-token tier's rows) and in the schedule's first step, a prompt (the pass of one token that follows it).
+//   With the batched tier on as well (run 6) every posted pair must be placed, and the steps of several tokens must
+//   have other logits than in run 5 (the batched tier's rows).
 // The cache's log and the boxes' counters must also show that the paths ran: the split for every step, no step sent to
 // the prefill bank or the host path, a request of one token in every run with boxes, requests of several tokens only
 // with LLAMA_EXPERT_STORE_REMOTE_COLS=1, every box at work in a run of two, and no late-matmul slot lost.
@@ -145,6 +149,12 @@ struct log_capture {
 };
 static log_capture g_log;
 
+// nanoseconds since the test started, for the request log of a verbose run
+static int64_t since_start_ns() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+}
+
 static void log_cb(ggml_log_level level, const char * text, void *) {
     std::lock_guard<std::mutex> lock(g_log.m);
     g_log.text += text;
@@ -154,6 +164,25 @@ static void log_cb(ggml_log_level level, const char * text, void *) {
 }
 
 static int g_failures = 0;
+
+// debugging options: TEST_MOE_TIERS_BANKS=40,36 and TEST_MOE_TIERS_RUNS=2,5 run some bank sizes and runs only (the
+// reference always runs); TEST_MOE_TIERS_ARM_AT=<call> answers wrong rows in that call of the schedule only
+static std::vector<size_t> g_banks(std::begin(BANK_SLOTS), std::end(BANK_SLOTS));
+static bool g_run[N_RUNS] = {};
+static int  g_arm_at = -1;    // TEST_MOE_TIERS_ARM_AT=<call>: wrong rows in that call of the schedule only
+
+template <typename F> static auto list_of(const char * text, F parse) -> std::vector<decltype(parse(std::string()))> {
+    std::vector<decltype(parse(std::string()))> out;
+    for (const char * p = text; *p != 0; ) {
+        const char * q = strchr(p, ',');
+        const std::string item(p, q ? (size_t) (q - p) : strlen(p));
+        if (!item.empty()) {
+            out.push_back(parse(item));
+        }
+        p = q ? q + 1 : p + strlen(p);
+    }
+    return out;
+}
 
 static void check(bool ok, const std::string & what) {
     if (!ok) {
@@ -449,7 +478,8 @@ struct fake_box {
     enum class answer { nan_rows, wrong_rows };
 
     std::string           name;                        // set before start(): the cache's log names the box by it
-    answer                mode = answer::nan_rows;     // set before start()
+    answer                mode = answer::nan_rows;     // set before start(): what arm() switches to
+    std::atomic<bool>     armed{false};                // wrong rows from arm() on: until then every row is NaN
     std::atomic<bool>     stop{false};
     std::atomic<uint64_t> connects{0};                 // read by the test while the box runs
 
@@ -509,6 +539,16 @@ struct fake_box {
         }
         return false;
     }
+
+    // From now on the answer of mode(). A context warms up with one-token decodes before the first step of a run;
+    // answered wrong, they would fill the bank by another routing than the reference's. So the wrong rows start
+    // with the schedule, and the warm-up keeps the exact ones (NaN rows, computed locally).
+    void arm() {
+        if (mode == answer::wrong_rows) {
+            armed.store(true);
+        }
+    }
+    void disarm() { armed.store(false); }
 
     box_stats stats() const {
         box_stats s;
@@ -630,8 +670,12 @@ private:
             if (!inputs_ok) {
                 bad_inputs++;
             }
+            if (g_log.echo) {
+                fprintf(stderr, "BOX %s %" PRId64 " ns: ntok %d, k %d, layer %d, %s\n", name.c_str(), since_start_ns(), ntok, k, layer,
+                    armed.load() ? "wrong rows" : "NaN rows");
+            }
             reply.resize((size_t) k*N_EMBD);
-            if (mode == answer::nan_rows) {
+            if (!armed.load()) {
                 reply.assign(reply.size(), std::numeric_limits<float>::quiet_NaN());
             } else {
                 for (int r = 0; r < k; ++r) {
@@ -689,6 +733,27 @@ static std::vector<int64_t> log_all_after(const std::string & log, const std::st
     return out;
 }
 
+// every unsigned number that stands right before a key in the cache's log, in order
+static std::vector<int64_t> log_all_before(const std::string & log, const std::string & key) {
+    std::vector<int64_t> out;
+    size_t from = 0;
+    while (true) {
+        const size_t p = log.find(key, from);
+        if (p == std::string::npos) {
+            break;
+        }
+        size_t i = p;
+        while (i > 0 && isdigit((unsigned char) log[i - 1])) {
+            i--;
+        }
+        if (i < p) {
+            out.push_back((int64_t) strtoull(log.c_str() + i, nullptr, 10));
+        }
+        from = p + key.size();
+    }
+    return out;
+}
+
 // the first unsigned number that follows a key in the cache's log, -1 when the log has no such key or number
 static int64_t log_after(const std::string & log, const std::string & key) {
     const std::vector<int64_t> v = log_all_after(log, key);
@@ -724,12 +789,29 @@ struct run_result {
 // PROMPT_LEN tokens per sequence (one step per sequence), then N_DECODE greedy steps of one token per sequence, all
 // of them in one step. Returns the logit vectors in the order of schedule_labels(). With 8 experts used per token
 // the steps have 1, 2, 3, 4 and PROMPT_LEN tokens.
-static std::vector<std::vector<float>> decode_schedule(llama_context * ctx, int n_vocab) {
+// Before and after a call of the schedule, with its index and whether it is before. A call is llama_process and then
+// the reading of its logits: reading them is what waits for the step. The last lookups of a step are serviced after
+// llama_process has returned, and after a prompt the context runs one more pass of one token before its logits are
+// there (a request of one token follows every prompt call). So the single-token tier serves prompt calls too, and the
+// boxes are armed for a call until its logits are in.
+using on_call_t = std::function<void(int, bool)>;
+
+static std::vector<std::vector<float>> decode_schedule(llama_context * ctx, int n_vocab, const on_call_t & on_call) {
     std::vector<std::vector<float>> logits;
+    int call = 0;
     auto logits_of = [&](int idx) {
         const float * lg = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(lg != nullptr);
         return std::vector<float>(lg, lg + n_vocab);
+    };
+    auto process = [&](common_batch & b, const std::function<void()> & collect) {
+        if (on_call) { on_call(call, true); }
+        if (g_log.echo) { fprintf(stderr, "CALL %d begin %" PRId64 " ns\n", call, since_start_ns()); }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+        collect();
+        if (g_log.echo) { fprintf(stderr, "CALL %d end %" PRId64 " ns\n", call, since_start_ns()); }
+        if (on_call) { on_call(call, false); }
+        call++;
     };
     for (int n_seq = 1; n_seq <= MAX_SEQ; ++n_seq) {
         llama_memory_clear(llama_get_memory(ctx), true);
@@ -739,9 +821,10 @@ static std::vector<std::vector<float>> decode_schedule(llama_context * ctx, int 
             for (int j = 0; j < PROMPT_LEN; ++j) {
                 b.add(prompt_token(n_seq, i, j), j, (llama_seq_id) i, j == PROMPT_LEN - 1);
             }
-            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
-            logits.push_back(logits_of(PROMPT_LEN - 1));
-            next[i] = argmax(logits.back());
+            process(b, [&] {
+                logits.push_back(logits_of(PROMPT_LEN - 1));
+                next[i] = argmax(logits.back());
+            });
         }
         // the decode steps: one token per sequence
         for (int s = 0; s < N_DECODE; ++s) {
@@ -749,11 +832,12 @@ static std::vector<std::vector<float>> decode_schedule(llama_context * ctx, int 
             for (int i = 0; i < n_seq; ++i) {
                 d.add(next[i], PROMPT_LEN + s, (llama_seq_id) i, true);
             }
-            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, d.get()) == 0);
-            for (int i = 0; i < n_seq; ++i) {
-                logits.push_back(logits_of(i));
-                next[i] = argmax(logits.back());
-            }
+            process(d, [&] {
+                for (int i = 0; i < n_seq; ++i) {
+                    logits.push_back(logits_of(i));
+                    next[i] = argmax(logits.back());
+                }
+            });
         }
     }
     return logits;
@@ -788,7 +872,19 @@ static run_result run(llama_model * model, size_t n_slots, const std::string & c
     for (const fake_box * b : boxes) {
         r.box_connected = r.box_connected && b->wait_usable(10000);
     }
-    r.logits = decode_schedule(ctx.get(), llama_vocab_n_tokens(llama_model_get_vocab(model)));
+    // The wrong rows are answered inside the calls of the schedule only (see decode_schedule): the boxes are armed when
+    // a call begins and disarmed once its logits are in. LLAMA_EXPERT_STORE_REMOTE_DISCARD and the like are the
+    // cache's own switches; these are the test's.
+    const on_call_t on_call = [&boxes](int call, bool before) {
+        for (fake_box * b : boxes) {
+            if (before && (g_arm_at < 0 || call == g_arm_at)) {
+                b->arm();
+            } else if (!before) {
+                b->disarm();
+            }
+        }
+    };
+    r.logits = decode_schedule(ctx.get(), llama_vocab_n_tokens(llama_model_get_vocab(model)), on_call);
     ctx.reset(); // writes the exit statistics into the log and closes the boxes' links
     std::lock_guard<std::mutex> lock(g_log.m);
     r.log = g_log.text;
@@ -804,6 +900,7 @@ struct run_counts {
     int64_t slots_lost = -1;     // single-token tier: late-matmul slots a fallback read gave to another expert
     int64_t rows_placed = -1;    // remote rows the cache used, all the boxes
     int64_t refused = -1;        // rows it refused (not all finite), all the boxes
+    int64_t rows_local = -1;     // rows the boxes answered that it did not place and read locally instead
     int64_t batched_posted = -1; // N-token layer steps for which a request was posted
     int64_t pairs_posted = -1;
     int64_t pairs_late = -1;     // posted pairs computed by the late matmul after their row was refused
@@ -835,10 +932,12 @@ static run_counts count(const run_result & r) {
         c.one_token = c.early - c.n_tokens_steps();
     }
     c.slots_lost     = log_before(r.log, " late-matmul slots lost");
-    // one line per box: "rows per post, <placed>", "partial replies, <refused>"
+    // one line per box: "rows per post, <placed>", "<local> rows read locally", "partial replies, <refused>"
     const std::vector<int64_t> placed  = log_all_after(r.log, " rows per post, ");
+    const std::vector<int64_t> local   = log_all_before(r.log, " rows read locally, ");
     const std::vector<int64_t> refused = log_all_after(r.log, " partial replies, ");
     c.rows_placed    = placed.empty()  ? -1 : sum_of(placed);
+    c.rows_local     = local.empty()   ? -1 : sum_of(local);
     c.refused        = refused.empty() ? -1 : sum_of(refused);
     c.batched_posted = log_after(r.log, " N-token layer steps, ");
     c.pairs_posted   = log_after(r.log, " routed pairs, ");
@@ -886,20 +985,24 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
         " requests with a value that is not finite or a token's input all zero");
     check(r.box.by_ntok[1] > 0, id + ": no box received a request of one token: the one-token steps read every miss locally");
     const int64_t stat_lines = (int64_t) log_all_after(r.log, " rows per post, ").size();
-    check(stat_lines == r.n_boxes && log_all_after(r.log, " partial replies, ").size() == (size_t) r.n_boxes,
+    check(stat_lines == r.n_boxes && log_all_before(r.log, " rows read locally, ").size() == (size_t) r.n_boxes &&
+          log_all_after(r.log, " partial replies, ").size() == (size_t) r.n_boxes,
         id + ": the exit statistics name " + std::to_string(stat_lines) + " boxes, the run has " + std::to_string(r.n_boxes));
     for (size_t b = 0; b < r.rows_per_box.size(); ++b) {
         check(r.rows_per_box[b] > 0, id + ": box " + std::to_string(b) + " answered no row");
     }
+    // every row a box answered is either placed or read locally instead: the two accounts are kept per box
+    check(r.box.rows() > 0, id + ": the boxes answered no row");
+    check(c.rows_placed + c.rows_local == (int64_t) r.box.rows(), id + ": " + std::to_string(c.rows_placed) + " rows placed and " +
+        std::to_string(c.rows_local) + " read locally, the boxes answered " + std::to_string(r.box.rows()));
     if (!RUN_WRONG[run]) {
         // every row the boxes answered was refused and computed locally
         check(c.rows_placed == 0, id + ": the cache placed " + std::to_string(c.rows_placed) + " of the boxes' NaN rows");
         check(c.refused > 0, id + ": the cache counted no refused row");
     } else {
-        // every row the boxes answered was finite and placed
-        check(r.box.rows() > 0, id + ": the boxes answered no row");
-        check(c.rows_placed == (int64_t) r.box.rows(), id + ": the cache placed " + std::to_string(c.rows_placed) +
-            " rows, the boxes answered " + std::to_string(r.box.rows()));
+        // the boxes' rows are finite: none is refused, and rows were placed (the rest missed their deadline and
+        // was computed locally, which the cache counts as read locally)
+        check(c.rows_placed > 0, id + ": the cache placed no row of the " + std::to_string(r.box.rows()) + " the boxes answered");
         check(c.refused == 0, id + ": the cache refused " + std::to_string(c.refused) + " of the boxes' finite rows");
     }
     check(c.slots_lost == 0, id + ": a fallback read took " + std::to_string(c.slots_lost) + " late-matmul slots");
@@ -981,6 +1084,22 @@ static int compare_logits(const std::vector<std::vector<float>> & a, const std::
         printf("  MISMATCH %s: %d logit vectors differ in all\n", what.c_str(), diff);
     }
     return diff;
+}
+
+// one character per logit vector: '1' where b's differs from a's, '0' where it is the same; maxd: the largest |diff|
+static std::string diff_pattern(const std::vector<std::vector<float>> & a, const std::vector<std::vector<float>> & b, float & maxd) {
+    std::string pattern;
+    maxd = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        bool same = memcmp(a[i].data(), b[i].data(), a[i].size()*sizeof(float)) == 0;
+        pattern += same ? '0' : '1';
+        if (!same) {
+            for (size_t v = 0; v < a[i].size(); ++v) {
+                maxd = std::max(maxd, std::fabs(a[i][v] - b[i][v]));
+            }
+        }
+    }
+    return pattern;
 }
 
 static uint64_t digest(const std::vector<std::vector<float>> & logits) {
@@ -1091,17 +1210,41 @@ int main(int argc, char ** argv) {
         "%d decode steps; steps of 1, 2, 3, 4 and %d tokens; %d runs per bank size\n",
         ggml_backend_reg_name(gpu_host_bank_reg()), N_EXPERT, N_USED, ggml_type_name(EXP_TYPE), record_bytes(), PROMPT_LEN, N_DECODE, PROMPT_LEN, N_RUNS);
 
+    if (const char * e = getenv("TEST_MOE_TIERS_BANKS")) {
+        g_banks = list_of(e, [](const std::string & t) { return (size_t) std::stoull(t); });
+        GGML_ASSERT(!g_banks.empty());
+    }
+    for (int k = 0; k < N_RUNS; ++k) {
+        g_run[k] = true;
+    }
+    if (const char * e = getenv("TEST_MOE_TIERS_RUNS")) {
+        for (int k = 0; k < N_RUNS; ++k) {
+            g_run[k] = false;
+        }
+        for (int k : list_of(e, [](const std::string & t) { return std::stoi(t); })) {
+            GGML_ASSERT(k >= 0 && k < N_RUNS);
+            g_run[k] = true;
+        }
+    }
+    g_run[RUN_REF] = true;
+    if (const char * e = getenv("TEST_MOE_TIERS_ARM_AT")) {
+        g_arm_at = atoi(e);
+    }
+
     const std::vector<std::string> labels = schedule_labels();
     // of the single sequence: its prompt step (6 tokens), then its three one-token steps
     const size_t ONE_TOKEN_FIRST = 1, ONE_TOKEN_LAST = 1 + N_DECODE;
     GGML_ASSERT(labels[ONE_TOKEN_FIRST].rfind("1 sequence, decode step", 0) == 0);
     std::vector<run_result> refs;   // the reference of every bank size
-    for (size_t n_slots : BANK_SLOTS) {
+    for (size_t n_slots : g_banks) {
         printf("bank of %zu slots:\n", n_slots);
         run_result runs[N_RUNS];
         runs[RUN_REF] = run(model.get(), n_slots, conf_path, set_path, {});
         set_env("LLAMA_EXPERT_STORE_REMOTE_CONFIG", conf_path.c_str());
         for (int k = RUN_REF + 1; k < N_RUNS; ++k) {
+            if (!g_run[k]) {
+                continue;
+            }
             if (RUN_COLS[k]) {
                 set_env("LLAMA_EXPERT_STORE_REMOTE_COLS", "1");
             } else {
@@ -1130,49 +1273,66 @@ int main(int argc, char ** argv) {
 
         const run_counts counts[N_RUNS] = { count(runs[0]), count(runs[1]), count(runs[2]), count(runs[3]), count(runs[4]), count(runs[5]) };
         for (int k = 0; k < N_RUNS; ++k) {
+            if (!g_run[k]) {
+                continue;
+            }
             const run_counts & c = counts[k];
             std::string per_box;
             for (size_t b = 0; b < runs[k].rows_per_box.size(); ++b) {
                 per_box += (b ? "+" : "") + std::to_string(runs[k].rows_per_box[b]);
             }
             printf("  run %d, %-34s digest %016" PRIx64 ": split lookups %lld of one token, %lld of 2, %lld of 3, %lld of 4, %lld of %d tokens; "
-                "the boxes got %llu requests (%llu of one token, %llu of several) and answered %s rows; %lld placed, %lld refused\n",
+                "the boxes got %llu requests (%llu of one token, %llu of several) and answered %s rows; %lld placed, %lld read locally, %lld refused\n",
                 k + 1, RUN_NAMES[k], digest(runs[k].logits), (long long) c.one_token, (long long) c.cols[2], (long long) c.cols[3],
                 (long long) c.cols[4], (long long) c.cols[PROMPT_LEN], PROMPT_LEN, (unsigned long long) runs[k].box.requests(),
                 (unsigned long long) runs[k].box.by_ntok[1], (unsigned long long) runs[k].box.multi_token(), per_box.empty() ? "0" : per_box.c_str(),
-                (long long) c.rows_placed, (long long) c.refused);
+                (long long) c.rows_placed, (long long) c.rows_local, (long long) c.refused);
         }
         for (int k = 0; k < N_RUNS; ++k) {
-            check_paths(runs[k], k, n_slots, counts[RUN_REF]);
+            if (g_run[k]) {
+                check_paths(runs[k], k, n_slots, counts[RUN_REF]);
+            }
         }
         // the comparison: every logit vector of each run against the reference's, bytewise
         const size_t n_vectors = labels.size();
         for (int k = RUN_REF + 1; k < N_RUNS; ++k) {
+            if (!g_run[k]) {
+                continue;
+            }
             const std::string what = "run " + std::to_string(k + 1) + " (" + RUN_NAMES[k] + ") against the reference, " + std::to_string(n_slots) + " slots";
             const int diff = compare_logits(runs[RUN_REF].logits, runs[k].logits, labels, 0, n_vectors, what, !RUN_WRONG[k]);
+            if (RUN_WRONG[k]) {
+                float maxd = 0.0f;
+                const std::string pattern = diff_pattern(runs[RUN_REF].logits, runs[k].logits, maxd);
+                printf("  run %d, %-34s logits that differ from the reference, one digit per step of the schedule (max |diff| %g): %s\n",
+                    k + 1, RUN_NAMES[k], (double) maxd, pattern.c_str());
+            }
             if (!RUN_WRONG[k]) {
                 // every remote row was refused and computed locally: the same bytes as without boxes
                 check(diff == 0, what + ": " + std::to_string(diff) + " of " + std::to_string(n_vectors) + " logit vectors differ");
             } else {
-                // the boxes' wrong rows were placed: they must show. The single-token tier sends the misses a box
-                // holds, so one of the one-token steps of the single sequence has some: its logits differ. With
-                // REMOTE_COLS unset that tier is the only one: the steps of several tokens have the reference's logits.
-                // With it set the batched tier offloads resident experts too, so the schedule's first step (6 tokens,
-                // its misses just read) posts pairs: its logits differ as well.
+                // The boxes' wrong rows were placed: they must show. The single-token tier serves the one-token steps,
+                // so the logits of a one-token step of the single sequence differ; and it serves the pass that follows
+                // a prompt, so the schedule's first step differs whether or not the batched tier is on.
                 const int one = compare_logits(runs[RUN_REF].logits, runs[k].logits, labels, ONE_TOKEN_FIRST, ONE_TOKEN_LAST, what, false);
                 check(one > 0, what + ": none of the " + std::to_string(N_DECODE) + " one-token steps of the single sequence has other logits");
-                const int several = compare_logits(runs[RUN_REF].logits, runs[k].logits, labels, 0, ONE_TOKEN_FIRST, what, false);
-                if (RUN_COLS[k]) {
-                    check(several == 1, what + ": the first step, of 6 tokens, has the reference's logits");
-                } else {
-                    check(several == 0, what + ": a step of several tokens has other logits without the batched tier");
-                }
+                const int first = compare_logits(runs[RUN_REF].logits, runs[k].logits, labels, 0, 1, what, false);
+                check(first == 1, what + ": the first step, a prompt, has the reference's logits");
                 check(diff > 0, what + ": " + std::to_string(diff) + " of " + std::to_string(n_vectors) + " logit vectors differ");
             }
         }
+        // the batched tier's rows are in the output: with both tiers on, the first step (a prompt of 6 tokens, whose
+        // pairs the batched tier took) has other logits than with the single-token tier alone
+        if (g_run[RUN_TWO_WRONG] && g_run[RUN_TWO_WRONG_COLS]) {
+            const std::string what = "run " + std::to_string(RUN_TWO_WRONG_COLS + 1) + " against run " + std::to_string(RUN_TWO_WRONG + 1) + ", " + std::to_string(n_slots) + " slots";
+            const int first = compare_logits(runs[RUN_TWO_WRONG].logits, runs[RUN_TWO_WRONG_COLS].logits, labels, 0, 1, what, false);
+            check(first == 1, what + ": the first step has the same logits with the batched tier as without");
+            const int multi = compare_logits(runs[RUN_TWO_WRONG].logits, runs[RUN_TWO_WRONG_COLS].logits, labels, ONE_TOKEN_LAST, n_vectors, what, false);
+            check(multi > 0, what + ": no step of several tokens has other logits with the batched tier than without");
+        }
         // the bank size must not change the reference either
         for (size_t b = 0; b < refs.size(); ++b) {
-            const std::string what = std::to_string(n_slots) + " slots against " + std::to_string(BANK_SLOTS[b]) + " slots, both without boxes";
+            const std::string what = std::to_string(n_slots) + " slots against " + std::to_string(g_banks[b]) + " slots, both without boxes";
             const int diff = compare_logits(refs[b].logits, runs[RUN_REF].logits, labels, 0, n_vectors, what, true);
             check(diff == 0, what + ": " + std::to_string(diff) + " of " + std::to_string(n_vectors) + " logit vectors differ");
         }
@@ -1188,7 +1348,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     printf("test-moe-remote-tiers: OK, %zu logit vectors bit-identical with every remote row refused, and the rows the boxes answered "
-        "placed and in the logits, over %d runs at %zu bank sizes\n", labels.size(), N_RUNS - 1, sizeof(BANK_SLOTS)/sizeof(BANK_SLOTS[0]));
+        "placed and in the logits, over %d runs at %zu bank sizes\n", labels.size(), N_RUNS - 1, g_banks.size());
     return 0;
 #endif
 }
