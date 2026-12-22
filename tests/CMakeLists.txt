@@ -390,6 +390,12 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
+# the alignment the prefill bank's landing area forces on the expert store's bank, by the rule
+# llama_moe_cache_landing_align: with the prefill bank on, the slot stride and the landing area's size are multiples of
+# the system page size, whatever the store's own alignment and the record's size
+llama_build_and_test(test-moe-landing-align.cpp LABEL behavior)
+target_include_directories(test-moe-landing-align PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

@@ -44,6 +44,16 @@ inline bool llama_moe_cache_byte_stride_aligned(size_t alignment, size_t block_s
         part_off % alignment == 0 && row_stride % alignment == 0;
 }
 
+// The alignment that the prefill bank's landing area forces on a group's bank. The landing area is the tail of the
+// group's region, one more stretch of slots after the zero record, and is mapped from a shared file: the kernel takes
+// that mapping only at a page-aligned address and rounds its length up to whole pages. So with the prefill bank on the
+// slot stride, hence the landing area's offset, and the landing area's size are multiples of the system page size
+// (page_size); a size that already is gains no padding. Without the prefill bank, or when the store's own alignment
+// (align: 4096, or the huge page size of a bank on huge pages) is above the page size, it is returned unchanged.
+inline size_t llama_moe_cache_landing_align(bool prefill_bank, size_t align, size_t page_size) {
+    return prefill_bank && page_size > align ? page_size : align;
+}
+
 struct llama_model;
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer
