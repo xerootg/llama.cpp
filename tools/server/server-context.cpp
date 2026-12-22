@@ -439,6 +439,75 @@ static bool server_spec_exact_coupled() {
     return on;
 }
 
+// LLAMA_SPEC_PROFILE=1 (exact speculation, diagnostics): wall time of the host phases of every generation step with
+// draft tokens, logged as means every 256 such steps. Phases: the draft (common_speculative_draft, including its own
+// synchronize), the wait for the draft context before the target decode, the target decode call (host work that
+// queues the graph), the wait for the target's compute, the draft context's catch-up (common_speculative_process),
+// the sampler copy kept for checkpoint replays, the verify sampling (sample and accept), the emit loop, and the whole
+// step (one update_slots call). "other" is the step minus the named phases. Changes nothing that is computed.
+struct server_spec_prof {
+    enum phase { DRAFT, DFT_SYNC, TGT_LAUNCH, TGT_SYNC, CATCHUP, SMPL_SAVE, SAMPLE, EMIT, STEP, N_PHASE };
+
+    static bool on() {
+        static const bool v = [] {
+            const char * e = std::getenv("LLAMA_SPEC_PROFILE");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        return v;
+    }
+
+    int64_t t_us[N_PHASE]  = {}; // totals over the steps with draft tokens since the last log line
+    int64_t cur_us[N_PHASE] = {}; // the current update_slots call
+    int64_t n_steps = 0;
+    bool    in_step = false;      // the current update_slots call verifies draft tokens
+
+    void add(phase p, int64_t us) {
+        cur_us[p] += us;
+    }
+
+    // called at the end of every update_slots call; a call without draft tokens is not part of any mean
+    void end_step(int64_t step_us) {
+        cur_us[STEP] = step_us;
+        if (in_step) {
+            for (int i = 0; i < N_PHASE; ++i) {
+                t_us[i] += cur_us[i];
+            }
+            n_steps++;
+        }
+        in_step = false;
+        std::fill(std::begin(cur_us), std::end(cur_us), 0);
+        if (n_steps < 256) {
+            return;
+        }
+        static const char * names[N_PHASE] = {
+            "draft", "dft_sync", "tgt_launch", "tgt_sync", "catchup", "smpl_save", "sample", "emit", "step" };
+        int64_t named = 0;
+        std::string msg;
+        for (int i = 0; i < N_PHASE; ++i) {
+            if (i != STEP) {
+                named += t_us[i];
+            }
+            msg += string_format(" %s %.3f", names[i], t_us[i] / 1000.0 / n_steps);
+        }
+        msg += string_format(" other %.3f", (t_us[STEP] - named) / 1000.0 / n_steps);
+        SRV_INF("spec profile, ms per step over %d steps:%s\n", (int) n_steps, msg.c_str());
+        std::fill(std::begin(t_us), std::end(t_us), 0);
+        n_steps = 0;
+    }
+};
+
+struct server_spec_prof_timer {
+    server_spec_prof & prof;
+    server_spec_prof::phase p;
+    int64_t t0;
+    server_spec_prof_timer(server_spec_prof & prof, server_spec_prof::phase p) : prof(prof), p(p), t0(server_spec_prof::on() ? ggml_time_us() : 0) {}
+    ~server_spec_prof_timer() {
+        if (server_spec_prof::on()) {
+            prof.add(p, ggml_time_us() - t0);
+        }
+    }
+};
+
 static void server_spec_trace(int slot_id, int64_t i_gen, llama_token id, llama_context * ctx, int idx) {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_SPEC_EXACT_TRACE");
@@ -4349,7 +4418,17 @@ private:
         return true;
     }
 
+    server_spec_prof spec_prof; // LLAMA_SPEC_PROFILE=1
+
     void update_slots() {
+        const int64_t t_step0 = server_spec_prof::on() ? ggml_time_us() : 0;
+        update_slots_impl();
+        if (server_spec_prof::on()) {
+            spec_prof.end_step(ggml_time_us() - t_step0);
+        }
+    }
+
+    void update_slots_impl() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -5001,6 +5080,7 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                server_spec_prof_timer t(spec_prof, server_spec_prof::DRAFT);
                 common_speculative_draft(spec.get());
             });
         }
@@ -5797,16 +5877,22 @@ private:
             GGML_ASSERT((!has_draft || (off == 0 && batch.view.size() == batch.size())) &&
                     "exact speculation: the batch with draft tokens must be decoded in one piece");
             llama_set_exact_verify(ctx_tgt, has_draft);
+            spec_prof.in_step = spec_prof.in_step || has_draft;
         }
 
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             if (ctx_dft != nullptr && server_spec_dft_sync()) {
                 // patch 0070: the draft context's catch-up decode must be off the GPU before the target's lookups
+                server_spec_prof_timer t(spec_prof, server_spec_prof::DFT_SYNC);
                 llama_synchronize(ctx_dft);
             }
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            {
+                server_spec_prof_timer t(spec_prof, server_spec_prof::TGT_LAUNCH);
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
             if (ret == 0 && has_output) {
+                server_spec_prof_timer t(spec_prof, server_spec_prof::TGT_SYNC);
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5886,6 +5972,7 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                server_spec_prof_timer t(spec_prof, server_spec_prof::CATCHUP);
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -6066,7 +6153,12 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the copy is only for a checkpoint replay, which exact speculation never does (asserted below)
+                common_sampler_ptr smpl_save;
+                if (!server_spec_exact()) {
+                    server_spec_prof_timer t(spec_prof, server_spec_prof::SMPL_SAVE);
+                    smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                }
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -6079,7 +6171,10 @@ private:
                 if (server_spec_exact()) {
                     // patch 0070: one sample and one accept per emitted token, as without drafts
                     // the batch indices were moved out of the slot above (spec_i_batch is local here)
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    {
+                        server_spec_prof_timer t(spec_prof, server_spec_prof::SAMPLE);
+                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    }
                     for (size_t i = 0; i < accepted.size(); ++i) {
                         server_spec_trace(slot.id, slot.stats.n_gen + (int64_t) i, accepted[i], slot.ctx_tgt, spec_i_batch[i]);
                     }
@@ -6132,6 +6227,7 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        GGML_ASSERT(smpl_save);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
                         return;
@@ -6173,6 +6269,7 @@ private:
                 // patch 0070: emit the tokens one at a time. Each stop check sees the token list it sees without
                 // drafts (the tokens before the one being emitted), and a stop leaves the list and the context where
                 // a plain decode leaves them: nothing after the last emitted token stays.
+                server_spec_prof_timer t_emit(spec_prof, server_spec_prof::EMIT);
                 slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
 
                 bool stopped = false;

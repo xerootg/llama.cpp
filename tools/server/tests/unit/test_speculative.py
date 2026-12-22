@@ -107,6 +107,40 @@ def test_exact_speculation_matches_plain(monkeypatch, spec_type: str):
     assert res.body["tokens"] == tokens_plain
 
 
+def test_exact_speculation_profile_changes_nothing(monkeypatch):
+    # LLAMA_SPEC_PROFILE=1 only times the host phases of exact speculation steps: the tokens stay those of plain decoding
+    global server
+    request = {
+        "prompt": "Once upon a time, a little cat sat on the mat and looked at the big dog. " * 8 + "Once upon a time,",
+        "temperature": 0.2,
+        "top_k": 5,
+        "seed": 4242,
+        "n_predict": 200,
+        "return_tokens": True,
+    }
+
+    server.model_draft = None
+    server.spec_type = None
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    tokens_plain = res.body["tokens"]
+    server.stop()
+
+    monkeypatch.setenv("LLAMA_SPEC_EXACT", "1")
+    monkeypatch.setenv("LLAMA_PREFILL_ISOLATE", "1")
+    monkeypatch.setenv("LLAMA_RS_KEEP_TAIL", "0")
+    monkeypatch.setenv("LLAMA_SPEC_EXACT_COLS", "8")
+    monkeypatch.setenv("LLAMA_SPEC_PROFILE", "1")
+    create_server()
+    server.spec_type = "draft-simple"
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+    assert res.body["tokens"] == tokens_plain
+
+
 def test_different_draft_min_draft_max():
     global server
     test_values = [
