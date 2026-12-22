@@ -77,7 +77,9 @@ request names the engine's row-order magic, and a box that does not know it is r
 stream: with `REMOTE_COLS=1` the single-token passes stop using the boxes, and a 2-token pass is below
 `LLAMA_EXPERT_STORE_SPLIT_COLS_MIN` (3 by default), so those stay local.
 
-`LLAMA_EXPERT_STORE_REMOTE_MULTI=1` is the form that keeps both tiers: the single-token passes keep the single-token
+`LLAMA_EXPERT_STORE_REMOTE_MULTI=1` is the form that keeps both tiers (about a megabyte of extra host tensors:
+the single-token tier's own input per remote layer, and the rows buffer and the 8-column input the batched tier
+already sized under `REMOTE_COLS=1`): the single-token passes keep the single-token
 tier exactly as without the variable, and the 2..8-token passes additionally use the batched tier. Pair it with
 `LLAMA_EXPERT_STORE_SPLIT_COLS_MIN=2` to cover the 2-token passes. Set together with `LLAMA_EXPERT_STORE_SPLIT_COLS=1`
 and the remote config; `REMOTE_COLS=1` and `REMOTE_MULTI=1` must not be set at the same time.
