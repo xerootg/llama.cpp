@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -435,13 +436,15 @@ struct remote_client {
     static constexpr int PF_HDR = 8;
     static constexpr int PF_PAIRS_MAX = 16384;
     static constexpr int PF_TOK_MAX = 2048;
-    // a reply row is used only if it is all numbers: a server answers NaN rows for ids it does not hold
+    // a reply row is used only if every value is a finite number: a server answers NaN rows for ids it does not
+    // hold, and an infinity is no result either; such a row is refused and the expert computed locally
     static bool row_ok(const float * r, size_t n) {
-        uint32_t bad = 0;
         for (size_t i = 0; i < n; ++i) {
-            bad |= (uint32_t) (r[i] != r[i]);
+            if (!std::isfinite(r[i])) {
+                return false;
+            }
         }
-        return bad == 0;
+        return true;
     }
     enum { FREE = 0, QUEUED = 1, SENT = 2, DONE = 3, ABANDONED = 4 };
     struct slot {

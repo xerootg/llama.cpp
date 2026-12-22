@@ -2579,8 +2579,8 @@ struct llama_moe_cache::impl {
     // left out of the plan (no slot, no read; early map: the zero record) and become the layer's remote candidates,
     // grouped by box. After the early post the graph copies the experts' input into the layer's remote input and
     // posts "moe_rpost-<il>": the poller sends input + ids to every box involved. The real lookup waits for each box's
-    // reply up to its deadline (from its post), places the rows that arrived (partial replies included, NaN rows
-    // refused) in the layer's remote rows with their merge positions, and reads every missing expert locally into
+    // reply up to its deadline (from its post), places the rows that arrived (partial replies included; rows that
+    // are not all finite are refused) in the layer's remote rows with their merge positions, and reads every missing expert locally into
     // the late matmul's free rows instead. The rows are the same either way.
     std::vector<std::unique_ptr<remote_client>> remotes;
     std::vector<uint64_t> remote_mask; // [n_layer*n_expert]: bit b = box b holds expert (0 = local only, up to 64 boxes)
@@ -6386,7 +6386,8 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // a reply row is used only if it is all numbers: a server answers NaN rows for ids it does not hold
+    // a reply row is used only if every value is finite: a server answers NaN rows for ids it does not hold, and an
+    // infinity is no result either; either way the expert is computed locally
     static bool remote_row_ok(const float * r, size_t n) {
         return remote_client::row_ok(r, n);
     }
@@ -6549,7 +6550,7 @@ struct llama_moe_cache::impl {
             std::vector<uint32_t> v(rc.rtt_us.begin(), rc.rtt_us.begin() + std::min(rc.rtt_next, rc.rtt_us.size()));
             std::sort(v.begin(), v.end());
             auto pct = [&](double q) { return v.empty() ? 0.0 : v[(size_t) (q*(v.size() - 1))]/1e3; };
-            LLAMA_LOG_INFO("%s: expert store: remote box %d '%s' (%s:%d, %s): %llu posts, %.2f rows per post, %llu rows placed, %llu requests short (%llu rows read locally, %llu partial replies, %llu NaN rows), %llu unsent, %llu breaker trips%s; RTT p50 %.2f p90 %.2f p99 %.2f ms (%zu replies); %llu connects, %llu drops (%llu stale)\n", func,
+            LLAMA_LOG_INFO("%s: expert store: remote box %d '%s' (%s:%d, %s): %llu posts, %.2f rows per post, %llu rows placed, %llu requests short (%llu rows read locally, %llu partial replies, %llu rows not finite), %llu unsent, %llu breaker trips%s; RTT p50 %.2f p90 %.2f p99 %.2f ms (%zu replies); %llu connects, %llu drops (%llu stale)\n", func,
                 rc.id, rc.name.c_str(), rc.host.c_str(), rc.port, rc.connected.load() ? "up" : "DOWN",
                 (unsigned long long) rc.n_posts, rc.n_posts ? (double) rc.n_rows/rc.n_posts : 0.0, (unsigned long long) rc.n_hits,
                 (unsigned long long) rc.n_late, (unsigned long long) rc.n_late_rows, (unsigned long long) rc.n_partial, (unsigned long long) rc.n_nan_rows,
