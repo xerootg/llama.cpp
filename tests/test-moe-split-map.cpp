@@ -21,7 +21,7 @@
 // the passes of several tokens only, REMOTE_MULTI=1 keeps the single-token tier for the passes of one token. They
 // are not set together (the constructor refuses them: llama_moe_cache_remote_vars_ok below).
 //
-// The same file pins three other rules of the store, each a pure function in src/llama-moe-cache.h:
+// The same file pins four other rules of the store, each a pure function in src/llama-moe-cache.h:
 // - llama_moe_cache_rmerge_rows: the rows of the remote tiers' merge map. It is by remote row, and the batched tier's
 //   rows in all can exceed the experts of a layer (two boxes of 32 rows for 32 experts); the map used to have a row
 //   per expert only, so those rows were written past its end. The row marked regression fails on that old size.
@@ -30,11 +30,16 @@
 //   field. The buffer used to be sized for the batched tier alone, so those writes went past its end. The row marked
 //   regression fails on that old size.
 // - llama_moe_cache_remote_vars_ok: REMOTE_COLS=1 and REMOTE_MULTI=1 together are refused.
+// - llama_moe_cache_single_rows: the single-token tier's cap, computed once per store. It used to be derived per
+//   layer from the rows buffer's count of the layer before, which the batched tier raises: with REMOTE_MULTI=1, three
+//   boxes of the default rows and a model that uses more than 8 experts, the second layer's cap was 12. The row
+//   marked regression shows it (old_cap_after_layers below is that derivation).
 
 // Every row is checked for kinds -1 and 0..10; the table lists the kinds that have a map.
 
 #include "../src/llama-moe-cache.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -100,6 +105,21 @@ static bool old_gate(const switches & s, int64_t n_tokens, int kind) {
         return false;
     }
     return kind <= 5 || single_remote;
+}
+
+// The single-token tier's cap as the store derived it before, per layer: the rows buffer's count of the layer before,
+// capped at the experts used, or the environment's value; then the batched tier, when on, raises the buffer to the
+// larger of that cap and its own rows. The tiers ran with the last layer's. batched_rows: 0, the batched tier is off.
+static int64_t old_cap_after_layers(bool rows_set, int64_t rows, int64_t n_expert_used, int64_t batched_rows, int layers) {
+    int64_t buffer = 8;
+    int64_t cap = 8;
+    for (int l = 0; l < layers; ++l) {
+        cap = rows_set ? std::min(std::max((int64_t) 1, rows), std::min(n_expert_used, (int64_t) 16)) : std::min(buffer, n_expert_used);
+        if (batched_rows > 0) {
+            buffer = std::max(batched_rows, cap);
+        }
+    }
+    return cap;
 }
 
 static bool has_kind(const char * kinds, int kind) {
@@ -278,12 +298,57 @@ int main() {
     }
     failures += vars_failures;
 
+    // the single-token tier's cap, with the rows buffer it writes into (16: the wire's most rows in a request);
+    // batched_rows: the batched tier's rows per box in all (0: the tier is off)
+    struct cap_row {
+        bool        rows_set;
+        int64_t     rows;
+        int64_t     n_expert_used;
+        int64_t     batched_rows;
+        int64_t     cap;
+        const char * what;
+    };
+    const std::vector<cap_row> cap_rows = {
+        { false, 0,  8,  0,  8,  "REMOTE_ROWS unset, 8 experts used: 8" },
+        { false, 0,  4,  0,  4,  "REMOTE_ROWS unset, 4 experts used: the experts used" },
+        { false, 0, 32,  0,  8,  "REMOTE_ROWS unset, 32 experts used: 8" },
+        { true,  4, 32,  0,  4,  "REMOTE_ROWS=4: 4" },
+        { true,  12, 10, 0,  10, "REMOTE_ROWS=12, 10 experts used: the experts used" },
+        { true,  64, 64,  0,  16, "REMOTE_ROWS=64: the wire's most, 16" },
+        { true,  0, 32,  0,  1,  "REMOTE_ROWS=0: one row at least" },
+        { true,  -3, 32,  0,  1,  "REMOTE_ROWS=-3: one row at least" },
+        { false, 0, 32,  12, 8,  "regression: REMOTE_MULTI=1, three boxes of the default rows (12 rows in all), 32 experts used: the cap stays 8" },
+        { false, 0, 32,  4,  8,  "REMOTE_MULTI=1, one box of the default rows, 32 experts used: 8, and the buffer holds it" },
+    };
+    int cap_failures = 0;
+    for (const cap_row & r : cap_rows) {
+        const int64_t have   = llama_moe_cache_single_rows(r.rows_set, r.rows, r.n_expert_used, 16);
+        const int64_t buffer = r.batched_rows > 0 ? llama_moe_cache_rrows(r.batched_rows, have) : have;
+        const bool ok = have == r.cap && buffer >= have && buffer >= r.batched_rows;
+        printf("%s single-token cap, %s: %lld (rows buffer %lld)\n", ok ? "ok  " : "FAIL", r.what, (long long) have, (long long) buffer);
+        if (!ok) {
+            cap_failures++;
+        }
+        if (strstr(r.what, "regression") != nullptr) {
+            // the cap as it was derived per layer before: the layers of a store make it drift, and the tiers ran with the last's
+            const int64_t old3 = old_cap_after_layers(r.rows_set, r.rows, r.n_expert_used, r.batched_rows, 3);
+            const int64_t old8 = old_cap_after_layers(r.rows_set, r.rows, r.n_expert_used, r.batched_rows, 8);
+            const bool held = old3 != r.cap || old8 != r.cap;
+            if (!held) {
+                cap_failures++;
+                printf("    FAILED the regression row holds with the per-layer derivation (%lld after 3 layers, %lld after 8)\n",
+                    (long long) old3, (long long) old8);
+            }
+        }
+    }
+    failures += cap_failures;
+
     if (failures != 0) {
-        printf("test-moe-split-map: FAILED (%d of %zu rows: %d merge map rows, %d rows buffer rows, %d variable rows)\n", failures,
-            rows.size() + map_rows.size() + buf_rows.size() + vars_rows.size(), map_failures, buf_failures, vars_failures);
+        printf("test-moe-split-map: FAILED (%d of %zu rows: %d merge map rows, %d rows buffer rows, %d variable rows, %d cap rows)\n", failures,
+            rows.size() + map_rows.size() + buf_rows.size() + vars_rows.size() + cap_rows.size(), map_failures, buf_failures, vars_failures, cap_failures);
         return 1;
     }
-    printf("test-moe-split-map: OK, %zu gate rows, %zu merge map rows, %zu rows buffer rows and %zu variable rows; the gate before the fix fails the %d regression row%s, on %d answers\n",
-        rows.size(), map_rows.size(), buf_rows.size(), vars_rows.size(), regressions, regressions == 1 ? "" : "s", old_disagreements);
+    printf("test-moe-split-map: OK, %zu gate rows, %zu merge map rows, %zu rows buffer rows, %zu variable rows and %zu cap rows; the gate before the fix fails the %d regression row%s, on %d answers\n",
+        rows.size(), map_rows.size(), buf_rows.size(), vars_rows.size(), cap_rows.size(), regressions, regressions == 1 ? "" : "s", old_disagreements);
     return 0;
 }

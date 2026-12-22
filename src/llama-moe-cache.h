@@ -103,6 +103,17 @@ inline int64_t llama_moe_cache_rrows(int64_t batched_rows, int64_t single_rows) 
     return batched_rows > single_rows ? batched_rows : single_rows;
 }
 
+// The single-token remote tier's cap: the rows it posts per layer at most. LLAMA_EXPERT_STORE_REMOTE_ROWS when it is
+// set (1 at least), else 8; never more than the experts a token uses, nor than the wire's most rows in a request. It
+// is the same for every layer and is computed once per store. Derived per layer from the rows buffer's count, which
+// the batched tier raises, it crept up from the second layer on (three boxes of the default rows next to a model that
+// uses more than 8 experts: 12 instead of 8). kmax: remote_client::KMAX.
+inline int64_t llama_moe_cache_single_rows(bool rows_set, int64_t rows, int64_t n_expert_used, int64_t kmax) {
+    const int64_t want = rows_set ? (rows > 1 ? rows : 1) : 8;
+    const int64_t most = n_expert_used < kmax ? n_expert_used : kmax;
+    return want < most ? want : most;
+}
+
 // The two variables of the batched remote tier are not set at the same time (docs/moe-cache.md): the first turns
 // the single-token tier off, the second keeps it on. The store's constructor refuses them together.
 inline bool llama_moe_cache_remote_vars_ok(bool remote_cols, bool remote_multi) {
