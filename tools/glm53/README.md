@@ -44,9 +44,9 @@ The final expected success lines are `PASS: difference witnessed for each of bat
 For external cmp, compare the first N*ROWS*USED*4 bytes of shiftS.single.f32 against shiftS.batchN.f32 (the singleton file contains four columns).
 Passing both modes on the same corpus demonstrates this operator issue and its correction on that build/device; it is not an engine or universal proof.
 This harness uploads compact packed banks; it does not exercise large bank strides, cache fills/evictions, fused shared experts, bias fusion, or dump internal q8_1 bytes.
-Those require engine dumps/additional cases from a unified-memory host. File byte counts/offsets are checked before reads; malformed model payloads are not validated as quant blocks.
+Those require engine dumps/additional cases on a unified-memory host. File byte counts/offsets are checked before reads; malformed model payloads are not validated as quant blocks.
 
-## Engine exactness audit (paths relative to llama/)
+## Engine exactness audit (paths from the repository root)
 
 No: enabling this knob does NOT establish that draft-mtp verification emits the sequential batch-1 greedy token sequence.
 Temperature 0 only makes sampling greedy; any changed logit or router/indexer tie can change the selected token and all subsequent state.

@@ -55,7 +55,7 @@ static inline int ggml_cuda_bi_attn_chunk() {
 
 // patch 0056: GGML_CUDA_BI_FUSE=1 keeps, in batch-invariant mode, the one-column variants that compute
 // the same bits as the plain kernels: the matvec fusions (gate/up/GLU, bias, routed+shared expert) and the small-K
-// row packing. Patch 0054 turned them off; with them a token's bytes stay the same (measured, docs/experiments.md).
+// row packing. Patch 0054 turned them off; with them a token's bytes stay the same (measured).
 static inline bool ggml_cuda_bi_fuse() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_BI_FUSE");

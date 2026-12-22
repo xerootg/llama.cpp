@@ -552,7 +552,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         {
             // kernels read registered host memory in place where the fabric makes that fast: an integrated device
             // (GB10, Ryzen AI Max / Strix Halo) or a discrete one whose pageable access goes through the host page
-            // tables (a coherent CPU-GPU link); a PCIe device with HMM has the pointer but not the bandwidth
+            // tables (over the coherent link); a PCIe device with HMM has the pointer but not the bandwidth
             int host_ptr = 0;
             int pageable = 0;
             int host_pt  = 0;
@@ -1746,10 +1746,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc_backed(int d
 // patch 0051: a buffer of the device's ordinary buffer type (so the scheduler keeps every op that uses
 // it on this GPU, and CUDA graphs, views and the copy paths treat it as any CUDA buffer) whose memory is host memory
 // the GPU reads and writes directly: anonymous mmap, optionally MADV_HUGEPAGE, bound to the NUMA nodes that have CPUs
-// when there is more than one node (on such a host, node 1 is the HBM; this keeps the pages in host memory), populated
-// on the CPU so no GPU access ever faults, then cudaHostRegister'ed (the expert host bank's path, 345 GB/s over
-// the coherent link, in docs/uvm-experiment.md; cudaMallocManaged can migrate pages to HBM and cudaHostAlloc gives
-// no node control). With unified addressing the device address equals the host address. nullptr on failure.
+// when there is more than one node (where the HBM is a NUMA node of its own, this keeps the pages in host memory),
+// populated on the CPU so no GPU access ever faults, then cudaHostRegister'ed (the expert host bank's path, 345 GB/s
+// over the coherent link; cudaMallocManaged can migrate pages to HBM and cudaHostAlloc gives no node control). With
+// unified addressing the device address equals the host address. nullptr on failure.
 static ggml_backend_buffer_t ggml_backend_cuda_host_kv_buffer_alloc(int device, size_t size, int thp) {
 #if defined(__linux__)
     if (device < 0 || device >= ggml_backend_cuda_get_device_count() || size == 0) {
@@ -2952,8 +2952,8 @@ static void ggml_cuda_host_bank_call_hook(ggml_backend_cuda_context & ctx, const
 
 // GGML_CUDA_OP_PROFILE=N: time every node with CUDA events and print the GPU time per op kind every N graphs
 // (patch 0003; no Nsight on the hosts). The key separates weights in host memory (a host bank,
-// read over the coherent link / the unified fabric) from device weights. Time between a node's begin and end events
-// includes any host work done in between (the host bank hook's fills are charged to the slot-map GET_ROWS).
+// read over the coherent link / the unified fabric) from device weights. Time between a node's begin and end
+// events includes any host work done in between (the host bank hook's fills are charged to the slot-map GET_ROWS).
 struct ggml_cuda_op_profile_entry { std::string key; cudaEvent_t beg; cudaEvent_t end; };
 static int ggml_cuda_op_profile_every() {
     static const int every = [] { const char * e = getenv("GGML_CUDA_OP_PROFILE"); return e ? atoi(e) : 0; }();
