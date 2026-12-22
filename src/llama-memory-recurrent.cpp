@@ -337,7 +337,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         if (tail_src.tail >= 0) {
             auto & cell_src = cells[tail_src.tail];
 
-            // kimi-k3-spark patch 0069: the copy would read the state of a prompt between two of its pieces (some
+            // patch 0069: the copy would read the state of a prompt between two of its pieces (some
             // layers already written, the others not). The server never copies from a slot whose prompt is pending.
             GGML_ASSERT(tail_src.tail != frozen && "sequence copy from a prompt that is being computed in pieces");
 
@@ -805,7 +805,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         if (max < seq_meta.tail) { max = seq_meta.tail; }
     }
 
-    // kimi-k3-spark patch 0069: a prompt ubatch that is being computed in pieces has the row of its cell built into its
+    // patch 0069: a prompt ubatch that is being computed in pieces has the row of its cell built into its
     // graph, and every ubatch reads and rewrites all the rows of its range [min, max]. A range that contains the frozen
     // cell would move it (the swap below) or mix the layers of the two computations, so it is refused here, before any
     // cell is swapped; the batch split (llama_rs_frozen_split) never produces one.

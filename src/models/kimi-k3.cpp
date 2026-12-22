@@ -647,7 +647,7 @@ ggml_tensor * llama_model_kimi_k3::graph::build_latent_moe(
         moe_overlap.push_back(routed_in);
     }
 
-    // kimi-k3-spark patch 0003: predict the next layer's experts from what is known before this layer's routed experts
+    // patch 0003: predict the next layer's experts from what is known before this layer's routed experts
     // arrive, so the MoE cache can read them while this layer's matmuls and the next layer's attention run (no-op unless
     // enabled). Built here, posted by build_moe_cache_slots right after the real lookup. Predictor inputs: this layer's
     // router input, or (LLAMA_EXPERT_STORE_PREFETCH_INPUT=1) the un-normed FFN input plus the shared expert's output

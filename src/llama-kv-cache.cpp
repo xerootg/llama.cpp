@@ -283,12 +283,12 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    // kimi-k3-spark patch 0045: elastic KV (see llama-kv-cache.h). Single stream, no transposed V, own cells only.
+    // patch 0045: elastic KV (see llama-kv-cache.h). Single stream, no transposed V, own cells only.
     static const bool elastic_env = [] {
         const char * v = getenv("LLAMA_ELASTIC_KV");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
-    // kimi-k3-spark patch 0051: LLAMA_KV_HOST=1 puts the KV buffers of GPU layers in registered host memory that the
+    // patch 0051: LLAMA_KV_HOST=1 puts the KV buffers of GPU layers in registered host memory that the
     // GPU reads directly; the buffers keep the GPU's buffer type, so attention and the indexer still run on the GPU
     // (unlike --no-kv-offload, which moves them to the CPU). LLAMA_KV_HOST_THP=0/1 overrides the huge-page default (on
     // with 4 KiB base pages, off with 64 KiB ones, where a THP is 512 MiB). Replaces elastic KV: the whole context is
@@ -319,7 +319,7 @@ llama_kv_cache::llama_kv_cache(
     auto elastic_alloc = [&](ggml_context * ctx, ggml_backend_buffer_type_t buft) -> ggml_backend_buffer_t {
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (dev == nullptr || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
-            return nullptr; // the GB10 is an IGPU
+            return nullptr; // a unified-memory GPU is an IGPU
         }
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto alloc_fn = (ggml_backend_buffer_t (*)(int, size_t)) ggml_backend_reg_get_proc_address(reg,
@@ -1123,7 +1123,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 std::any_of(layers.begin(), layers.end(), [&](const auto & layer) {
                     return hparams.has_rope(layer.il);
                 })) {
-            // the shift graph views every cell of each stream (kimi-k3-spark patch 0045: map them all)
+            // the shift graph views every cell of each stream (patch 0045: map them all)
             elastic_fit(get_size(), false, "K-shift");
 
             ggml_backend_sched_reset(sched);
@@ -1480,7 +1480,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     elastic_fit_used(false, "ubatch");
 }
 
-// kimi-k3-spark patch 0045: elastic KV
+// patch 0045: elastic KV
 static size_t (*elastic_set_ranges_fn)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t, bool) = nullptr;
 
 void llama_kv_cache::elastic_fit_used(bool shrink, const char * why) {
@@ -1552,7 +1552,7 @@ void llama_kv_cache::elastic_fit(uint32_t n_cells, bool shrink, const char * why
     elastic_cells = n_cells;
 }
 
-// kimi-k3-spark patch 0052: elastic KV per stream
+// patch 0052: elastic KV per stream
 
 const llama_kv_cache::elastic_policy_t & llama_kv_cache::elastic_policy() {
     static const elastic_policy_t p = [] {
@@ -1613,7 +1613,7 @@ void llama_kv_cache::elastic_fit_used_ms(bool shrink, const char * why) {
         const uint32_t used = v_cells[s].used_max_p1();
         const uint32_t cap  = v_cells[s].size(); // a stream never maps past its own cells (n_ctx_seqs)
         // patch 0060: never below the stream's active reservation (a long prompt's seq_rm per ubatch used to shrink
-        // the stream and the next ubatch's reserve mapped it again, ~1.7 s each time; window spark4)
+        // the stream and the next ubatch's reserve mapped it again, ~1.7 s each time; window 4)
         const uint32_t need = std::min(cap, std::max<uint32_t>(GGML_PAD(used, pad) + pad, elastic_reserved_s.empty() ? 0 : elastic_reserved_s[s]));
         if (need > elastic_cells_s[s]) {
             elastic_fit_stream(s, std::min(cap, need + elastic_margin), false, false, why);

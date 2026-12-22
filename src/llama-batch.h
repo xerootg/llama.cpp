@@ -214,7 +214,7 @@ public:
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
 
-    // kimi-k3-spark patch 0069: while set, split_equal only takes tokens whose (first) sequence id is marked in `allow`
+    // patch 0069: while set, split_equal only takes tokens whose (first) sequence id is marked in `allow`
     // (indexed by sequence id; an id beyond its size is not taken). nullptr = every sequence. The caller owns `allow`.
     void split_allow(const std::vector<bool> * allow) { split_allowed = allow; }
 

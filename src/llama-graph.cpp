@@ -4118,7 +4118,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * cur = nullptr;
     if (!inp->exact_extents.empty()) {
-        // kimi-k3-spark patch 0034 (LLAMA_EXACT_ATTN_COLS): one attention per stream over its own extent, so each
+        // patch 0034 (LLAMA_EXACT_ATTN_COLS): one attention per stream over its own extent, so each
         // sequence's attention has the geometry of a single-sequence step
         GGML_ASSERT(inp->exact_top_k.size() == inp->exact_extents.size());
         for (size_t s = 0; s < inp->exact_extents.size(); ++s) {
