@@ -841,8 +841,9 @@ struct remote_client {
                 next_send = next_recv = seq_queued.load(std::memory_order_acquire);
                 got = 0;
                 n_connects++;
-                LLAMA_LOG_INFO("expert store: remote box %d '%s': connected to %s:%d (connect %llu)\n", id, name.c_str(), host.c_str(), port, (unsigned long long) n_connects.load());
                 connected.store(true, std::memory_order_release);
+                // the flag before the line: a test waits for this line and then finds the box usable
+                LLAMA_LOG_INFO("expert store: remote box %d '%s': connected to %s:%d (connect %llu)\n", id, name.c_str(), host.c_str(), port, (unsigned long long) n_connects.load());
             }
             bool work = false;
             // send everything queued, in order
