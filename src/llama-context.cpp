@@ -3716,8 +3716,26 @@ ggml_cgraph * llama_context::graph_reserve(
         }
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);
-        LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
-        return nullptr;
+        // The expert store may have just filled its HBM tier with the memory this buffer needs (a box whose HBM is a
+        // NUMA node); its valve only trims the tier on its next sample, so a large compute buffer could lose the race.
+        // Ask the valve for the device bytes of this graph and try once more.
+        const int n_be = ggml_backend_sched_get_n_backends(sched.get());
+        std::vector<size_t> need(n_be, 0);
+        ggml_backend_sched_reserve_size(sched.get(), gf, need.data());
+        size_t need_dev = 0;
+        for (int i = 0; i < n_be; ++i) {
+            ggml_backend_buffer_type_t buft = ggml_backend_sched_get_buffer_type(sched.get(), ggml_backend_sched_get_backend(sched.get(), i));
+            if (!ggml_backend_buft_is_host(buft)) {
+                need_dev += need[i];
+            }
+        }
+        const size_t released = need_dev > 0 ? llama_moe_cache_make_room_device(need_dev) : 0;
+        if (released == 0 || !ggml_backend_sched_reserve(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+            return nullptr;
+        }
+        LLAMA_LOG_WARN("%s: compute buffers allocated after the expert store released %.2f GiB of its HBM tier\n",
+                __func__, released / 1073741824.0);
     }
 
     return gf;

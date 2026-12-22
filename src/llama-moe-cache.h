@@ -165,6 +165,12 @@ using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
 // running valve.
 void llama_moe_cache_make_room(size_t bytes);
 
+// Device counterpart for a box whose HBM is a NUMA node (the expert store's HBM tier): release HBM-tier slots so that a
+// device allocation of `bytes` fits beside the valve's HBM reserve. Returns the bytes released (0 without an HBM node,
+// without a running valve, or when the memory is already free). For a compute buffer whose allocation failed because
+// the tier had just filled; the valve re-arms the slots by itself once the memory is free again.
+size_t llama_moe_cache_make_room_device(size_t bytes);
+
 // kimi-k3-spark patch 0060: bytes of host cache slots the memory valve could still release (down to its floor), so a
 // caller can tell whether a growth of the KV cache can be met without taking memory that is promised elsewhere.
 // SIZE_MAX when there is no valve (nothing to account against).
