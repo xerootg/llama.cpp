@@ -6,12 +6,12 @@
 
 #include <cstdint>
 
-// kimi-k3-spark patch 0003: the experts of a MoE cache bank number in the tens of thousands (its slots), a batch uses
+// patch 0003: the experts of a MoE cache bank number in the tens of thousands (its slots), a batch uses
 // a few hundred of them at most, and the kernel's z dimension walks every expert. Compact the ones with columns into
 // a list: out[0] = count, out[1..] = the expert indices.
 // Patch 0042: the list is in ascending expert order. An atomicAdd compaction gave a different order every run, and
 // the stream-k decomposition walks the list in order, so an expert's K split points (its summation order) changed
-// from run to run: identical inputs and weights, different bytes (found on the GH200, whose prefill uses this path).
+// from run to run: identical inputs and weights, different bytes (found on a CUDA host whose prefill uses this path).
 // One block of 1024 threads does a stable ballot/prefix compaction; the list is tiny and n_experts is ~20k.
 static __global__ void k_mmq_compact_experts(const int32_t * __restrict__ expert_bounds, const int n_experts, int32_t * __restrict__ out) {
     __shared__ int warp_counts[32];
@@ -54,7 +54,7 @@ static __global__ void k_mmq_compact_experts(const int32_t * __restrict__ expert
     }
 }
 
-// kimi-k3-spark: the MoE MMQ launch of the fork's gold fixtures. Upstream #31047 (linearized MoE layout), #30553
+// fork: the MoE MMQ launch of the fork's gold fixtures. Upstream #31047 (linearized MoE layout), #30553
 // (stream-k blocks capped at the work), #32921 (JIWZ tile order on GB10) and the per-expert tile width changed the
 // stream-k split points, and with them the summation order of the outputs: same math, different bytes. By default
 // the fork keeps the earlier launch: J from ne12, one z tile per expert (in the list order below) with ceil(ne12/J)
@@ -541,7 +541,7 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device};
 
     // The fork's legacy launch (ggml_cuda_mmq_legacy_order): z tiles over the experts in list order.
-    // A MoE cache bank (kimi-k3-spark patch 0003) has tens of thousands of expert slots and a batch uses a few hundred:
+    // A MoE cache bank (patch 0003) has tens of thousands of expert slots and a batch uses a few hundred:
     // walk a compacted list of the experts with columns instead of every slot. The count comes back to the host
     // (one small sync), unless a CUDA graph is being captured, in which case the bound of the batch is used.
     ggml_cuda_pool_alloc<int32_t> expert_list(ctx.pool());

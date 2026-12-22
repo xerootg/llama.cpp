@@ -1651,7 +1651,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     }
 }
 
-// kimi-k3-spark: few-row MMQ (upstream, new since the fork's base) is opt-in with GGML_CUDA_MMQ_FEW=1 (exact value,
+// fork: few-row MMQ (upstream, new since the fork's base) is opt-in with GGML_CUDA_MMQ_FEW=1 (exact value,
 // read once). It takes 2-24 columns from MMVQ/MMVF/MMQ, other arithmetic: small prompt pieces and batched decode
 // would change bytes, and the batch-invariant (GGML_CUDA_BATCH_INVARIANT) and exact-columns paths rely on MMVQ
 // computing every column alone. It stays off under those switches even when asked for.

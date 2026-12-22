@@ -552,7 +552,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         {
             // kernels read registered host memory in place where the fabric makes that fast: an integrated device
             // (GB10, Ryzen AI Max / Strix Halo) or a discrete one whose pageable access goes through the host page
-            // tables (Grace Hopper's NVLink-C2C); a PCIe device with HMM has the pointer but not the bandwidth
+            // tables (NVLink-C2C); a PCIe device with HMM has the pointer but not the bandwidth
             int host_ptr = 0;
             int pageable = 0;
             int host_pt  = 0;
@@ -642,7 +642,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         // remove this call again when cudaDeviceScheduleSpin is default.
         if (prop.major == 12 && prop.minor == 1) {
             // GGML_CUDA_SCHED=yield|blocking overrides the spin default (measurement: does a spinning host thread
-            // cost the GPU clock on the shared-power GB10?)
+            // cost the GPU clock on this shared-power SoC?)
             const char * sched = getenv("GGML_CUDA_SCHED");
             unsigned flags = cudaDeviceScheduleSpin;
             if (sched && strcmp(sched, "yield") == 0) {
@@ -1246,8 +1246,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
-// kimi-k3-spark patch 0045: elastic buffers. The buffer's whole size is reserved as virtual address space, but
-// physical memory is mapped one VMM chunk (2 MiB on the GB10) at a time, and only for the byte ranges its owner says
+// patch 0045: elastic buffers. The buffer's whole size is reserved as virtual address space, but
+// physical memory is mapped one VMM chunk (2 MiB on a unified-memory host) at a time, and only for the byte ranges its owner says
 // are in use (ggml_backend_cuda_elastic_buffer_set_ranges). The addresses never move, so tensors, views and captured
 // CUDA graphs stay valid while the mapping grows and shrinks. Newly mapped chunks are zeroed. A kernel that touches an
 // unmapped chunk faults, so the owner must map every range a graph can read or write before the graph runs.
@@ -1256,7 +1256,7 @@ struct ggml_cuda_elastic_map {
     size_t mapped = 0;              // bytes mapped now
     std::vector<uint8_t> is_mapped; // [chunk]
 #if defined(GGML_USE_VMM)
-    // kimi-k3-spark patch 0052: a backed elastic buffer maps one shared, zeroed chunk at every address that has no
+    // patch 0052: a backed elastic buffer maps one shared, zeroed chunk at every address that has no
     // memory of its own, so a kernel that reads past the ranges its owner mapped (a multi-stream KV view at the batch's
     // longest extent, a sentinel row) reads finite values instead of faulting. Only rows the mask drops are read there.
     CUmemGenericAllocationHandle backing = 0; // 0: not backed (patch 0045 behaviour)
@@ -1668,7 +1668,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     return &ggml_backend_cuda_buffer_types[device];
 }
 
-// kimi-k3-spark patch 0045: an elastic buffer of the device's ordinary buffer type (so the scheduler, the graph
+// patch 0045: an elastic buffer of the device's ordinary buffer type (so the scheduler, the graph
 // checks and the copy paths treat it as any CUDA buffer) with nothing mapped. nullptr without VMM.
 static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc_impl(int device, size_t size, bool backed) {
 #if defined(GGML_USE_VMM)
@@ -1743,10 +1743,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc_backed(int d
 #include <cerrno>
 #endif
 
-// kimi-k3-spark patch 0051: a buffer of the device's ordinary buffer type (so the scheduler keeps every op that uses
+// patch 0051: a buffer of the device's ordinary buffer type (so the scheduler keeps every op that uses
 // it on this GPU, and CUDA graphs, views and the copy paths treat it as any CUDA buffer) whose memory is host memory
 // the GPU reads and writes directly: anonymous mmap, optionally MADV_HUGEPAGE, bound to the NUMA nodes that have CPUs
-// when there is more than one node (on the GH200 node 1 is the HBM; this keeps the pages in Grace memory), populated
+// when there is more than one node (on one such host node 1 is the HBM; this keeps the pages in host memory), populated
 // on the CPU so no GPU access ever faults, then cudaHostRegister'ed (the expert host bank's path, 345 GB/s over
 // NVLink-C2C in docs/uvm-experiment.md; cudaMallocManaged can migrate pages to HBM and cudaHostAlloc gives no node
 // control). With unified addressing the device address equals the host address. nullptr on failure.
@@ -2520,7 +2520,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_bank_buffer_type() {
     return &ggml_backend_cuda_buffer_type_device_bank;
 }
 
-// kimi-k3-spark patch 0003: a host callback before GET_ROWS of a host-bank tensor (the MoE cache's slot maps). The
+// patch 0003: a host callback before GET_ROWS of a host-bank tensor (the MoE cache's slot maps). The
 // cache reads the selected experts from its store into the registered bank before the lookup and the matmul run, so
 // the whole graph stays on the GPU (one split) instead of a CPU split per layer for the lookup.
 static ggml_backend_cuda_host_bank_hook_t g_host_bank_hook    = nullptr;
@@ -2542,7 +2542,7 @@ static void *                             g_host_bank_hook_ud = nullptr;
 // moved on to the next ubatch of the same decode and rebuilt the scheduler's graph in the same memory. So nothing
 // in it may point into the graph: the slot map (a tensor owned by the MoE cache) and the kind of lookup go by
 // value. Passing the lookup node itself made the poller read a tensor of the next graph, fill the wrong layer or
-// none, and the lookup then read -1 as an expert slot (two sequences decoding together on the GH200).
+// none, and the lookup then read -1 as an expert slot (two sequences decoding together on a CUDA host).
 struct ggml_cuda_bank_mailbox {
     volatile uint32_t req;      // set to 1 by the GPU once ids/slot_map/kind/n_ids are written
     volatile uint32_t done;     // set to 1 by the poller after the hook; reset to 0 by the GPU after its wait
@@ -2600,7 +2600,7 @@ static bool ggml_cuda_host_bank_async_enabled() {
 #endif
 }
 
-// kimi-k3-spark patch 0003: the poller is on every layer's critical path (it answers the GPU's lookups), so it
+// patch 0003: the poller is on every layer's critical path (it answers the GPU's lookups), so it
 // honours LLAMA_EXPERT_STORE_CPUS (a cpu list such as 0-9 or 0,2,4-7) like the expert store's own threads
 // (src/llama-moe-cache.cpp store_cpu_set); the backend cannot call into llama, hence the second small parser.
 static void ggml_cuda_bank_poller_pin() {
@@ -2758,7 +2758,7 @@ void ggml_backend_cuda_set_host_bank_hook(ggml_backend_cuda_host_bank_hook_t fn,
 #endif
 }
 
-// kimi-k3-spark patch 0070: one context at a time behind the host-bank hook.
+// patch 0070: one context at a time behind the host-bank hook.
 //
 // The hook's state is shared by every context of the process: the mailboxes are indexed by stream number (every
 // context uses number 0, so two contexts share one mailbox and one done flag), and the expert store behind the hook
@@ -2862,7 +2862,7 @@ static bool ggml_cuda_host_bank_hook_node(const ggml_tensor * node) {
         strncmp(node->name, "moe_nowait", 10) != 0; // a map the hook already filled (the split GEMV's merge rows): plain read
 }
 
-// GGML_CUDA_HOST_BANK_CHECK=1 (diagnostics, kimi-k3-spark patch 0003): after every real bank lookup a kernel validates
+// GGML_CUDA_HOST_BANK_CHECK=1 (diagnostics, patch 0003): after every real bank lookup a kernel validates
 // the slot indices it produced (0 <= s < 1<<20) and records the first bad one in a mapped word; the end of the graph
 // synchronizes and reports it together with the lookup node. Tells a stale or torn slot map from a fault elsewhere.
 struct ggml_cuda_bank_check {
@@ -2951,7 +2951,7 @@ static void ggml_cuda_host_bank_call_hook(ggml_backend_cuda_context & ctx, const
 }
 
 // GGML_CUDA_OP_PROFILE=N: time every node with CUDA events and print the GPU time per op kind every N graphs
-// (kimi-k3-spark patch 0003; no Nsight on the boxes). The key separates weights in host memory (a host bank,
+// (patch 0003; no Nsight on the hosts). The key separates weights in host memory (a host bank,
 // read over C2C / the unified fabric) from device weights. Time between a node's begin and end events includes any
 // host work done in between (the host bank hook's fills are charged to the slot-map GET_ROWS).
 struct ggml_cuda_op_profile_entry { std::string key; cudaEvent_t beg; cudaEvent_t end; };
@@ -3109,7 +3109,7 @@ static bool ggml_backend_cuda_device_bank_available() {
 #endif
 }
 
-// kimi-k3-spark patch 0078: the expert bank in device memory. On the GB10 the host bank (anonymous memory registered
+// patch 0078: the expert bank in device memory. On a unified-memory host the host bank (anonymous memory registered
 // with cudaHostRegister, read through the host page tables) streams at ~165 GB/s where the same kernel reads a
 // cudaMalloc allocation at ~227 GB/s (tools: mmvq-bench2, 2026-11-27). The CPU cannot write device memory, so the
 // store lands its reads in pinned staging and copies every record in with ggml_backend_cuda_bank_upload before it
@@ -4117,10 +4117,10 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
     CUDA_CHECK(cudaGetLastError());
 }
 
-// kimi-k3-spark patch 0057: GGML_CUDA_KV_STAGE=1 (exact value, inert when unset). Prompt attention over a KV cache in
+// patch 0057: GGML_CUDA_KV_STAGE=1 (exact value, inert when unset). Prompt attention over a KV cache in
 // host memory (patch 0051, LLAMA_KV_HOST=1) first copies the viewed KV of the layer into a device scratch buffer and runs
 // the same kernel on the copy: the gather of a prompt ubatch re-reads the selected cells many times, which over
-// NVLink-C2C costs about half of the prefill speed (GH200 window gh200-bi), while one streaming copy of the stream's KV
+// NVLink-C2C costs about half of the prefill speed (a CUDA host, window bi), while one streaming copy of the stream's KV
 // costs ~1 ms per layer at 100k cells. Same kernel, same values: same bytes. Decode (fewer than
 // GGML_CUDA_KV_STAGE_MIN_TOKENS queries, default 32) reads the host memory directly as before. A copy larger than
 // GGML_CUDA_KV_STAGE_MAX_MIB (default 1024, a 1M-cell stream of 1 KiB cells) is not made. The scratch comes from the
@@ -4874,7 +4874,7 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
     CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes));
     for (size_t i = 0; i < n_nodes; ++i) {
         cudaGraphNodeType type;
-        // kimi-k3-spark: the expert store's host-bank hook captures stream memory operations
+        // fork: the expert store's host-bank hook captures stream memory operations
         // (cuStreamWaitValue32/cuStreamWriteValue32), batch mem-op nodes the runtime API cannot name: it returns
         // an error for them. They are not kernels, so skip them.
         if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess) {

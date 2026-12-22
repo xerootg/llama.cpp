@@ -31,7 +31,7 @@
 #include <vector>
 #include <cstring>
 
-// kimi-k3-spark patch 0054: GGML_CUDA_BATCH_INVARIANT=1 (exact value, read once, inert when unset) makes every op on
+// patch 0054: GGML_CUDA_BATCH_INVARIANT=1 (exact value, read once, inert when unset) makes every op on
 // the decode path compute each token's bytes the same way whatever else shares the batch: kernel choice and reduction
 // order no longer depend on the number of tokens/sequences in the ubatch or on the batch's longest KV stream.
 static inline bool ggml_cuda_batch_invariant() {
@@ -42,7 +42,7 @@ static inline bool ggml_cuda_batch_invariant() {
     return on;
 }
 
-// kimi-k3-spark patch 0056: GGML_CUDA_BI_ATTN_CHUNK=<cells> (unset or 0: one block per output tile, as in 0054): the
+// patch 0056: GGML_CUDA_BI_ATTN_CHUNK=<cells> (unset or 0: one block per output tile, as in 0054): the
 // fixed chunk of a stream's sparse index list that one block of batch-invariant decode attention covers. The value
 // changes the bytes (another split), so a server keeps one value.
 static inline int ggml_cuda_bi_attn_chunk() {
@@ -53,7 +53,7 @@ static inline int ggml_cuda_bi_attn_chunk() {
     return chunk;
 }
 
-// kimi-k3-spark patch 0056: GGML_CUDA_BI_FUSE=1 keeps, in batch-invariant mode, the one-column variants that compute
+// patch 0056: GGML_CUDA_BI_FUSE=1 keeps, in batch-invariant mode, the one-column variants that compute
 // the same bits as the plain kernels: the matvec fusions (gate/up/GLU, bias, routed+shared expert) and the small-K
 // row packing. Patch 0054 turned them off; with them a token's bytes stay the same (measured, docs/experiments.md).
 static inline bool ggml_cuda_bi_fuse() {
@@ -64,7 +64,7 @@ static inline bool ggml_cuda_bi_fuse() {
     return on;
 }
 
-// kimi-k3-spark patch 0056: GGML_CUDA_BI_TOPK_SORT=1 keeps patch 0054's batch-invariant top-k (sort the whole row)
+// patch 0056: GGML_CUDA_BI_TOPK_SORT=1 keeps patch 0054's batch-invariant top-k (sort the whole row)
 // instead of the exact radix select; both give the same bytes.
 static inline bool ggml_cuda_bi_topk_sort() {
     static const bool on = [] {
@@ -1560,7 +1560,7 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
-    // kimi-k3-spark patch 0070: this context has sent a lookup through the host-bank hook (ggml_cuda_host_bank_owner_check)
+    // patch 0070: this context has sent a lookup through the host-bank hook (ggml_cuda_host_bank_owner_check)
     bool host_bank_user = false;
 
     struct exact_arena { void * ptr; size_t size; exact_arena * previous; };

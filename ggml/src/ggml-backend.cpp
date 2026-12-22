@@ -2634,7 +2634,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
     return ggml_backend_sched_compute_splits(sched);
 }
 
-// kimi-k3-spark patch 0061: see ggml-backend.h
+// patch 0061: see ggml-backend.h
 enum ggml_status ggml_backend_sched_graph_compute_part(ggml_backend_sched_t sched, struct ggml_cgraph * graph,
         struct ggml_backend_sched_part * part, int min_nodes, ggml_backend_sched_can_stop_t can_stop, void * ud, bool * done) {
     GGML_ASSERT(sched && part && done);

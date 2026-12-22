@@ -1,6 +1,6 @@
 #pragma once
 
-// kimi-k3-spark patch 0033 (exact cols): switches and scratch shared by ggml-cuda.cu and fusion.cu
+// patch 0033 (exact cols): switches and scratch shared by ggml-cuda.cu and fusion.cu
 // (upstream #33087 moved the fusion code into fusion.cu)
 
 #include "common.cuh"
