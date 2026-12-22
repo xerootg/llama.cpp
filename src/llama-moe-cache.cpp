@@ -4656,10 +4656,19 @@ struct llama_moe_cache::impl {
                         }
                         // LLAMA_EXPERT_STORE_REMOTE_DISCARD=1 (test): drop every reply, so every remote row takes the local fallback
                         remote_discard = getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD"), "1") == 0;
+                        // the row order both tiers answer in: batch-invariant decode runs the one-warp MoE kernel at
+                        // every width (patch 0067); without it the batched tier needs GGML_CUDA_MMVQ_EXACT_COLS=1 for
+                        // its N-token rows, and the single-token tier answers in the four-warp ncols_dst=1 order
+                        const char * mm = getenv("GGML_CUDA_MMVQ_EXACT_COLS");
+                        if (rcm && bi_on) {
+                            remote_nd_magic = remote_client::ND_MAGIC_MOE;
+                            LLAMA_LOG_INFO("%s: expert store: remote experts: rows in the one-warp MoE kernel order (GGML_CUDA_BATCH_INVARIANT=1)\n", __func__);
+                        } else if (rcm && (mm == nullptr || strcmp(mm, "1") != 0)) {
+                            LLAMA_LOG_WARN("%s: expert store: the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1 or LLAMA_EXPERT_STORE_REMOTE_MULTI=1) without GGML_CUDA_BATCH_INVARIANT=1 or GGML_CUDA_MMVQ_EXACT_COLS=1: N-token expert rows are not the engine's row order\n", __func__);
+                        } else if (!rcm && bi_on) {
+                            remote_nd_magic = remote_client::ND_MAGIC_MOE; // patch 0054: width 1 runs the one-warp MoE kernel too
+                        }
                         if (!remote_cols) {
-                            if (bi_on && !rcm) {
-                                remote_nd_magic = remote_client::ND_MAGIC_MOE; // patch 0054: width 1 runs the one-warp MoE kernel too
-                            }
                             LLAMA_LOG_INFO("%s: expert store: remote experts: single-token tier, misses%s, %s wire, rows in the %s order%s\n", __func__,
                                 remote_single_offload > 0 ? (" plus up to " + std::to_string(remote_single_offload) + " resident experts per layer").c_str() : " only",
                                 wire_old ? "old 17-int" : "window-nd",
@@ -4669,17 +4678,7 @@ struct llama_moe_cache::impl {
                         if ((remote_cols || remote_multi) && !split_cols) {
                             LLAMA_LOG_WARN("%s: expert store: the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1 or LLAMA_EXPERT_STORE_REMOTE_MULTI=1) needs LLAMA_EXPERT_STORE_SPLIT_COLS=1: the remote tier is the single-token one\n", __func__);
                         }
-                        // the batched tier's setup (either variable); setup for the column layout follows; a combination without SPLIT_COLS=1 was warned above
                         if (rcm) {
-                            const char * mm = getenv("GGML_CUDA_MMVQ_EXACT_COLS");
-                            if (bi_on) {
-                                // patch 0067: batch-invariant decode computes every expert row with the one-warp MoE
-                                // kernel, at any width; ask the boxes for that order
-                                remote_nd_magic = remote_client::ND_MAGIC_MOE;
-                                LLAMA_LOG_INFO("%s: expert store: remote experts: rows in the one-warp MoE kernel order (GGML_CUDA_BATCH_INVARIANT=1)\n", __func__);
-                            } else if (mm == nullptr || strcmp(mm, "1") != 0) {
-                                LLAMA_LOG_WARN("%s: expert store: the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1 or LLAMA_EXPERT_STORE_REMOTE_MULTI=1) without GGML_CUDA_BATCH_INVARIANT=1 or GGML_CUDA_MMVQ_EXACT_COLS=1: N-token expert rows are not the engine's row order\n", __func__);
-                            }
                             remote_cols_resident = !(getenv("LLAMA_EXPERT_STORE_REMOTE_OFFLOAD") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_OFFLOAD"), "0") == 0);
                             rc_mark.assign((size_t) store.n_expert, 0);
                             remote_adapt = getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_ADAPT"), "1") == 0;
@@ -4708,9 +4707,9 @@ struct llama_moe_cache::impl {
                                 rows += (bx ? "," : "") + std::to_string(remote_box_rows[bx]);
                             }
                             LLAMA_LOG_INFO("%s: expert store: remote experts BATCHED (window nd): one request per box per MoE layer of an N-token decode step, %s pairs per box per layer, %s%s\n", __func__,
-                                rows.c_str(), remote_cols_resident ? "resident experts offloaded too" : "only non-resident experts");
+                                rows.c_str(), remote_cols_resident ? "resident experts offloaded too" : "only non-resident experts",
+                                remote_multi ? "; the single-token tier serves the 1-token passes" : "");
                         }
-
                         LLAMA_LOG_INFO("%s: expert store: remote experts: %zu boxes, %zu mirrored experts, up to %d rows per layer, the single-token tier posts up to %d of them%s\n", __func__,
                             remotes.size(), n_mirrored, remote_rows_max, remote_single_rows, remote_shadow ? ", SHADOW (every expert is still read locally)" : "");
                     }
