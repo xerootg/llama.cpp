@@ -3538,6 +3538,11 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()) {
+        if (!llama_moe_cache_remote_vars_ok(remote_cols, remote_multi)) {
+            // the two forms of the batched remote tier say different things about the one-token steps: docs/moe-cache.md
+            throw std::runtime_error("expert store: LLAMA_EXPERT_STORE_REMOTE_COLS=1 and LLAMA_EXPERT_STORE_REMOTE_MULTI=1 are set at "
+                "the same time; keep one (REMOTE_MULTI keeps the single-token tier on)");
+        }
         const char * store_path = getenv("LLAMA_EXPERT_STORE");
         use_store = store_path != nullptr && store_path[0] != '\0';
         if (use_store) {
@@ -4378,11 +4383,14 @@ struct llama_moe_cache::impl {
                                 }
                                 remote_cols_rmax = std::min(tot, 64);
                             }
-                            remote_rows_max = remote_cols_rmax;
+                            // REMOTE_MULTI=1 keeps the single-token tier on this buffer too: the larger of the two counts
+                            remote_rows_max = (int) llama_moe_cache_rrows(remote_cols_rmax, rmulti ? remote_single_rows : 0);
                         }
                         l.rpost_map   = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                         l.remote_x    = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, n_in*(rcm ? 8 : 1));
                         l.remote_rows = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_F32, n_out, remote_rows_max);
+                        // the single-token tier writes up to its cap rows wherever it is on (REMOTE_COLS=1 turns it off)
+                        GGML_ASSERT(remote_cols || remote_single_rows <= l.remote_rows->ne[1]);
                         // by remote row, and the rows the batched tier takes in all can exceed the experts of a layer
                         l.rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, llama_moe_cache_rmerge_rows(g.ref[0]->ne[2], remote_rows_max));
                         // the single-token graph copies one token's input: with the batched buffers (8 columns,

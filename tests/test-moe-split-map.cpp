@@ -18,13 +18,18 @@
 //    the batched tier, so it kept the single lookup.
 //
 // The rows with boxes and the split columns pin what the two variables mean, for both tiers: REMOTE_COLS=1 serves
-// the passes of several tokens only, REMOTE_MULTI=1 keeps the single-token tier for the passes of one token. Set
-// together, which docs/moe-cache.md rules out, the answer is the first variable's.
+// the passes of several tokens only, REMOTE_MULTI=1 keeps the single-token tier for the passes of one token. They
+// are not set together (the constructor refuses them: llama_moe_cache_remote_vars_ok below).
 //
-// The same file pins one other rule of the store's maps, a pure function in src/llama-moe-cache.h:
+// The same file pins three other rules of the store, each a pure function in src/llama-moe-cache.h:
 // - llama_moe_cache_rmerge_rows: the rows of the remote tiers' merge map. It is by remote row, and the batched tier's
 //   rows in all can exceed the experts of a layer (two boxes of 32 rows for 32 experts); the map used to have a row
 //   per expert only, so those rows were written past its end. The row marked regression fails on that old size.
+// - llama_moe_cache_rrows: the rows of the remote rows buffer. With REMOTE_MULTI=1 the single-token tier writes up to
+//   its cap of 8 rows into it, next to the batched tier's rows per box in all, which is 4 for one box without a rows
+//   field. The buffer used to be sized for the batched tier alone, so those writes went past its end. The row marked
+//   regression fails on that old size.
+// - llama_moe_cache_remote_vars_ok: REMOTE_COLS=1 and REMOTE_MULTI=1 together are refused.
 
 // Every row is checked for kinds -1 and 0..10; the table lists the kinds that have a map.
 
@@ -56,7 +61,6 @@ static const switches BOXES            = { true,  false, 2, 8, true,  false, fal
 static const switches BOXES_COLS       = { true,  true,  2, 8, true,  false, false }; // boxes on, neither variable
 static const switches BOXES_COLS_RM    = { true,  true,  2, 8, true,  false, true  }; // boxes on, REMOTE_MULTI=1
 static const switches BOXES_COLS_RC    = { true,  true,  2, 8, true,  true,  false }; // boxes on, REMOTE_COLS=1
-static const switches BOXES_COLS_BOTH  = { true,  true,  2, 8, true,  true,  true  }; // boxes on, both variables
 static const switches BOXES_RC         = { true,  false, 2, 8, true,  true,  false }; // boxes on, REMOTE_COLS=1
 static const switches BOXES_RM         = { true,  false, 2, 8, true,  false, true  }; // boxes on, REMOTE_MULTI=1
 static const switches BOXES_COLS_USED4 = { true,  true,  2, 4, true,  false, false }; // boxes on, neither variable, 4 experts used
@@ -78,7 +82,7 @@ struct row {
 
 // The gate of llama_moe_cache::get_split_map before llama_moe_cache_split_map_kind existed: its condition, and which
 // kinds it handed out. Boxes on turned the split of a step of several tokens off unless the batched tier was on with
-// the columns' split.
+// the columns' split. (REMOTE_COLS and REMOTE_MULTI are never set together: the constructor refuses that.)
 static bool old_gate(const switches & s, int64_t n_tokens, int kind) {
     const bool rcols = s.remote_on && s.split_cols && (s.remote_cols || s.remote_multi);
     const bool single_remote = s.remote_on && !s.remote_cols;
@@ -131,8 +135,6 @@ int main() {
             { { 1, "123456789" }, { 2, "12345789" }, { 4, "12345789" }, { 8, "12345789" } }, false },
         { "boxes on, REMOTE_COLS=1, split columns on: the batched tier only, the one-token passes local", BOXES_COLS_RC,
             { { 1, "12345" }, { 2, "12345789" }, { 4, "12345789" }, { 8, "12345789" } }, false },
-        { "boxes on, REMOTE_COLS=1 and REMOTE_MULTI=1 together (docs/moe-cache.md: not at the same time): as REMOTE_COLS=1 alone", BOXES_COLS_BOTH,
-            { { 1, "12345" }, { 2, "12345789" }, { 8, "12345789" } }, false },
         { "boxes on, REMOTE_COLS=1, split columns off: no remote kind", BOXES_RC,
             { { 1, "12345" }, { 2, "" }, { 8, "" } }, false },
         { "boxes on, REMOTE_MULTI=1, split columns off: the one-token remote kinds", BOXES_RM,
@@ -219,11 +221,69 @@ int main() {
     }
     failures += map_failures;
 
+    // the rows of the remote rows buffer: the batched tier's rows in all, the single-token tier's cap
+    struct buf_row {
+        int64_t     batched_rows;
+        int64_t     single_rows;
+        int64_t     rows;
+        const char * what;
+    };
+    const std::vector<buf_row> buf_rows = {
+        { 0,  0,  0,  "no remote tier" },
+        { 0,  8,  8,  "no batched tier: the single-token tier's cap" },
+        { 12, 0,  12, "the batched tier alone (REMOTE_COLS=1 turns the single-token tier off)" },
+        { 8,  8,  8,  "REMOTE_MULTI=1, one box of 8 rows: equal" },
+        { 64, 8,  64, "REMOTE_MULTI=1, two boxes of 32 rows: the batched tier's" },
+        { 32, 4,  32, "REMOTE_MULTI=1, a box of 32 rows and REMOTE_ROWS=4" },
+        { 4,  8,  8,  "regression: REMOTE_MULTI=1, one box without a rows field (4 rows) next to a cap of 8" },
+    };
+    int buf_failures = 0;
+    for (const buf_row & r : buf_rows) {
+        const int64_t have = llama_moe_cache_rrows(r.batched_rows, r.single_rows);
+        const bool ok = have == r.rows && have >= r.batched_rows && have >= r.single_rows;
+        printf("%s rows buffer, %s: %lld\n", ok ? "ok  " : "FAIL", r.what, (long long) have);
+        if (!ok) {
+            buf_failures++;
+        }
+        if (strstr(r.what, "regression") != nullptr) {
+            // the old size, the batched tier's rows alone, is short of the single-token tier's: a row where both fit proves nothing
+            if (r.batched_rows >= r.single_rows) {
+                buf_failures++;
+                printf("    FAILED the regression row holds with the old size\n");
+            }
+        }
+    }
+    failures += buf_failures;
+
+    // the two variables of the batched tier are not set at the same time
+    struct vars_row {
+        bool        remote_cols;
+        bool        remote_multi;
+        bool        ok;
+        const char * what;
+    };
+    const std::vector<vars_row> vars_rows = {
+        { false, false, true,  "neither" },
+        { true,  false, true,  "REMOTE_COLS=1 alone" },
+        { false, true,  true,  "REMOTE_MULTI=1 alone" },
+        { true,  true,  false, "both: refused" },
+    };
+    int vars_failures = 0;
+    for (const vars_row & r : vars_rows) {
+        const bool ok = llama_moe_cache_remote_vars_ok(r.remote_cols, r.remote_multi) == r.ok;
+        printf("%s variables, %s: %s\n", ok ? "ok  " : "FAIL", r.what, r.ok ? "allowed" : "refused");
+        if (!ok) {
+            vars_failures++;
+        }
+    }
+    failures += vars_failures;
+
     if (failures != 0) {
-        printf("test-moe-split-map: FAILED (%d of %zu rows and %d merge map rows)\n", failures, rows.size() + map_rows.size(), map_failures);
+        printf("test-moe-split-map: FAILED (%d of %zu rows: %d merge map rows, %d rows buffer rows, %d variable rows)\n", failures,
+            rows.size() + map_rows.size() + buf_rows.size() + vars_rows.size(), map_failures, buf_failures, vars_failures);
         return 1;
     }
-    printf("test-moe-split-map: OK, %zu gate rows and %zu merge map rows; the gate before the fix fails the %d regression row%s, on %d answers\n",
-        rows.size(), map_rows.size(), regressions, regressions == 1 ? "" : "s", old_disagreements);
+    printf("test-moe-split-map: OK, %zu gate rows, %zu merge map rows, %zu rows buffer rows and %zu variable rows; the gate before the fix fails the %d regression row%s, on %d answers\n",
+        rows.size(), map_rows.size(), buf_rows.size(), vars_rows.size(), regressions, regressions == 1 ? "" : "s", old_disagreements);
     return 0;
 }

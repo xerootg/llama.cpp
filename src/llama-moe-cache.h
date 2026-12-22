@@ -94,6 +94,21 @@ inline int64_t llama_moe_cache_rmerge_rows(int64_t n_expert, int64_t remote_rows
     return n_expert > remote_rows_max ? n_expert : remote_rows_max;
 }
 
+// Rows of a remote layer's rows buffer. Each tier fills it from row 0 with the rows it takes in all: the batched
+// tier its rows per box in all (a box without a rows field has 4 there), the single-token tier up to its cap (8, or
+// LLAMA_EXPERT_STORE_REMOTE_ROWS). With both tiers (LLAMA_EXPERT_STORE_REMOTE_MULTI=1) the buffer holds the larger
+// of the two: sized for the batched tier's count alone, one box of the default rows gave the single-token tier 4
+// rows for up to 8. single_rows: 0 when the single-token tier is off (LLAMA_EXPERT_STORE_REMOTE_COLS=1).
+inline int64_t llama_moe_cache_rrows(int64_t batched_rows, int64_t single_rows) {
+    return batched_rows > single_rows ? batched_rows : single_rows;
+}
+
+// The two variables of the batched remote tier are not set at the same time (docs/moe-cache.md): the first turns
+// the single-token tier off, the second keeps it on. The store's constructor refuses them together.
+inline bool llama_moe_cache_remote_vars_ok(bool remote_cols, bool remote_multi) {
+    return !(remote_cols && remote_multi);
+}
+
 struct llama_model;
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer

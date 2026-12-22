@@ -11,19 +11,23 @@
 // tier as well: one request per box per layer with the (expert, token) pairs. LLAMA_EXPERT_STORE_REMOTE_COLS=1 is the
 // older form of the batched tier, which turns the single-token tier off; this test does not run it.
 //
-// Two fixes had no test:
+// Three fixes had no test:
 // - "boxes on no longer turn the N-token split off": with boxes configured and the batched tier's variable unset, a
 //   step of several tokens kept the single lookup, its misses read under the decoders.
 // - the batched tier's merge map is by remote row, and the rows of the boxes in all can exceed the experts of a layer
 //   (two boxes of 32 rows for 32 experts). It had a row per expert only, so the rows past them were written past its
 //   end. The cache now asserts that the map has a row for every remote row: with two boxes that assertion fails on the
 //   old size.
+// - the remote rows buffer is shared by the tiers. With REMOTE_MULTI=1 the single-token tier writes up to its cap of 8
+//   rows into it, and the batched tier's count for one box without a rows field is 4: the buffer had 4 rows, and the
+//   writes went past its end (run 8). It now holds the larger of the two (llama_moe_cache_rrows), and the cache
+//   asserts that the single-token tier's cap fits: with the old size that assertion fails.
 //
 // The test builds the tiny llama MoE of test-moe-bank-invariant with 8 experts used per token (32 experts, 2 layers,
 // Q4_K experts, hidden size 768) and its K3XS store. For 1, 2, 3 and 4 sequences it runs a prompt of 6 tokens per
 // sequence and 3 greedy steps of one token per sequence: steps of 1, 2, 3, 4 and 6 tokens, every one on the split (a
 // step of up to 32 tokens selects at most the 32 experts of a layer, which these banks hold). The bank has 40, 36 or 33
-// slots for the 64 experts of the two layers, so the steps have misses. Each bank size gets seven runs, each a fresh
+// slots for the 64 experts of the two layers, so the steps have misses. Each bank size gets eight runs, each a fresh
 // context of the same model with the switches set between them:
 //   1. no boxes: the reference;
 //   2. a box, LLAMA_EXPERT_STORE_REMOTE_MULTI unset;
@@ -31,7 +35,9 @@
 //   4. two boxes (64 rows for the 32 experts of a layer), LLAMA_EXPERT_STORE_REMOTE_MULTI=1;
 //   5. two boxes, LLAMA_EXPERT_STORE_REMOTE_MULTI unset, wrong rows;
 //   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_MULTI=1, wrong rows, strict;
-//   7. as 6, with the capture short an expert: the unrouted check must fire.
+//   7. as 6, with the capture short an expert: the unrouted check must fire;
+//   8. a box without a rows field (the batched tier takes 4 pairs of it per layer step), wrong rows,
+//      LLAMA_EXPERT_STORE_REMOTE_MULTI=1: the single-token tier's rows must fit next to the batched tier's.
 // The boxes are threads of the test process on the loopback interface. Each holds every expert, takes every pair it
 // is offered, checks what it is asked and answers in one of two ways, inside the calls of the schedule only. A call
 // lasts until its logits are read: the last lookups of a step are serviced after llama_process has returned, and
@@ -56,9 +62,13 @@
 //   other logits than in run 5 (the batched tier's rows).
 // - Run 7 is run 6 with a capture that leaves one expert out of each token's set: the boxes must count the pairs
 //   that name it as unrouted, which shows that the routing check fires.
+// - Run 8: as runs 5-7 on the logits, and the cache's log must say that the rows buffer holds at least the
+//   single-token tier's cap. The box takes 4 pairs of a layer step, so only bounds hold for the batched tier's
+//   requests; the largest request of one token is printed, to see that the run reached past the old buffer's end.
 // The cache's log and the boxes' counters must also show that the paths ran: the split for every step, no step sent to
 // the prefill bank or the host path, a request of one token in every run with boxes, requests of several tokens only
-// with LLAMA_EXPERT_STORE_REMOTE_MULTI=1, every box at work in a run of two, and no late-matmul slot lost.
+// with LLAMA_EXPERT_STORE_REMOTE_MULTI=1, every box at work in a run of two, no late-matmul slot lost, and a rows
+// buffer that holds the single-token tier's cap.
 //
 // The prefill bank is off: every step has to fit the decode slots anyway, and on a host with large pages the bank's
 // landing area cannot be mapped.
@@ -128,13 +138,14 @@ enum {
     RUN_TWO_WRONG,       // two boxes, wrong rows
     RUN_TWO_WRONG_MULTI,  // two boxes, wrong rows, the batched tier, strict: the boxes drain before each step bumps
     RUN_WRONG_UNROUTED,  // two boxes, wrong rows, the batched tier, the capture short an expert: the unrouted check fires
+    RUN_ONE_DEFAULT,     // a box without a rows field, wrong rows, the batched tier: the single-token tier's rows must fit next to its 4
     N_RUNS
 };
-static const int  RUN_BOXES[N_RUNS] = { 0, 1, 1, 2, 2, 2, 2 };
-static const bool RUN_MULTI[N_RUNS]  = { false, false, true, true, false, true, true };
-static const bool RUN_WRONG[N_RUNS] = { false, false, false, false, true, true, true };
-static const bool RUN_SABOT[N_RUNS] = { false, false, false, false, false, false, true };
-static const bool RUN_STRICT[N_RUNS] = { false, false, false, false, false, true, false };
+static const int  RUN_BOXES[N_RUNS]  = { 0, 1, 1, 2, 2, 2, 2, 1 };
+static const bool RUN_MULTI[N_RUNS]  = { false, false, true, true, false, true, true, true };
+static const bool RUN_WRONG[N_RUNS]  = { false, false, false, false, true, true, true, true };
+static const bool RUN_SABOT[N_RUNS]  = { false, false, false, false, false, false, true, false };
+static const bool RUN_STRICT[N_RUNS] = { false, false, false, false, false, true, false, false };
 static const char * const RUN_NAMES[N_RUNS] = {
     "no boxes",
     "a box, NaN rows",
@@ -143,6 +154,7 @@ static const char * const RUN_NAMES[N_RUNS] = {
     "two boxes, wrong rows",
     "two boxes, wrong rows, MULTI=1, strict",
     "two boxes, wrong rows, unrouted",
+    "a box, 4 rows, wrong, MULTI=1",
 };
 
 static void set_env(const char * k, const char * v) { setenv(k, v, 1); }
@@ -406,6 +418,8 @@ static std::vector<std::string> schedule_labels() {
 // the boxes
 
 static const int BOX_ROWS        = 32;       // pairs per layer a box takes at most (the wire's most): two boxes offer 64 rows for the 32 experts of a layer
+// the rows field of each run's boxes (run 8 leaves it out: the batched tier's default of 4 pairs, and no cap of the box's own on the single-token tier)
+static const int RUN_ROWS[N_RUNS] = { BOX_ROWS, BOX_ROWS, BOX_ROWS, BOX_ROWS, BOX_ROWS, BOX_ROWS, BOX_ROWS, 0 };
 static const int BOX_DEADLINE_US = 50000;
 static const int BOX_TRIP        = 1000000;  // a refused reply counts as a missed deadline: the breaker must not trip
 static const int BOX_WRONG_DEADLINE_US = 2000000; // the runs with wrong rows: the cache places what arrives, and on a loaded host a reply can be late
@@ -532,6 +546,7 @@ struct box_stats {
     uint64_t by_ntok[9] = {};     // requests by the ntok of their header (1..8)
     uint64_t rows_one   = 0;      // rows asked for by the requests of one token
     uint64_t rows_multi = 0;      // by those of several tokens
+    uint64_t max_k_one  = 0;      // the most rows one request of one token asked for
     uint64_t requests() const {   // in all
         uint64_t n = 0;
         for (int i = 1; i <= 8; ++i) {
@@ -558,6 +573,7 @@ struct box_stats {
         unchecked += o.unchecked;
         rows_one   += o.rows_one;
         rows_multi += o.rows_multi;
+        max_k_one  = max_k_one > o.max_k_one ? max_k_one : o.max_k_one;
         for (int i = 0; i < 9; ++i) {
             by_ntok[i] += o.by_ntok[i];
         }
@@ -590,12 +606,13 @@ static std::string box_set() {
     return text;
 }
 
-// the boxes' config: the defaults, then one line per box, BOX_ROWS rows each
-static std::string box_config(const std::vector<int> & ports, const std::string & set_path, int deadline_us = BOX_DEADLINE_US) {
+// the boxes' config: the defaults, then one line per box. rows: the box's rows field (0: none, so the tiers use
+// their defaults: 4 pairs on the batched tier, no cap of the box's own on the single-token tier)
+static std::string box_config(const std::vector<int> & ports, const std::string & set_path, int deadline_us = BOX_DEADLINE_US, int rows = BOX_ROWS) {
     std::string text = "defaults deadline_us=" + std::to_string(deadline_us) + " trip=" + std::to_string(BOX_TRIP) + "\n";
     for (size_t i = 0; i < ports.size(); ++i) {
         text += "box name=" + box_name((int) i) + " addr=" + loopback_addr(ports[i]) + " set=" + set_path +
-                " rows=" + std::to_string(BOX_ROWS) + "\n";
+                (rows > 0 ? " rows=" + std::to_string(rows) : "") + "\n";
     }
     return text;
 }
@@ -627,6 +644,7 @@ struct fake_box {
     // the box thread alone writes these: read them after halt()
     uint64_t rows_one    = 0;   // rows asked for by the requests of one token
     uint64_t rows_multi  = 0;   // by those of several tokens
+    uint64_t max_k_one   = 0;   // the most rows one request of one token asked for
     uint64_t bad         = 0;   // requests that are not the wire above
     uint64_t bad_inputs  = 0;   // requests whose inputs fail the check above
     uint64_t stale_inputs = 0;  // strict runs: a token's input that is not what the step in flight fed that layer
@@ -730,6 +748,7 @@ struct fake_box {
         s.connects   = connects.load();
         s.rows_one   = rows_one;
         s.rows_multi = rows_multi;
+        s.max_k_one  = max_k_one;
         s.bad        = bad;
         s.bad_inputs = bad_inputs;
         s.stale_inputs = stale_inputs;
@@ -843,6 +862,7 @@ private:
             by_ntok[ntok]++;
             if (ntok == 1) {
                 rows_one += (uint64_t) k;
+                max_k_one = max_k_one > (uint64_t) k ? max_k_one : (uint64_t) k;
             } else {
                 rows_multi += (uint64_t) k;
             }
@@ -1107,13 +1127,14 @@ static std::vector<std::vector<float>> decode_schedule(llama_context * ctx, int 
 // one run: a fresh context on the model and the whole schedule on it; with boxes, the config file names their ports
 // and the switches in the environment say which tiers they serve
 static run_result run(llama_model * model, size_t n_slots, const std::string & conf_path, const std::string & set_path,
-                      const std::vector<fake_box *> & boxes, int deadline_us = BOX_DEADLINE_US, bool capture = false) {
+                      const std::vector<fake_box *> & boxes, int deadline_us = BOX_DEADLINE_US, bool capture = false,
+                      int box_rows = BOX_ROWS) {
     if (!boxes.empty()) {
         std::vector<int> ports;
         for (const fake_box * b : boxes) {
             ports.push_back(b->port);
         }
-        write_text(conf_path, box_config(ports, set_path, deadline_us));
+        write_text(conf_path, box_config(ports, set_path, deadline_us, box_rows));
     }
     {
         std::lock_guard<std::mutex> lock(g_step.m);
@@ -1184,6 +1205,8 @@ struct run_counts {
     int64_t batched_posted = -1; // N-token layer steps for which a request was posted
     int64_t pairs_posted = -1;
     int64_t pairs_late = -1;     // posted pairs computed by the late matmul after their row was refused
+    int64_t rows_per_layer = -1; // rows of the remote rows buffer of a layer
+    int64_t single_rows = -1;    // the single-token tier's cap on them
     int64_t n_tokens_steps() const {
         int64_t n = 0;
         for (int i = 2; i <= 8; ++i) {
@@ -1222,6 +1245,8 @@ static run_counts count(const run_result & r) {
     c.batched_posted = log_after(r.log, " N-token layer steps, ");
     c.pairs_posted   = log_after(r.log, " routed pairs, ");
     c.pairs_late     = log_before(r.log, " computed late after a miss");
+    c.rows_per_layer = log_after(r.log, "mirrored experts, up to ");
+    c.single_rows    = log_after(r.log, "the single-token tier posts up to ");
     return c;
 }
 
@@ -1259,6 +1284,15 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
         " early lookups against " + std::to_string(ref.early) + ")");
     // the single-token tier is on with the batched tier's variable set too: a one-token step sends its misses
     check(has("remote experts: single-token tier"), id + ": the single-token tier is off");
+    // the rows buffer is sized for both tiers: the single-token tier's cap fits next to the batched tier's rows
+    check(c.rows_per_layer >= c.single_rows && c.single_rows > 0, id + ": the rows buffer has " + std::to_string(c.rows_per_layer) +
+        " rows per layer, the single-token tier posts up to " + std::to_string(c.single_rows));
+    if (run == RUN_ONE_DEFAULT) {
+        // the box has no rows field: the batched tier's count is 4, and the buffer must still hold the single-token
+        // tier's cap (the old size was the batched tier's count alone)
+        check(c.rows_per_layer > 4, id + ": with a box of the batched tier's default rows the rows buffer has " +
+            std::to_string(c.rows_per_layer) + " rows per layer");
+    }
     check(r.box_connected, id + ": a box's link did not come up before the first step");
     check(r.box.bad == 0, id + ": a box received " + std::to_string(r.box.bad) + " requests that are not the window-nd wire");
     check(r.box.bad_inputs == 0, id + ": a box received " + std::to_string(r.box.bad_inputs) +
@@ -1311,14 +1345,26 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
     // whatever tokens those belong to: those counts are bounded only.)
     check(has("remote experts BATCHED (window nd)"), id + ": the batched tier is off");
     check(c.batched_posted > 0, id + ": the cache posted no request of several tokens");
-    check(r.box.multi_token() > 0, id + ": no box received a request of several tokens");
     const int64_t nb    = r.n_boxes;
     const int64_t steps = c.n_tokens_steps();
     check(c.batched_posted <= steps, id + ": the cache posted requests for " + std::to_string(c.batched_posted) +
         " layer steps of several tokens, the schedule has " + std::to_string(steps));
     check((int64_t) r.box.multi_token() <= nb*c.batched_posted, id + ": the boxes received " + std::to_string(r.box.multi_token()) +
         " requests of several tokens for " + std::to_string(c.batched_posted) + " posted layer steps");
-    if (nb == 1 && c.batched_posted == steps) {
+    // A box whose rows field spans a step of 3 tokens (24 pairs) gets requests that carry the step's tokens; without
+    // one (the batched tier's default of 4 pairs) the pairs it takes can belong to one token, so a request of
+    // several tokens is not certain and only bounds hold.
+    const int64_t box_rows = RUN_ROWS[run] > 0 ? RUN_ROWS[run] : 4;
+    const bool wide = box_rows >= 24;
+    if (!wide) {
+        // every posted layer step carries at least one pair, and no box gets more than its rows pairs of a step
+        check(c.pairs_posted >= c.batched_posted && c.pairs_posted <= nb*box_rows*c.batched_posted, id + ": the cache posted " +
+            std::to_string(c.pairs_posted) + " pairs for " + std::to_string(c.batched_posted) + " posted layer steps, a box of " +
+            std::to_string(box_rows) + " rows");
+    } else {
+        check(r.box.multi_token() > 0, id + ": no box received a request of several tokens");
+    }
+    if (nb == 1 && c.batched_posted == steps && wide) {
         check((int64_t) r.box.multi_token() == c.batched_posted, id + ": one box, every layer step posted: " +
             std::to_string(r.box.multi_token()) + " requests of several tokens for " + std::to_string(c.batched_posted) + " layer steps");
         for (int n = 2; n <= 3; ++n) {
@@ -1326,10 +1372,10 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
                 " requests of " + std::to_string(n) + " tokens for " + std::to_string(c.cols[n]) + " layer steps of that width");
         }
     }
-    // what the cache says it posted is what the boxes got: a row for every pair. With one box every batched request
-    // carries several tokens, so the rows of those requests are the batched tier's; with two boxes a batched request
-    // can carry one token, so only the rows in all can be compared, and the one-token steps' are among them.
-    if (nb == 1) {
+    // what the cache says it posted is what the boxes got: a row for every pair. With one wide box every batched
+    // request carries several tokens, so the rows of those requests are the batched tier's; with two boxes a batched
+    // request can carry one token, so only the rows in all can be compared, and the one-token steps' are among them.
+    if (nb == 1 && wide) {
         check(c.pairs_posted == (int64_t) r.box.rows_multi, id + ": the cache posted " + std::to_string(c.pairs_posted) +
             " pairs, the box was asked for " + std::to_string(r.box.rows_multi) + " rows of several tokens");
     } else {
@@ -1340,9 +1386,11 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
     for (int n = 2; n <= MAX_SEQ; ++n) {
         pairs_decode += c.cols[n] > 0 ? n*c.cols[n] : 0;
     }
-    check(c.pairs_posted > pairs_decode, id + ": " + std::to_string(c.pairs_posted) +
-        " pairs were posted, the decode steps of several tokens alone have " + std::to_string(pairs_decode) +
-        ": the prompt steps posted none");
+    if (wide) {
+        check(c.pairs_posted > pairs_decode, id + ": " + std::to_string(c.pairs_posted) +
+            " pairs were posted, the decode steps of several tokens alone have " + std::to_string(pairs_decode) +
+            ": the prompt steps posted none");
+    }
     if (!RUN_WRONG[run]) {
         check(c.pairs_late == c.pairs_posted, id + ": " + std::to_string(c.pairs_late) + " of " + std::to_string(c.pairs_posted) +
             " posted pairs were computed late after their refused row");
@@ -1555,7 +1603,7 @@ int main(int argc, char ** argv) {
                 storage[i].start();
                 boxes.push_back(&storage[i]);
             }
-            runs[k] = run(model.get(), n_slots, conf_path, set_path, boxes, RUN_WRONG[k] ? BOX_WRONG_DEADLINE_US : BOX_DEADLINE_US, RUN_WRONG[k]);
+            runs[k] = run(model.get(), n_slots, conf_path, set_path, boxes, RUN_WRONG[k] ? BOX_WRONG_DEADLINE_US : BOX_DEADLINE_US, RUN_WRONG[k], RUN_ROWS[k]);
             box_stats all;
             for (fake_box * box : boxes) {
                 box->halt();
@@ -1569,7 +1617,7 @@ int main(int argc, char ** argv) {
         unsetenv("LLAMA_EXPERT_STORE_REMOTE_CONFIG");
 
         const run_counts counts[N_RUNS] = { count(runs[0]), count(runs[1]), count(runs[2]), count(runs[3]),
-                                            count(runs[4]), count(runs[5]), count(runs[6]) };
+                                            count(runs[4]), count(runs[5]), count(runs[6]), count(runs[7]) };
         for (int k = 0; k < N_RUNS; ++k) {
             if (!g_run[k]) {
                 continue;
@@ -1580,11 +1628,14 @@ int main(int argc, char ** argv) {
                 per_box += (b ? "+" : "") + std::to_string(runs[k].rows_per_box[b]);
             }
             printf("  run %d, %-34s digest %016" PRIx64 ": split lookups %lld of one token, %lld of 2, %lld of 3, %lld of 4, %lld of %d tokens; "
-                "the boxes got %llu requests (%llu of one token, %llu of several) and answered %s rows; %lld placed, %lld read locally, %lld refused\n",
+                "the boxes got %llu requests (%llu of one token, the largest of %llu rows; %llu of several) and answered %s rows; %lld placed, %lld read locally, %lld refused; "
+                "rows per layer %lld, the single-token tier's cap %lld\n",
                 k + 1, RUN_NAMES[k], digest(runs[k].logits), (long long) c.one_token, (long long) c.cols[2], (long long) c.cols[3],
                 (long long) c.cols[4], (long long) c.cols[PROMPT_LEN], PROMPT_LEN, (unsigned long long) runs[k].box.requests(),
-                (unsigned long long) runs[k].box.by_ntok[1], (unsigned long long) runs[k].box.multi_token(), per_box.empty() ? "0" : per_box.c_str(),
-                (long long) c.rows_placed, (long long) c.rows_local, (long long) c.refused);
+                (unsigned long long) runs[k].box.by_ntok[1], (unsigned long long) runs[k].box.max_k_one,
+                (unsigned long long) runs[k].box.multi_token(), per_box.empty() ? "0" : per_box.c_str(),
+                (long long) c.rows_placed, (long long) c.rows_local, (long long) c.refused,
+                (long long) c.rows_per_layer, (long long) c.single_rows);
         }
         for (int k = 0; k < N_RUNS; ++k) {
             if (g_run[k]) {

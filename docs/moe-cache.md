@@ -80,9 +80,12 @@ stream: with `REMOTE_COLS=1` the single-token passes stop using the boxes, and a
 `LLAMA_EXPERT_STORE_REMOTE_MULTI=1` is the form that keeps both tiers (about a megabyte of extra host tensors:
 the single-token tier's own input per remote layer, and the rows buffer and the 8-column input the batched tier
 already sized under `REMOTE_COLS=1`): the single-token passes keep the single-token
-tier exactly as without the variable, and the 2..8-token passes additionally use the batched tier. Pair it with
+tier exactly as without the variable, and the 2..8-token passes additionally use the batched tier. The tiers share
+each layer's rows buffer, which then holds the larger of the batched tier's rows per box in all and the single-token
+tier's cap (`LLAMA_EXPERT_STORE_REMOTE_ROWS`, 8). Pair it with
 `LLAMA_EXPERT_STORE_SPLIT_COLS_MIN=2` to cover the 2-token passes. Set together with `LLAMA_EXPERT_STORE_SPLIT_COLS=1`
-and the remote config; `REMOTE_COLS=1` and `REMOTE_MULTI=1` must not be set at the same time.
+and the remote config; `REMOTE_COLS=1` and `REMOTE_MULTI=1` must not be set at the same time: a server with both
+refuses to start.
 
 A pass of several tokens with neither variable (`LLAMA_EXPERT_STORE_SPLIT_COLS=1`, at least
 `LLAMA_EXPERT_STORE_SPLIT_COLS_MIN` tokens) takes the split with its misses read locally, whether boxes are configured
