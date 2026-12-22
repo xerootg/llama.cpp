@@ -2382,7 +2382,8 @@ struct llama_moe_cache::impl {
         ggml_tensor * merge_map = nullptr;  // I32 [1, n_expert], by position
         // remote experts (remote below), only for layers with experts in the remote set
         ggml_tensor * rpost_map   = nullptr; // I32 [1, n_expert]: the map of the "moe_rpost-<il>" post (never read)
-        ggml_tensor * remote_x    = nullptr; // F32 [n_in]: the experts' input, copied here by the GPU before the post
+        ggml_tensor * remote_x    = nullptr; // F32 [n_in]: the experts' input, copied here by the GPU before the post; with the batched tier, F32 [n_in, 8]: one row per column
+        ggml_tensor * remote_x1   = nullptr; // F32 [n_in]: the single-token pass's input (the batched tier sizes remote_x for its 8 columns)
         ggml_tensor * remote_rows = nullptr; // F32 [n_out, remote_rows_max]
         ggml_tensor * rmerge_map  = nullptr; // I32 [1, n_expert], by position: merge row of each remote row
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
@@ -2634,6 +2635,13 @@ struct llama_moe_cache::impl {
     // pairs per box per layer. A pair that does not arrive by the deadline is computed by the late matmul (its expert
     // read first if it is not resident), so the output never depends on the network. N=1 stays local.
     const bool remote_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_COLS"); return e && strcmp(e, "1") == 0; }();
+    // LLAMA_EXPERT_STORE_REMOTE_MULTI=1: the 2..8-token decode passes run the split GEMV with the batched remote
+    // tier while the single-token passes keep the single-token tier. remote_cols (REMOTE_COLS=1) is the older form:
+    // it serves the same passes but turns the single-token tier off, which costs 12-37 % on the single stream
+    // (window msab, 2026-12-21). Both forms share the boxes; each pass uses its own.
+    const bool remote_multi = [] { const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_MULTI"); return e && strcmp(e, "1") == 0; }();
+    // the batched tier is effectively on when either variable asks for it and the column layout is built
+    const bool rcm = (remote_cols || remote_multi) && split_cols;
     bool     remote_cols_resident = true;     // LLAMA_EXPERT_STORE_REMOTE_OFFLOAD=0: only non-resident experts go remote
     uint32_t remote_nd_magic = remote_client::ND_MAGIC; // patch 0067: ND_MAGIC_MOE under GGML_CUDA_BATCH_INVARIANT=1
     // single-token offload (LLAMA_EXPERT_STORE_REMOTE_SINGLE=<n>): a single-token decode also sends up to n of the
@@ -4290,7 +4298,8 @@ struct llama_moe_cache::impl {
                         buf_host_size += GGML_PAD(ggml_nbytes(g.dummy_const), alignment_host);
                     }
                     if (split_iota == nullptr) {
-                        split_iota = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_I32, n_expert_used);
+                        // with the batched tier the single-token graph views remote_rows->ne[1] entries of it
+                        split_iota = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_I32, rcm ? std::max<size_t>(n_expert_used, 64) : (size_t) n_expert_used);
                         ggml_format_name(split_iota, "moe_cache.split_iota");
                         buf_host_size += GGML_PAD(ggml_nbytes(split_iota), alignment_host);
                     }
@@ -4321,7 +4330,7 @@ struct llama_moe_cache::impl {
                         remote_rows_max = getenv("LLAMA_EXPERT_STORE_REMOTE_ROWS") != nullptr ?
                             std::min(std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_REMOTE_ROWS"))), std::min(n_expert_used, (int32_t) remote_client::KMAX)) :
                             std::min(remote_rows_max, n_expert_used);
-                        if (remote_cols && split_cols) {
+                        if (rcm) {
                             if (remote_cols_rmax == 0) {
                                 // pairs per box per layer: the box's config rows (default 4)
                                 remote_box_rows.clear();
@@ -4335,9 +4344,17 @@ struct llama_moe_cache::impl {
                             remote_rows_max = remote_cols_rmax;
                         }
                         l.rpost_map   = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
-                        l.remote_x    = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, n_in*(remote_cols && split_cols ? 8 : 1));
+                        l.remote_x    = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, n_in*(rcm ? 8 : 1));
                         l.remote_rows = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_F32, n_out, remote_rows_max);
                         l.rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                        // the single-token graph copies one token's input: with the batched buffers (8 columns,
+                        // rows for every box pair) it gets its own n_in view-shaped tensor, so its bytes and its
+                        // graph shapes stay exactly what they are without the batched tier
+                        if (rcm) {
+                            l.remote_x1 = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, n_in);
+                            ggml_format_name(l.remote_x1, "moe_cache.remote_x1-%d", il);
+                            buf_host_size += GGML_PAD(ggml_nbytes(l.remote_x1), alignment_host);
+                        }
                         ggml_format_name(l.rpost_map,   "moe_cache.rpost_map-%d", il);
                         ggml_format_name(l.remote_x,    "moe_cache.remote_x-%d", il);
                         ggml_format_name(l.remote_rows, "moe_cache.remote_rows-%d", il);
@@ -4518,7 +4535,10 @@ struct llama_moe_cache::impl {
                     ggml_backend_tensor_set(l.rmerge_map, m.data(), 0, ggml_nbytes(l.rmerge_map));
                     memset(l.remote_rows->data, 0, ggml_nbytes(l.remote_rows));
                     memset(l.remote_x->data, 0, ggml_nbytes(l.remote_x));
-                    r_in = l.remote_x->ne[0]/(remote_cols && split_cols ? 8 : 1);
+                    if (l.remote_x1 != nullptr) {
+                        memset(l.remote_x1->data, 0, ggml_nbytes(l.remote_x1));
+                    }
+                    r_in = l.remote_x->ne[0]/(rcm ? 8 : 1);
                     r_out = l.remote_rows->ne[0];
                 }
                 if (split && !remote_mask.empty() && r_in > 0) {
@@ -4545,7 +4565,7 @@ struct llama_moe_cache::impl {
                     // whose magic names the engine's row order
                     const bool wire_old = getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_WIRE"), "old") == 0;
                     if (wire_old && remote_cols && split_cols) {
-                        LLAMA_LOG_ERROR("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_WIRE=old cannot carry the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1): remote experts off\n", __func__);
+                        LLAMA_LOG_ERROR("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_WIRE=old cannot carry the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1 or LLAMA_EXPERT_STORE_REMOTE_MULTI=1): remote experts off\n", __func__);
                         remote_boxes.clear();
                     } else if (wire_old && bi_on) {
                         // the old boxes answer in the four-warp order, which is not the one-warp MoE order
@@ -4576,7 +4596,7 @@ struct llama_moe_cache::impl {
                         }
 #endif
                         rc->nd = !wire_old;
-                        rc->batched = remote_cols && split_cols;
+                        rc->batched = rcm;
                         if (!rc->start(b.addr, (int) bx, (int) r_in, (int) r_out)) {
                             LLAMA_LOG_ERROR("%s: expert store: remote box %zu '%s': '%s' is not host:port, remote experts off\n", __func__, bx, b.name.c_str(), b.addr.c_str());
                             remotes.clear();
@@ -4628,7 +4648,7 @@ struct llama_moe_cache::impl {
                         }
                         // LLAMA_EXPERT_STORE_REMOTE_DISCARD=1 (test): drop every reply, so every remote row takes the local fallback
                         remote_discard = getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD") != nullptr && strcmp(getenv("LLAMA_EXPERT_STORE_REMOTE_DISCARD"), "1") == 0;
-                        if (!remote_cols) {
+                        if (!rcm) {
                             if (bi_on) {
                                 remote_nd_magic = remote_client::ND_MAGIC_MOE; // patch 0054: width 1 runs the one-warp MoE kernel too
                             }
@@ -4637,9 +4657,9 @@ struct llama_moe_cache::impl {
                                 wire_old ? "old 17-int" : "window-nd",
                                 remote_nd_magic == remote_client::ND_MAGIC_MOE ? "one-warp MoE kernel" : "four-warp ncols_dst=1 kernel");
                         }
-                        if (remote_cols) {
+                        if (rcm) {
                             if (!split_cols) {
-                                LLAMA_LOG_WARN("%s: expert store: LLAMA_EXPERT_STORE_REMOTE_COLS=1 needs LLAMA_EXPERT_STORE_SPLIT_COLS=1: the remote tier is the single-token one\n", __func__);
+                                LLAMA_LOG_WARN("%s: expert store: the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1 or LLAMA_EXPERT_STORE_REMOTE_MULTI=1) needs LLAMA_EXPERT_STORE_SPLIT_COLS=1: the remote tier is the single-token one\n", __func__);
                             } else {
                                 const char * mm = getenv("GGML_CUDA_MMVQ_EXACT_COLS");
                                 if (bi_on) {
@@ -5622,7 +5642,7 @@ struct llama_moe_cache::impl {
         remote_il = -1;
         remote_is_cols = false;
         size_t n_rpairs = 0;
-        if (remote_on() && remote_cols && l.remote_x != nullptr) {
+        if (remote_on() && rcm && l.remote_x != nullptr) {
             n_rpairs = remote_select_cols(il, g, ids_data, n_ids, n_union);
         }
         n_rc_steps++;
@@ -6324,7 +6344,10 @@ struct llama_moe_cache::impl {
                 }
                 remote_tr_cur[bx] = t;
             }
-            memcpy(s->x.data(), l.remote_x->data, ggml_nbytes(l.remote_x));
+            // with the batched buffers the single-token input lives in its own n_in tensor (remote_x holds the
+            // 8 columns of the N-token passes)
+            const float * xsrc = l.remote_x1 != nullptr ? (const float *) l.remote_x1->data : (const float *) l.remote_x->data;
+            memcpy(s->x.data(), xsrc, (size_t) rc.n_in*sizeof(float));
             if (t != nullptr) {
                 t->t_post = remote_ns();
             }
@@ -6473,7 +6496,7 @@ struct llama_moe_cache::impl {
         if (!remote_on()) {
             return;
         }
-        if (remote_cols && n_rc_steps > 0) {
+        if (rcm && n_rc_steps > 0) {
             LLAMA_LOG_INFO("%s: expert store: remote BATCHED: %llu N-token layer steps, %llu with a post (one request per box), %llu routed pairs, %llu posted (%.1f%%), %llu computed late after a miss, %llu fallback reads; resolve %.3f ms per posted layer\n", func,
                 (unsigned long long) n_rc_steps, (unsigned long long) n_rc_layers_posted, (unsigned long long) n_rc_pairs_all,
                 (unsigned long long) n_rc_pairs_posted, n_rc_pairs_all ? 100.0*n_rc_pairs_posted/n_rc_pairs_all : 0.0,
@@ -7706,7 +7729,10 @@ struct llama_moe_cache::impl {
     // the maps of the split GEMV for a single-token decode of layer il (kind 1 early, 2 late, 3 merge, 4 the group's
     // zero-record slot), nullptr if the split does not apply
     ggml_tensor * get_split_map(int32_t il, int64_t n_tokens, int kind) const {
-        const bool rcols = remote_on() && remote_cols && split_cols;
+        // the batched tier's maps for a 2..8-token pass exist when either variable turned the tier on; the
+        // single-token tier's maps exist whenever the remote tier is on and the boxes speak its wire
+        const bool rcols = rcm;
+        const bool single_remote = remote_on() && !remote_cols;
         if (!split || n_tokens < 1 || (n_tokens != 1 && (!split_cols || n_tokens < split_cols_min || n_tokens > 8 || n_expert_used != 8 || (remote_on() && !rcols))) || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
             return nullptr;
         }
@@ -7721,11 +7747,12 @@ struct llama_moe_cache::impl {
                 case 7: return rcols ? l.remote_x    : nullptr;
                 case 8: return rcols ? l.remote_rows : nullptr;
                 case 9: return rcols ? l.rmerge_map  : nullptr;
+                // (no case 10: the single-token maps below are the ones an N-token pass must not see)
                 default: return nullptr;
             }
         }
-        if (rcols && kind >= 6) {
-            return nullptr; // window nd: single-token decode stays local
+        if (remote_cols && kind >= 6) {
+            return nullptr; // REMOTE_COLS=1: single-token decode stays local (REMOTE_MULTI keeps it on the boxes)
         }
         switch (kind) {
             case 1: return l.early_map;
@@ -7733,10 +7760,10 @@ struct llama_moe_cache::impl {
             case 3: return l.merge_map;
             case 4: return groups[l.ig].dummy_const;
             case 5: return split_iota;
-            case 6: return remote_on() ? l.rpost_map   : nullptr;
-            case 7: return remote_on() ? l.remote_x    : nullptr;
-            case 8: return remote_on() ? l.remote_rows : nullptr;
-            case 9: return remote_on() ? l.rmerge_map  : nullptr;
+            case 6: return single_remote ? l.rpost_map   : nullptr;
+            case 7: return single_remote ? (l.remote_x1 != nullptr ? l.remote_x1 : l.remote_x) : nullptr;
+            case 8: return single_remote ? l.remote_rows : nullptr;
+            case 9: return single_remote ? l.rmerge_map  : nullptr;
             default: return nullptr;
         }
     }
