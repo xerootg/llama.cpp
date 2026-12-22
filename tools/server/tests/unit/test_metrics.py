@@ -277,9 +277,9 @@ def test_metrics_decode_window_two_decoders():
         return server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": n_predict})
 
     # Two conversations decoding at once. Both decode for about a second on a slow CI runner, so they
-    # overlap whatever order the server takes them in and however late the second thread's request
-    # arrives (a CI runner once started the two 61 steps, about 56 ms, apart). The first request's
-    # prompt is longer than a batch (32 tokens).
+    # overlap in either order unless the second thread's request arrives almost a second late (a CI
+    # runner once started the two 61 steps, about 56 ms, apart). The first request's prompt is longer
+    # than a batch (32 tokens).
     long_prompt = " ".join(["the story goes on"] * 5)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(ask, long_prompt, 900)
