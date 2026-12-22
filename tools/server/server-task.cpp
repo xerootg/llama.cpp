@@ -1661,6 +1661,32 @@ std::string server_task_result_metrics::to_metrics() {
     add_items("counter", counters);
     add_items("gauge",   gauges);
 
+    // labeled gauges: the decode cells that ran in the window (tokens, and the steps' time in seconds)
+    {
+        std::stringstream steps, seconds;
+        for (int b = 0; b < metrics.n_ctx_buckets; ++b) {
+            for (int d = 0; d < metrics.n_dec_buckets; ++d) {
+                for (int o = 0; o < 2; ++o) {
+                    const auto & c = metrics.decode_cells[b][d][o];
+                    if (c.empty()) {
+                        continue;
+                    }
+                    const std::string labels = std::string("{ctx=\"") + metrics.ctx_bucket_label(b) + "\",decoders=\"" + std::to_string(d + 1) +
+                                               (d + 1 == metrics.n_dec_buckets ? "+" : "") + "\",prefill=\"" + std::to_string(o) + "\"}";
+                    steps  << "llamacpp:decode_window_steps"  << labels << ' ' << c.steps << "\n";
+                    seconds << "llamacpp:decode_window_seconds" << labels << ' ' << c.time / 1.e6 << "\n";
+                }
+            }
+        }
+        // no decode step in the window: no series
+        if (!steps.str().empty()) {
+            prometheus << "# HELP llamacpp:decode_window_steps Decode steps of the last window, by the decoders' context bucket (ctx), the number of decoders in the step, and whether a prompt was read meanwhile (prefill). One step per decoder: with speculation a step emits several tokens.\n"
+                          "# TYPE llamacpp:decode_window_steps gauge\n" << steps.str() <<
+                          "# HELP llamacpp:decode_window_seconds Time of the decode steps in the last window, by the same cells. steps / seconds is one decoder's speed in a cell without speculation.\n"
+                          "# TYPE llamacpp:decode_window_seconds gauge\n" << seconds.str();
+        }
+    }
+
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {
         prometheus << "# HELP llamacpp:spec_decode_num_accepted_tokens_per_pos_total"

@@ -586,6 +586,45 @@ struct server_metrics {
     void reset_bucket() {
         prompt_bucket  = {};
         predict_bucket = {};
+        for (auto & by_ctx : decode_cells) {
+            for (auto & by_decoders : by_ctx) {
+                by_decoders[0] = {};
+                by_decoders[1] = {};
+            }
+        }
+    }
+
+    // The decode steps of the window between two scrapes, by the context the decoders hold, how many decoded in
+    // the step, and whether a prompt was being read meanwhile. Every decoder of a step adds one step to the cell
+    // of its context, and the step's time is added once to each cell that has a decoder (so steps / time is
+    // one decoder's speed in a cell without speculation; with speculation a step emits several tokens; the time
+    // is not to be summed over contexts). A gauge pair per cell (decode_window_steps, decode_window_seconds)
+    // is rendered for the cells that ran. Filled on the server's
+    // main thread after each decode and reset when /metrics is rendered: the metrics task runs on the queue's
+    // worker thread while a decode yields, and a yield never overlaps the code that fills these.
+    static constexpr int n_ctx_buckets = 7;    // under 16k, to 64k, 128k, 224k, 320k, 480k, and more
+    static constexpr int n_dec_buckets = 5;    // 1, 2, 3, 4, and 5 or more decoders in the step
+    struct cell {
+        uint64_t steps = 0; // one per decoder that took the step
+        uint64_t time  = 0; // in microseconds
+
+        bool empty() const { return steps == 0; }
+    };
+    cell decode_cells[n_ctx_buckets][n_dec_buckets][2] = {};
+
+    // the context bucket of a decoder holding n_tokens (prompt and generated so far)
+    static int ctx_bucket(int64_t n_tokens) {
+        const int64_t edges[n_ctx_buckets - 1] = { 16 << 10, 64 << 10, 128 << 10, 224 << 10, 320 << 10, 480 << 10 };
+        int b = 0;
+        while (b < n_ctx_buckets - 1 && n_tokens >= edges[b]) {
+            b++;
+        }
+        return b;
+    }
+
+    static const char * ctx_bucket_label(int b) {
+        static const char * labels[n_ctx_buckets] = { "<16k", "16k-64k", "64k-128k", "128k-224k", "224k-320k", "320k-480k", "480k+" };
+        return labels[b];
     }
 
     void add_prompt(uint64_t n_tokens, uint64_t t_us) {

@@ -6371,6 +6371,41 @@ private:
                 slot.stats.set_prompt_last(t_now);
             }
         }
+
+        // the decode matrix of the scrape window: one decoder per sequence with a generated token in this step
+        // (several with speculation), counted once, by the context it holds
+        if (has_output) {
+            const int64_t t_step_us = t_now - t_decode_start;
+            uint64_t n_ctx[server_metrics::n_ctx_buckets] = {};
+            int n_dec = 0;
+            std::vector<bool> counted(slots.size(), false);
+            for (int i = off; i < off + n_tokens; ++i) {
+                const auto & t = batch.tokens[i];
+                if (t.is_prompt || counted[t.id_slot]) {
+                    continue;
+                }
+                counted[t.id_slot] = true;
+                n_dec++;
+                const auto & slot = slots[t.id_slot];
+                // prompt.tokens holds the generated tokens too: every sampled one is appended to it
+                n_ctx[server_metrics::ctx_bucket(slot.prompt.n_tokens())]++;
+            }
+            // A prompt was being read in this step or between its pieces: its tokens are in the batch, or
+            // its slot is still on a prompt (a prompt read in pieces stays pending after its last piece).
+            const bool overlap = n_prompt_tokens > 0 || std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
+                return !counted[&slot - &slots[0]] && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.pp_pending);
+            });
+            if (n_dec > 0) {
+                const int d = std::min(n_dec, server_metrics::n_dec_buckets) - 1;
+                for (int b = 0; b < server_metrics::n_ctx_buckets; ++b) {
+                    if (n_ctx[b] == 0) {
+                        continue; // the step's time belongs to the cells that have a decoder
+                    }
+                    metrics.decode_cells[b][d][overlap].steps += n_ctx[b];
+                    metrics.decode_cells[b][d][overlap].time  += t_step_us;
+                }
+            }
+        }
     }
 
     // flush any queued prompt metrics if all slots are now idle

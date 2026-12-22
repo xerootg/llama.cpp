@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from utils import *
 
@@ -225,3 +227,71 @@ def test_metrics_embedding_prompt_is_counted():
     assert metrics["llamacpp:prompt_tokens_total"][1] > 0
     assert metrics["llamacpp:n_decode_total"][1] > 0
     assert metrics["llamacpp:tokens_predicted_total"][1] == 0
+
+
+def parse_decode_cells(text: str) -> dict:
+    """the decode window gauges as {(ctx, decoders, prefill): (steps, seconds)}"""
+    cells = {}
+    for line in text.splitlines():
+        m = re.match(r'llamacpp:decode_window_(steps|seconds)\{ctx="([^"]+)",decoders="([^"]+)",prefill="([^"]+)"\} (.+)$', line)
+        if m is None:
+            continue
+        kind, ctx, decoders, prefill, value = m.groups()
+        tokens, seconds = cells.setdefault((ctx, decoders, prefill), [None, None])
+        if kind == "steps":
+            tokens = int(float(value))
+        else:
+            seconds = float(value)
+        cells[(ctx, decoders, prefill)] = [tokens, seconds]
+    return {k: tuple(v) for k, v in cells.items()}
+
+
+def test_metrics_decode_window_cells():
+    global server
+    server.start()
+
+    # nothing decoded yet: no cell
+    assert parse_decode_cells(fetch_metrics(server)) == {}
+
+    server.make_request("POST", "/completion", data={"prompt": "I believe", "n_predict": 8})
+    cells = parse_decode_cells(fetch_metrics(server))
+    assert len(cells) == 1, cells
+    (ctx, decoders, prefill), (tokens, seconds) = next(iter(cells.items()))
+    # a short prompt, one decoder, nothing being read next to it
+    assert (ctx, decoders, prefill) == ("<16k", "1", "0")
+    # the steps after the first token: one per token here (no speculation)
+    assert tokens == 7, cells
+    assert seconds > 0.0
+
+    # the window is reset by the scrape: no traffic, no cell
+    assert parse_decode_cells(fetch_metrics(server)) == {}
+
+
+def test_metrics_decode_window_two_decoders():
+    global server
+    # a 1024-token slot per conversation: both answers below have to fit next to their prompts
+    server.n_ctx = 2048
+    server.start()
+
+    def ask(prompt, n_predict):
+        return server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": n_predict})
+
+    # Two conversations decoding at once. Both decode for about a second on a slow CI runner, so they
+    # overlap in either order unless the second thread's request arrives almost a second late (a CI
+    # runner once started the two 61 steps, about 56 ms, apart). The first request's prompt is longer
+    # than a batch (32 tokens).
+    long_prompt = " ".join(["the story goes on"] * 5)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ask, long_prompt, 900)
+        second = pool.submit(ask, "I believe", 900)
+        assert first.result().status_code == 200
+        assert second.result().status_code == 200
+    # both answers ran to n_predict: the context limit cut neither
+    assert first.result().body["timings"]["predicted_n"] == 900
+    assert second.result().body["timings"]["predicted_n"] == 900
+
+    cells = parse_decode_cells(fetch_metrics(server))
+    assert any(decoders == "2" for (_, decoders, _) in cells), cells
+    for (ctx, _, _), (tokens, seconds) in cells.items():
+        assert ctx == "<16k", cells
+        assert tokens >= 1 and seconds > 0.0, cells
