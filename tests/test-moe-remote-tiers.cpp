@@ -430,6 +430,12 @@ static const int BOX_WRONG_DEADLINE_US = 2000000; // the runs with wrong rows: t
 // has to be done before the early lookup posts. A copy moved after the lookup would send what the buffer still held
 // from the step before (or zeros at the first step), and NaN rows alone would not show it: they are refused and the
 // logits stay the reference's.
+// Two things about the nodes it reads. The routing is a view of the sort's output (ggml_argsort_top_k: rows `row` ids
+// wide but a layer's experts apart), so it is read one row at a time, never by ggml_nbytes. And with boxes the graph
+// reshapes the input for its copy to the box (the same name and " (reshaped)", one flat row), so a node is matched by
+// its whole name. Both bit once: the first wrote 480 bytes past a 192-byte vector in every 6-token step (the copy
+// engine did, which no host sanitizer saw, and the heap broke later elsewhere); the second replaced a step's capture
+// by its first token's input, and the boxes found the other tokens' inputs stale.
 struct step_capture {
     std::mutex m;
     // The last steps of the run are kept: llama_process returns before a step's last lookups are serviced, so a
@@ -459,15 +465,28 @@ static bool g_sabotage = false;
 // hide in a recent step, which is what the mutation check runs on (TEST_MOE_TIERS_STRICT=1 stricts every run)
 static bool g_strict = false;
 
+// the layer of a node named "<prefix><il>" and nothing else: -1 for any other node. A view of the node has the same
+// name and a suffix (ggml names a reshape "<name> (reshaped)"), and with boxes the graph reshapes the experts' input
+// for the copy to the box (ffn_norm-<il> (reshaped), one flat row): matched by prefix, it overwrote the step's capture
+// with its first token's input, and the boxes then found the other tokens' inputs stale.
+static int layer_named(const ggml_tensor * t, const char * prefix) {
+    const size_t n = strlen(prefix);
+    if (strncmp(t->name, prefix, n) != 0) {
+        return -1;
+    }
+    char * end = nullptr;
+    const long il = strtol(t->name + n, &end, 10);
+    return (end != t->name + n && *end == 0) ? (int) il : -1;
+}
+
 // the two tensors of a layer that the remote tiers work from: the routed experts and the experts' input
 static bool eval_cb(ggml_tensor * t, bool ask, void *) {
     int il = -1;
     bool topk = false;
-    if (t->type == GGML_TYPE_I32 && strncmp(t->name, "ffn_moe_topk-", 13) == 0) {
-        il = atoi(t->name + 13);
+    if (t->type == GGML_TYPE_I32 && (il = layer_named(t, "ffn_moe_topk-")) >= 0) {
         topk = true;
-    } else if (t->type == GGML_TYPE_F32 && strncmp(t->name, "ffn_norm-", 9) == 0) {
-        il = atoi(t->name + 9);
+    } else if (t->type == GGML_TYPE_F32 && (il = layer_named(t, "ffn_norm-")) >= 0) {
+        topk = false;
     }
     if (il < 0 || il >= (int) N_LAYER) {
         return false;
@@ -476,12 +495,21 @@ static bool eval_cb(ggml_tensor * t, bool ask, void *) {
         return true;
     }
     const int64_t n_tokens = topk ? t->ne[1] : (ggml_n_dims(t) > 1 ? t->ne[1] : 1);
-    // the copy runs without the step's lock: a device sync inside the lock could stall a box thread that waits to
-    // check and reply under the same lock
+    const int64_t row      = t->ne[0]; // a token's ids (topk) or input (the norm)
+    // The copy runs without the step's lock: a device sync inside the lock could stall a box thread that waits to
+    // check and reply under the same lock. Each row, one token, is read on its own, `row` values at j*nb[1]: the
+    // routing is a view of the sort's output (ggml_argsort_top_k), its rows `row` ids wide but a layer's experts
+    // apart, so its nbytes exceed row*n_tokens*4, and one read of ggml_nbytes(t) into a vector of row*n_tokens ids
+    // ran past the vector (480 bytes past a 192-byte one in a 6-token step; the copy engine wrote them, which no
+    // host sanitizer sees, and the heap broke later in an unrelated allocation).
+    GGML_ASSERT(row > 0 && n_tokens > 0 && t->nb[0] == (size_t) ggml_type_size(t->type));
     step_capture::slot s;
     if (topk) {
-        s.selected.resize((size_t) ggml_nelements(t));
-        ggml_backend_tensor_get(t, s.selected.data(), 0, ggml_nbytes(t));
+        GGML_ASSERT(row*n_tokens == ggml_nelements(t));
+        s.selected.resize((size_t) row*n_tokens);
+        for (int64_t j = 0; j < n_tokens; ++j) {
+            ggml_backend_tensor_get(t, s.selected.data() + (size_t) j*row, (size_t) j*t->nb[1], (size_t) row*sizeof(int32_t));
+        }
         // the routing the capture records is the routing the graph used: with one expert of each token's set replaced
         // by one it did not route to, the boxes must count the pairs that name the taken expert as unrouted
         if (g_sabotage) {
@@ -505,8 +533,11 @@ static bool eval_cb(ggml_tensor * t, bool ask, void *) {
             }
         }
     } else {
+        GGML_ASSERT(row == (int64_t) N_EMBD);
         s.x.resize((size_t) n_tokens*N_EMBD);
-        ggml_backend_tensor_get(t, s.x.data(), 0, sizeof(float)*s.x.size());
+        for (int64_t j = 0; j < n_tokens; ++j) {
+            ggml_backend_tensor_get(t, s.x.data() + (size_t) j*N_EMBD, (size_t) j*t->nb[1], N_EMBD*sizeof(float));
+        }
     }
     s.n_tokens = n_tokens;
     std::lock_guard<std::mutex> lock(g_step.m);
@@ -1140,6 +1171,7 @@ static run_result run(llama_model * model, size_t n_slots, const std::string & c
         std::lock_guard<std::mutex> lock(g_step.m);
         for (step_capture::layer & L : g_step.l) {
             L.by_step.clear();
+            L.base = 1;      // the first step of the run is step 1 again: left, the next capture indexed by a wrapped difference
         }
         g_step.step = 0;    // decode_schedule bumps it before each llama_process
         g_capture.store(capture); // the boxes of the run already serve: they read it without the step's lock
