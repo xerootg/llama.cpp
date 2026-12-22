@@ -391,12 +391,13 @@ inline void remote_trace_on_sigusr1(int) { remote_trace_sig.store(1); }
 #endif
 // What to tell the user of a box that closed the link on its first request, before any reply: a box that does not
 // know the request's magic does that, every time. The hint follows the kind of request in flight. A batched request
-// (the batched tier, LLAMA_EXPERT_STORE_REMOTE_COLS) is known by its slot's flag, not by its token count: it carries
-// the box's distinct tokens, which can be one. With the batched tier on, the old wire is no way out for a single-token
-// request either, since it cannot carry that tier: the hint then says to unset the flag first.
+// (the batched tier, LLAMA_EXPERT_STORE_REMOTE_COLS=1 or LLAMA_EXPERT_STORE_REMOTE_MULTI=1) is known by its slot's
+// flag, not by its token count: it carries the box's distinct tokens, which can be one. With the batched tier on, the
+// old wire is no way out for a single-token request either, since it cannot carry that tier: the hint then says to
+// unset LLAMA_EXPERT_STORE_REMOTE_MULTI first, the one of the two variables that leaves single-token requests.
 enum llama_moe_remote_closed_hint {
     LLAMA_MOE_REMOTE_CLOSED_BATCHED,          // the box closed the link on a batched request
-    LLAMA_MOE_REMOTE_CLOSED_SINGLE_NO_OLD,    // ... on a single-token request, the batched tier on
+    LLAMA_MOE_REMOTE_CLOSED_SINGLE_NO_OLD,    // ... on a single-token request, the batched tier on (REMOTE_MULTI=1)
     LLAMA_MOE_REMOTE_CLOSED_SINGLE,           // ... on a single-token request, the batched tier off
 };
 
@@ -837,14 +838,14 @@ struct remote_client {
                 switch (llama_moe_remote_closed_hint_of(batched_inflight, batched)) {
                 case LLAMA_MOE_REMOTE_CLOSED_BATCHED:
                     LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first batched request, "
-                        "before any reply: it may not know the window-nd request (LLAMA_EXPERT_STORE_REMOTE_COLS=1) or this "
+                        "before any reply: it may not know the window-nd request (LLAMA_EXPERT_STORE_REMOTE_COLS=1 or LLAMA_EXPERT_STORE_REMOTE_MULTI=1) or this "
                         "engine's row-order magic; until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
                     break;
                 case LLAMA_MOE_REMOTE_CLOSED_SINGLE_NO_OLD:
                     LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first single-token request, "
                         "before any reply: it may not know the window-nd request or this engine's row-order magic. A box that speaks "
                         "only the old 17-int header cannot serve the batched tier: to use it for one-token steps, unset "
-                        "LLAMA_EXPERT_STORE_REMOTE_COLS and set LLAMA_EXPERT_STORE_REMOTE_WIRE=old; until then its experts are read locally\n",
+                        "LLAMA_EXPERT_STORE_REMOTE_MULTI and set LLAMA_EXPERT_STORE_REMOTE_WIRE=old; until then its experts are read locally\n",
                         id, name.c_str(), host.c_str(), port);
                     break;
                 default:

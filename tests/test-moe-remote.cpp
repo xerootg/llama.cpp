@@ -770,19 +770,19 @@ static void test_wire_hint() {
 
     llama_log_set(hint_log_cb, nullptr);
     const std::string batched_one_token = hint_of(true, true);
-    const std::string single_with_cols  = hint_of(true, false);
+    const std::string single_with_batched  = hint_of(true, false);
     const std::string single            = hint_of(false, false);
     llama_log_set(nullptr, nullptr);
 
     const char * old = "LLAMA_EXPERT_STORE_REMOTE_WIRE=old";
-    const char * unset = "unset LLAMA_EXPERT_STORE_REMOTE_COLS";
+    const char * unset = "unset LLAMA_EXPERT_STORE_REMOTE_MULTI";
     // a batched request of one token is a batched request: its hint names the batched tier, not the old wire
     CHECK(batched_one_token.find("closed the link on its first batched request") != std::string::npos);
     CHECK(batched_one_token.find(old) == std::string::npos);
     // a single-token request with the batched tier on: the old wire is no way out while that tier is on
-    CHECK(single_with_cols.find("closed the link on its first single-token request") != std::string::npos);
-    CHECK(single_with_cols.find(unset) != std::string::npos);
-    CHECK(single_with_cols.find(old) != std::string::npos);
+    CHECK(single_with_batched.find("closed the link on its first single-token request") != std::string::npos);
+    CHECK(single_with_batched.find(unset) != std::string::npos);
+    CHECK(single_with_batched.find(old) != std::string::npos);
     // without the batched tier it is
     CHECK(single.find("closed the link on its first single-token request") != std::string::npos);
     CHECK(single.find(old) != std::string::npos);

@@ -835,9 +835,9 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
-// kimi-k3-spark patch 0059: with LLAMA_PREFILL_ISOLATE=1 (patch 0035) a prompt ubatch always holds one sequence, so the
+// patch 0059: with LLAMA_PREFILL_ISOLATE=1 (patch 0035) a prompt ubatch always holds one sequence, so the
 // prompt graph is reserved for one sequence over one KV stream. The default worst case spreads the ubatch over every slot,
-// and with non-unified KV each of them views its whole stream: on the GH200 five 1M slots reserved 40.2 GB of compute
+// and with non-unified KV each of them views its whole stream: on a CUDA host five 1M slots reserved 40.2 GB of compute
 // buffer instead of 28.0 GB, and the HBM expert tier paid for the difference. Batched decode (n_seq_max sequences of one
 // token each) is still reserved as before.
 bool llama_context::pp_reserve_one_seq() const {
@@ -1049,11 +1049,11 @@ void llama_context::sched_reserve() {
         n_nodes_tg  = n_nodes_pp;
     } else {
         // patch 0061: with prompts in pieces the decode graph has a buffer of its own, which a decode at full depth in
-        // every slot would size at ~10 GB (five 1M streams on the GH200). It is reserved for streams viewed at
+        // every slot would size at ~10 GB (five 1M streams on a CUDA host). It is reserved for streams viewed at
         // LLAMA_PREFILL_SLICE_TG_CELLS (default 65536) and grows when a deeper batch first needs it.
         // With an elastic KV floor (and no pieces) the same holds for the shared buffer: reserved at full depth the
-        // decode graph of five 1M streams took 10.3 GB on the Spark where five 200k streams took 3.3 GB. It is
-        // reserved for streams viewed at the floor; past it the decode graph grows by ~2 KiB per cell and stream,
+        // decode graph of five 1M streams took 10.3 GB on a unified-memory host where five 200k streams took 3.3 GB.
+        // It is reserved for streams viewed at the floor; past it the decode graph grows by ~2 KiB per cell and stream,
         // which the burst accounting of the prompt graph (~19 KiB per cell) covers.
         llama_memory_context_ptr mctx_tg;
         reserve_cap_pp = pp_cap;
@@ -1700,7 +1700,7 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 }
 
 void llama_context::set_exact_verify(bool value) {
-    // kimi-k3-spark patch 0070: the flag is part of the graph parameters (llm_graph_params::allow_reuse), so a change
+    // patch 0070: the flag is part of the graph parameters (llm_graph_params::allow_reuse), so a change
     // rebuilds the graph. It needs no new reservation: the per-token attention calls of a verify ubatch (a few tokens)
     // are far below the worst case that was reserved (a full prompt ubatch).
     cparams.exact_verify = value;
@@ -2156,7 +2156,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         pp_pend.cut_ok = ubatch.n_tokens >= min_tokens;
         // patch 0077: a ubatch with embeddings as input runs whole. Its callers (the mtmd image helper for a decoded
         // image, common/speculative for the MTP draft) call llama_decode once and take a 3 for an error, which left
-        // the prompt pending for good (GH200 window nc10). Only the server's main loop, which feeds tokens, resumes.
+        // the prompt pending for good (on a CUDA host). Only the server's main loop, which feeds tokens, resumes.
         if (pp_pend.cut_ok && ubatch.embd != nullptr) {
             pp_pend.cut_ok = false;
             static const bool log_pieces = getenv("LLAMA_PREFILL_SLICE_LOG") != nullptr;
@@ -2456,7 +2456,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-// kimi-k3-spark patch 0061: prompt ubatches computed in pieces (see llama-context.h)
+// patch 0061: prompt ubatches computed in pieces (see llama-context.h)
 
 // patch 0069: the recurrent part of the memory, if it has one (a pending prompt freezes its cell there)
 llama_memory_recurrent * llama_context::pp_recr() const {
@@ -3000,7 +3000,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // from it (it took the 3 for an error, see patch 0077) and will never call llama_decode_resume.
     if (pp_pend.active && pp_route(batch_inp)) {
         // patch 0077: drop the abandoned prompt instead of refusing every later prompt with -1 (the server was wedged
-        // until a restart, GH200 window nc10). Its cells are removed as for a failed ubatch (decode_resume): the layers
+        // until a restart, on a CUDA host). Its cells are removed as for a failed ubatch (decode_resume): the layers
         // after the computed pieces were never written, so nothing may attend to them.
         const auto & ub = *pp_pend.ubatch;
         const llama_seq_id seq = ub.seq_id[0][0];
@@ -3864,7 +3864,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
-    // kimi-k3-spark patch 0003: with an expert store the records are read into pinned staging and uploaded from there
+    // patch 0003: with an expert store the records are read into pinned staging and uploaded from there
     if (lctx->moe_cache && lctx->moe_cache->fill_prefill(backend, src, dst, ids, st.used, node->src[1], st.ids_data.data())) {
         return true;
     }

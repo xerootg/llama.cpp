@@ -318,7 +318,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                     return ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
                 };
                 if (!inp_attn_dsa->exact_extents.empty()) {
-                    // kimi-k3-spark patch 0034 (LLAMA_EXACT_ATTN_COLS): the indexer per stream, over its own extent
+                    // patch 0034 (LLAMA_EXACT_ATTN_COLS): the indexer per stream, over its own extent
                     inp_attn_dsa->exact_top_k.clear();
                     for (size_t s = 0; s < inp_attn_dsa->exact_extents.size(); ++s) {
                         const int64_t extent = inp_attn_dsa->exact_extents[s];

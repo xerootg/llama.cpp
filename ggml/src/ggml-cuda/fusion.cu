@@ -25,7 +25,7 @@
 #include <cstring>
 #include <initializer_list>
 
-// kimi-k3-spark patch 0050: the switches of the small-kernel fusions (=1 on, read once by each caller)
+// patch 0050: the switches of the small-kernel fusions (=1 on, read once by each caller)
 static bool ggml_cuda_env_flag(const char * name) {
     const char * env = getenv(name);
     return env != nullptr && std::atoi(env) != 0;
@@ -334,7 +334,7 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
-    // kimi-k3-spark: the fused gate/up/GLU MMQ always tiles (no stream-k split), so its outputs are summed in
+    // fork: the fused gate/up/GLU MMQ always tiles (no stream-k split), so its outputs are summed in
     // another order than the fork's legacy MMQ launch (see ggml_cuda_mmq_legacy_order in mmq.cu): it runs only with
     // GGML_CUDA_MMQ_UPSTREAM_ORDER=1
     static const bool upstream_order = [] {

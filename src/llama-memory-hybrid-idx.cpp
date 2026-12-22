@@ -85,7 +85,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
-        // kimi-k3-spark patch 0069: no ubatch may span the cell of a prompt that is being computed in pieces
+        // patch 0069: no ubatch may span the cell of a prompt that is being computed in pieces
         llama_rs_frozen_split frozen_split(get_mem_recr(), balloc);
 
         while (true) {
@@ -103,14 +103,14 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                // kimi-k3-spark patch 0058: LLAMA_KV_STREAM_HOLES=1 (exact value, inert when unset) lets one ubatch hold
+                // patch 0058: LLAMA_KV_STREAM_HOLES=1 (exact value, inert when unset) lets one ubatch hold
                 // sequences whose streams are not contiguous (e.g. slots 0, 1, 2 and 4 decoding while slot 3 is idle).
                 // The sequential split would run one ubatch per contiguous run of streams, so each decode step became
                 // several forward passes and the alternating graph shapes kept CUDA graphs from being reused. The
                 // model graph pads the hole streams (glm5-next: build_dsa_layer).
                 const bool stream_holes = llama_kv_stream_holes();
 
-                // kimi-k3-spark patch 0070: LLAMA_RS_KEEP_TAIL=0 (exact value, inert when unset) splits a batch as
+                // patch 0070: LLAMA_RS_KEEP_TAIL=0 (exact value, inert when unset) splits a batch as
                 // without rollback snapshots, so that a prompt is cut into the same ubatches (and so computes the same
                 // bytes) whether speculation is configured or not. The caller then has to give every sequence of a
                 // batch it may roll back the same number of tokens (the server's exact speculation does); a rollback
@@ -395,7 +395,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 
     // patch 0071 (LLAMA_KPOOL_OWN_SEQS=1): the sequences whose pools are in this ubatch's pool list. Without the
     // patch every sequence of the cache is listed, so a ubatch gathers, scores and masks the pools of idle
-    // conversations in every layer (about 2 ns per token and foreign cell on the GH200).
+    // conversations in every layer (about 2 ns per token and foreign cell on a CUDA host).
     std::array<uint8_t, LLAMA_MAX_SEQ> seq_on;
     bool own = false;
 

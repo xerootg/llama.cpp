@@ -338,7 +338,7 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
-    // kimi-k3-spark patch 0045: elastic KV (LLAMA_ELASTIC_KV=1). The buffers reserve the whole context as address
+    // patch 0045: elastic KV (LLAMA_ELASTIC_KV=1). The buffers reserve the whole context as address
     // space but map GPU memory only for the cells in use (plus a margin), so a short conversation leaves the rest
     // to the expert cache. elastic_fit(n) maps cells [0, n) of every K/V tensor and, with shrink, unmaps the rest.
     struct elastic_buf {
@@ -356,7 +356,7 @@ private:
     void elastic_fit(uint32_t n_cells, bool shrink, const char * why);
     void elastic_fit_used(bool shrink, const char * why);
 
-    // kimi-k3-spark patch 0052: elastic KV per stream (n_stream > 1, one stream per sequence). Every stream's cells
+    // patch 0052: elastic KV per stream (n_stream > 1, one stream per sequence). Every stream's cells
     // [0, elastic_cells_s[s]) are mapped, independently of the others; the buffers are backed (one shared zero chunk
     // behind every unmapped address), because a batch views all its streams at its longest stream's extent.
     std::vector<uint32_t> elastic_cells_s;     // [n_stream] cells mapped per stream
@@ -453,7 +453,7 @@ private:
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
 
-// kimi-k3-spark patch 0059: while set, init_full() builds its dummy context over one KV stream (the shape of an isolated
+// patch 0059: while set, init_full() builds its dummy context over one KV stream (the shape of an isolated
 // prompt ubatch, LLAMA_PREFILL_ISOLATE=1) instead of every stream; used only to reserve the prompt graph.
 void llama_kv_cache_set_reserve_one_stream(bool on);
 bool llama_kv_cache_get_reserve_one_stream();
@@ -517,7 +517,7 @@ public:
     uint32_t get_n_stream() const;
     ggml_tensor * get_k_stream(ggml_context * ctx, int32_t il, uint32_t stream) const;
 
-    // kimi-k3-spark patch 0058: the streams get_k/get_v view for the current ubatch span [s0, s1]; offs gets each of the
+    // patch 0058: the streams get_k/get_v view for the current ubatch span [s0, s1]; offs gets each of the
     // ubatch's sequences' stream minus s0, in ubatch order. Returns s1 - s0 + 1, which is larger than offs.size() when
     // the ubatch's streams are not contiguous (a split with stream holes, LLAMA_KV_STREAM_HOLES=1).
     uint32_t get_stream_offsets(std::vector<int32_t> & offs) const;

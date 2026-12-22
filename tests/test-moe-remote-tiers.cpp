@@ -7,14 +7,13 @@
 // single-token tier, for a step of one token, leaves the misses a box holds out of that read and sends them to the box;
 // a row that is not back by the deadline, or not all finite, is computed locally by the late matmul. A step of N
 // tokens (LLAMA_EXPERT_STORE_SPLIT_COLS=1, N from LLAMA_EXPERT_STORE_SPLIT_COLS_MIN up to 8, 8 experts used per token)
-// takes the split columns path, and with LLAMA_EXPERT_STORE_REMOTE_COLS=1 the batched tier as well: one request per
-// box per layer with the (expert, token) pairs.
+// takes the split columns path with its misses read locally, and with LLAMA_EXPERT_STORE_REMOTE_MULTI=1 the batched
+// tier as well: one request per box per layer with the (expert, token) pairs. LLAMA_EXPERT_STORE_REMOTE_COLS=1 is the
+// older form of the batched tier, which turns the single-token tier off; this test does not run it.
 //
-// Three fixes had no test:
-// - "the batched remote tier no longer turns the single-token tier off": LLAMA_EXPERT_STORE_REMOTE_COLS=1 used to
-//   mean that a one-token step read every expert locally.
-// - "boxes on no longer turn the N-token split off": with boxes configured and that flag unset, a step of several
-//   tokens kept the single lookup, its misses read under the decoders.
+// Two fixes had no test:
+// - "boxes on no longer turn the N-token split off": with boxes configured and the batched tier's variable unset, a
+//   step of several tokens kept the single lookup, its misses read under the decoders.
 // - the batched tier's merge map is by remote row, and the rows of the boxes in all can exceed the experts of a layer
 //   (two boxes of 32 rows for 32 experts). It had a row per expert only, so the rows past them were written past its
 //   end. The cache now asserts that the map has a row for every remote row: with two boxes that assertion fails on the
@@ -27,11 +26,11 @@
 // slots for the 64 experts of the two layers, so the steps have misses. Each bank size gets seven runs, each a fresh
 // context of the same model with the switches set between them:
 //   1. no boxes: the reference;
-//   2. a box, LLAMA_EXPERT_STORE_REMOTE_COLS unset;
-//   3. a box, LLAMA_EXPERT_STORE_REMOTE_COLS=1;
-//   4. two boxes (64 rows for the 32 experts of a layer), LLAMA_EXPERT_STORE_REMOTE_COLS=1;
-//   5. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS unset, wrong rows;
-//   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_COLS=1, wrong rows, strict;
+//   2. a box, LLAMA_EXPERT_STORE_REMOTE_MULTI unset;
+//   3. a box, LLAMA_EXPERT_STORE_REMOTE_MULTI=1;
+//   4. two boxes (64 rows for the 32 experts of a layer), LLAMA_EXPERT_STORE_REMOTE_MULTI=1;
+//   5. two boxes, LLAMA_EXPERT_STORE_REMOTE_MULTI unset, wrong rows;
+//   6. two boxes, LLAMA_EXPERT_STORE_REMOTE_MULTI=1, wrong rows, strict;
 //   7. as 6, with the capture short an expert: the unrouted check must fire.
 // The boxes are threads of the test process on the loopback interface. Each holds every expert, takes every pair it
 // is offered, checks what it is asked and answers in one of two ways, inside the calls of the schedule only. A call
@@ -59,7 +58,7 @@
 //   that name it as unrouted, which shows that the routing check fires.
 // The cache's log and the boxes' counters must also show that the paths ran: the split for every step, no step sent to
 // the prefill bank or the host path, a request of one token in every run with boxes, requests of several tokens only
-// with LLAMA_EXPERT_STORE_REMOTE_COLS=1, every box at work in a run of two, and no late-matmul slot lost.
+// with LLAMA_EXPERT_STORE_REMOTE_MULTI=1, every box at work in a run of two, and no late-matmul slot lost.
 //
 // The prefill bank is off: every step has to fit the decode slots anyway, and on a host with large pages the bank's
 // landing area cannot be mapped.
@@ -120,29 +119,29 @@ static const int N_DECODE   = 3;       // greedy steps after the prompts, one to
 static const int MAX_SEQ    = 4;
 static const size_t BANK_SLOTS[] = { 40, 36, 33 };
 
-// the runs of a bank size: the boxes, the batched tier (LLAMA_EXPERT_STORE_REMOTE_COLS=1) and the rows the boxes answer
+// the runs of a bank size: the boxes, the batched tier (LLAMA_EXPERT_STORE_REMOTE_MULTI=1) and the rows the boxes answer
 enum {
     RUN_REF = 0,         // no boxes: the reference
     RUN_ONE_NAN,         // a box, NaN rows
-    RUN_ONE_NAN_COLS,    // a box, NaN rows, the batched tier
-    RUN_TWO_NAN_COLS,    // two boxes, NaN rows, the batched tier
+    RUN_ONE_NAN_MULTI,    // a box, NaN rows, the batched tier
+    RUN_TWO_NAN_MULTI,    // two boxes, NaN rows, the batched tier
     RUN_TWO_WRONG,       // two boxes, wrong rows
-    RUN_TWO_WRONG_COLS,  // two boxes, wrong rows, the batched tier, strict: the boxes drain before each step bumps
+    RUN_TWO_WRONG_MULTI,  // two boxes, wrong rows, the batched tier, strict: the boxes drain before each step bumps
     RUN_WRONG_UNROUTED,  // two boxes, wrong rows, the batched tier, the capture short an expert: the unrouted check fires
     N_RUNS
 };
 static const int  RUN_BOXES[N_RUNS] = { 0, 1, 1, 2, 2, 2, 2 };
-static const bool RUN_COLS[N_RUNS]  = { false, false, true, true, false, true, true };
+static const bool RUN_MULTI[N_RUNS]  = { false, false, true, true, false, true, true };
 static const bool RUN_WRONG[N_RUNS] = { false, false, false, false, true, true, true };
 static const bool RUN_SABOT[N_RUNS] = { false, false, false, false, false, false, true };
 static const bool RUN_STRICT[N_RUNS] = { false, false, false, false, false, true, false };
 static const char * const RUN_NAMES[N_RUNS] = {
     "no boxes",
     "a box, NaN rows",
-    "a box, NaN rows, COLS=1",
-    "two boxes, NaN rows, COLS=1",
+    "a box, NaN rows, MULTI=1",
+    "two boxes, NaN rows, MULTI=1",
     "two boxes, wrong rows",
-    "two boxes, wrong rows, COLS=1, strict",
+    "two boxes, wrong rows, MULTI=1, strict",
     "two boxes, wrong rows, unrouted",
 };
 
@@ -1258,7 +1257,7 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
     }
     check(same, id + ": not the same steps took the split as without boxes (" + std::to_string(c.early) +
         " early lookups against " + std::to_string(ref.early) + ")");
-    // both tiers share the boxes: a one-token step sends its misses whether or not REMOTE_COLS is set
+    // the single-token tier is on with the batched tier's variable set too: a one-token step sends its misses
     check(has("remote experts: single-token tier"), id + ": the single-token tier is off");
     check(r.box_connected, id + ": a box's link did not come up before the first step");
     check(r.box.bad == 0, id + ": a box received " + std::to_string(r.box.bad) + " requests that are not the window-nd wire");
@@ -1299,8 +1298,8 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
         }
     }
     check(c.slots_lost == 0, id + ": a fallback read took " + std::to_string(c.slots_lost) + " late-matmul slots");
-    if (!RUN_COLS[run]) {
-        // without REMOTE_COLS the steps of several tokens send nothing: their misses are read locally
+    if (!RUN_MULTI[run]) {
+        // without the batched tier the steps of several tokens send nothing: their misses are read locally
         check(r.box.multi_token() == 0, id + ": the boxes received " + std::to_string(r.box.multi_token()) +
             " requests of several tokens without the batched tier");
         return;
@@ -1541,10 +1540,10 @@ int main(int argc, char ** argv) {
             if (!g_run[k]) {
                 continue;
             }
-            if (RUN_COLS[k]) {
-                set_env("LLAMA_EXPERT_STORE_REMOTE_COLS", "1");
+            if (RUN_MULTI[k]) {
+                set_env("LLAMA_EXPERT_STORE_REMOTE_MULTI", "1");
             } else {
-                unsetenv("LLAMA_EXPERT_STORE_REMOTE_COLS");
+                unsetenv("LLAMA_EXPERT_STORE_REMOTE_MULTI");
             }
             g_sabotage = RUN_SABOT[k];
             g_strict   = g_strict_env || RUN_STRICT[k];
@@ -1566,7 +1565,7 @@ int main(int argc, char ** argv) {
             }
             runs[k].box = all;
         }
-        unsetenv("LLAMA_EXPERT_STORE_REMOTE_COLS");
+        unsetenv("LLAMA_EXPERT_STORE_REMOTE_MULTI");
         unsetenv("LLAMA_EXPERT_STORE_REMOTE_CONFIG");
 
         const run_counts counts[N_RUNS] = { count(runs[0]), count(runs[1]), count(runs[2]), count(runs[3]),
@@ -1622,11 +1621,11 @@ int main(int argc, char ** argv) {
         }
         // the batched tier's rows are in the output: with both tiers on, the first step (a prompt of 6 tokens, whose
         // pairs the batched tier took) has other logits than with the single-token tier alone
-        if (g_run[RUN_TWO_WRONG] && g_run[RUN_TWO_WRONG_COLS]) {
-            const std::string what = "run " + std::to_string(RUN_TWO_WRONG_COLS + 1) + " against run " + std::to_string(RUN_TWO_WRONG + 1) + ", " + std::to_string(n_slots) + " slots";
-            const int first = compare_logits(runs[RUN_TWO_WRONG].logits, runs[RUN_TWO_WRONG_COLS].logits, labels, 0, 1, what, false);
+        if (g_run[RUN_TWO_WRONG] && g_run[RUN_TWO_WRONG_MULTI]) {
+            const std::string what = "run " + std::to_string(RUN_TWO_WRONG_MULTI + 1) + " against run " + std::to_string(RUN_TWO_WRONG + 1) + ", " + std::to_string(n_slots) + " slots";
+            const int first = compare_logits(runs[RUN_TWO_WRONG].logits, runs[RUN_TWO_WRONG_MULTI].logits, labels, 0, 1, what, false);
             check(first == 1, what + ": the first step has the same logits with the batched tier as without");
-            const int multi = compare_logits(runs[RUN_TWO_WRONG].logits, runs[RUN_TWO_WRONG_COLS].logits, labels, ONE_TOKEN_LAST, n_vectors, what, false);
+            const int multi = compare_logits(runs[RUN_TWO_WRONG].logits, runs[RUN_TWO_WRONG_MULTI].logits, labels, ONE_TOKEN_LAST, n_vectors, what, false);
             check(multi > 0, what + ": no step of several tokens has other logits with the batched tier than without");
         }
         // the bank size must not change the reference either
