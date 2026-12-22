@@ -788,14 +788,25 @@ struct remote_client {
                 // then always read locally (exact, but the box does nothing). A stale timeout is not this (a cold or
                 // hung box), only the box closing the link before its first reply.
                 wire_warned.store(true, std::memory_order_release);
-                if (batched) {
+                // the message names the kind of request the box closed on: both tiers share this link and the nd wire
+                bool batched_inflight = false;
+                for (const slot & s : slots) {
+                    batched_inflight = batched_inflight || (s.sent && !s.pf && s.ntok > 1);
+                }
+                if (batched_inflight) {
                     LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first batched request, "
                         "before any reply: it may not know the window-nd request (LLAMA_EXPERT_STORE_REMOTE_COLS=1) or this "
                         "engine's row-order magic; until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
+                } else if (batched) {
+                    LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first single-token request, "
+                        "before any reply: it may not know the window-nd request or this engine's row-order magic. A box that speaks "
+                        "only the old 17-int header cannot serve the batched tier: to use it for one-token steps, unset "
+                        "LLAMA_EXPERT_STORE_REMOTE_COLS and set LLAMA_EXPERT_STORE_REMOTE_WIRE=old; until then its experts are read locally\n",
+                        id, name.c_str(), host.c_str(), port);
                 } else {
                     LLAMA_LOG_ERROR("expert store: remote box %d '%s' (%s:%d): the box closed the link on its first single-token request, "
-                        "before any reply: if this box speaks only the old 17-int header (k3x, g53x, k3cs servers), set "
-                        "LLAMA_EXPERT_STORE_REMOTE_WIRE=old; until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
+                        "before any reply: if this box speaks only the old 17-int header, set LLAMA_EXPERT_STORE_REMOTE_WIRE=old; "
+                        "until then its experts are read locally\n", id, name.c_str(), host.c_str(), port);
                 }
             }
             pf_inflight = 0;
