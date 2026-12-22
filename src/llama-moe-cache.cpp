@@ -4365,7 +4365,7 @@ struct llama_moe_cache::impl {
                         l.rpost_map   = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                         l.remote_x    = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, n_in);
                         l.remote_rows = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_F32, n_out, remote_rows_max);
-                        l.rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                        l.rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, llama_moe_cache_rmerge_rows(g.ref[0]->ne[2], remote_rows_max));
                         ggml_format_name(l.rpost_map,   "moe_cache.rpost_map-%d", il);
                         ggml_format_name(l.remote_x,    "moe_cache.remote_x-%d", il);
                         ggml_format_name(l.remote_rows, "moe_cache.remote_rows-%d", il);
@@ -4373,8 +4373,8 @@ struct llama_moe_cache::impl {
                         if (remote_cols && split_cols) {
                             l.cols_remote_x    = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, n_in*8);
                             l.cols_remote_rows = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_F32, n_out, remote_cols_rmax);
-                            // by remote row, and the boxes' rows in all can exceed the experts (two boxes of 32 rows for 32)
-                            l.cols_rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, std::max<int64_t>(g.ref[0]->ne[2], remote_cols_rmax));
+                            // by remote row: a row for every one, and the boxes' rows in all can exceed the experts
+                            l.cols_rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, llama_moe_cache_rmerge_rows(g.ref[0]->ne[2], remote_cols_rmax));
                             ggml_format_name(l.cols_remote_x,    "moe_cache.cols_remote_x-%d", il);
                             ggml_format_name(l.cols_remote_rows, "moe_cache.cols_remote_rows-%d", il);
                             ggml_format_name(l.cols_rmerge_map,  "moe_cache.cols_rmerge_map-%d", il);

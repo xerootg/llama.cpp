@@ -83,6 +83,14 @@ inline bool llama_moe_cache_split_map_kind(bool split, int64_t n_tokens, int kin
     }
 }
 
+// Rows of a remote tier's merge map of the expert store's bank. The map is by remote row, and the rows a tier takes in
+// all can exceed the experts of a layer: the single-token tier caps them at the experts used per token, the batched
+// tier at its rows per box in all (two boxes of 32 rows for 32 experts). n_expert: the experts of the layer;
+// remote_rows_max: the rows the tier takes in all (0 without that tier).
+inline int64_t llama_moe_cache_rmerge_rows(int64_t n_expert, int64_t remote_rows_max) {
+    return n_expert > remote_rows_max ? n_expert : remote_rows_max;
+}
+
 struct llama_model;
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer

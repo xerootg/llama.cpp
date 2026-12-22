@@ -17,12 +17,18 @@
 //  - "boxes on, REMOTE_COLS=1, split columns on", at one token: before "moe-cache: the batched remote tier no longer
 //    turns the single-token tier off", that flag turned the one-token remote kinds 6-9 off.
 //
+// The same file pins two other rules of the store's maps, each a pure function in src/llama-moe-cache.h:
+// - llama_moe_cache_rmerge_rows: the rows of a remote tier's merge map. It is by remote row, and the batched tier's
+//   rows in all can exceed the experts of a layer (two boxes of 32 rows for 32 experts); the map used to have a row
+//   per expert only, so those rows were written past its end. The row marked regression fails on that old size.
+
 // Every row is checked for kinds -1 and 0..10; the table lists the kinds that have a map.
 
 #include "../src/llama-moe-cache.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -157,10 +163,45 @@ int main() {
         }
     }
 
+    // the rows of a remote tier's merge map
+    struct map_row {
+        int64_t     n_expert;
+        int64_t     remote_rows_max;
+        int64_t     rows;
+        const char * what;
+    };
+    const std::vector<map_row> map_rows = {
+        { 32, 0,  32, "no remote tier: the experts of the layer" },
+        { 32, 8,  32, "the single-token tier, 8 used experts: the experts of the layer" },
+        { 8,  12, 12, "the batched tier, 12 rows for 8 experts" },
+        { 32, 64, 64, "regression: the batched tier, two boxes of 32 rows for 32 experts" },
+        { 32, 40, 40, "the batched tier, 40 rows for 32 experts" },
+        { 1,  1,  1,  "one expert, one row" },
+    };
+    int map_failures = 0;
+    for (const map_row & r : map_rows) {
+        const int64_t have = llama_moe_cache_rmerge_rows(r.n_expert, r.remote_rows_max);
+        const bool ok = have == r.rows && have >= r.n_expert && have >= r.remote_rows_max;
+        const bool old_size_fails = r.remote_rows_max <= r.n_expert; // a map with n_expert rows held every row of this tier
+        printf("%s merge map rows, %s: %lld\n", ok ? "ok  " : "FAIL", r.what, (long long) have);
+        if (!ok) {
+            map_failures++;
+        }
+        if (strstr(r.what, "regression") != nullptr) {
+            // the old size, a row per expert, is short of this tier's rows
+            if (old_size_fails) {
+                map_failures++;
+                printf("    FAILED the regression row holds with the old size\n");
+            }
+        }
+    }
+    failures += map_failures;
+
     if (failures != 0) {
-        printf("test-moe-split-map: FAILED (%d of %zu rows)\n", failures, rows.size());
+        printf("test-moe-split-map: FAILED (%d of %zu rows and %d merge map rows)\n", failures, rows.size() + map_rows.size(), map_failures);
         return 1;
     }
-    printf("test-moe-split-map: OK, %zu rows; the gate before the fixes fails the %d regression rows, on %d answers\n", rows.size(), regressions, old_disagreements);
+    printf("test-moe-split-map: OK, %zu gate rows and %zu merge map rows; the gate before the fixes fails the %d regression rows, on %d answers\n",
+        rows.size(), map_rows.size(), regressions, old_disagreements);
     return 0;
 }
