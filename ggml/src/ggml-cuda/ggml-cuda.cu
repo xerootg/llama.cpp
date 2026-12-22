@@ -1247,10 +1247,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 // cuda buffer
 
 // patch 0045: elastic buffers. The buffer's whole size is reserved as virtual address space, but
-// physical memory is mapped one VMM chunk (2 MiB on a unified-memory host) at a time, and only for the byte ranges its owner says
-// are in use (ggml_backend_cuda_elastic_buffer_set_ranges). The addresses never move, so tensors, views and captured
-// CUDA graphs stay valid while the mapping grows and shrinks. Newly mapped chunks are zeroed. A kernel that touches an
-// unmapped chunk faults, so the owner must map every range a graph can read or write before the graph runs.
+// physical memory is mapped one VMM chunk (2 MiB on the device) at a time, and only for the byte ranges its
+// owner says are in use (ggml_backend_cuda_elastic_buffer_set_ranges). The addresses never move, so tensors, views and
+// captured CUDA graphs stay valid while the mapping grows and shrinks. Newly mapped chunks are zeroed. A kernel that
+// touches an unmapped chunk faults, so the owner must map every range a graph can read or write before the graph runs.
 struct ggml_cuda_elastic_map {
     size_t chunk  = 0;              // bytes per chunk
     size_t mapped = 0;              // bytes mapped now
@@ -1746,10 +1746,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_alloc_backed(int d
 // patch 0051: a buffer of the device's ordinary buffer type (so the scheduler keeps every op that uses
 // it on this GPU, and CUDA graphs, views and the copy paths treat it as any CUDA buffer) whose memory is host memory
 // the GPU reads and writes directly: anonymous mmap, optionally MADV_HUGEPAGE, bound to the NUMA nodes that have CPUs
-// when there is more than one node (on one such host node 1 is the HBM; this keeps the pages in host memory), populated
+// when there is more than one node (on such a host, node 1 is the HBM; this keeps the pages in host memory), populated
 // on the CPU so no GPU access ever faults, then cudaHostRegister'ed (the expert host bank's path, 345 GB/s over
-// the coherent link, in docs/uvm-experiment.md; cudaMallocManaged can migrate pages to HBM and cudaHostAlloc gives no node
-// control). With unified addressing the device address equals the host address. nullptr on failure.
+// the coherent link, in docs/uvm-experiment.md; cudaMallocManaged can migrate pages to HBM and cudaHostAlloc gives
+// no node control). With unified addressing the device address equals the host address. nullptr on failure.
 static ggml_backend_buffer_t ggml_backend_cuda_host_kv_buffer_alloc(int device, size_t size, int thp) {
 #if defined(__linux__)
     if (device < 0 || device >= ggml_backend_cuda_get_device_count() || size == 0) {
@@ -2952,8 +2952,8 @@ static void ggml_cuda_host_bank_call_hook(ggml_backend_cuda_context & ctx, const
 
 // GGML_CUDA_OP_PROFILE=N: time every node with CUDA events and print the GPU time per op kind every N graphs
 // (patch 0003; no Nsight on the hosts). The key separates weights in host memory (a host bank,
-// read over C2C / the unified fabric) from device weights. Time between a node's begin and end events includes any
-// host work done in between (the host bank hook's fills are charged to the slot-map GET_ROWS).
+// read over the coherent link / the unified fabric) from device weights. Time between a node's begin and end events
+// includes any host work done in between (the host bank hook's fills are charged to the slot-map GET_ROWS).
 struct ggml_cuda_op_profile_entry { std::string key; cudaEvent_t beg; cudaEvent_t end; };
 static int ggml_cuda_op_profile_every() {
     static const int every = [] { const char * e = getenv("GGML_CUDA_OP_PROFILE"); return e ? atoi(e) : 0; }();
@@ -4120,7 +4120,7 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
 // patch 0057: GGML_CUDA_KV_STAGE=1 (exact value, inert when unset). Prompt attention over a KV cache in
 // host memory (patch 0051, LLAMA_KV_HOST=1) first copies the viewed KV of the layer into a device scratch buffer and runs
 // the same kernel on the copy: the gather of a prompt ubatch re-reads the selected cells many times, which over
-// the coherent link costs about half of the prefill speed (a CUDA host, window bi), while one streaming copy of the stream's KV
+// the coherent link costs about half of the prefill speed (a CUDA host), while one streaming copy of the stream's KV
 // costs ~1 ms per layer at 100k cells. Same kernel, same values: same bytes. Decode (fewer than
 // GGML_CUDA_KV_STAGE_MIN_TOKENS queries, default 32) reads the host memory directly as before. A copy larger than
 // GGML_CUDA_KV_STAGE_MAX_MIB (default 1024, a 1M-cell stream of 1 KiB cells) is not made. The scratch comes from the

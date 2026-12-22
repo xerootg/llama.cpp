@@ -2,7 +2,7 @@
 
 `GGML_CUDA_MMVQ_EXACT_COLS=1` is read once per MMVQ type, default off; use a new process for each mode.
 For every multi-column MUL_MAT_ID reaching this MMVQ dispatcher, dispatch each column through the existing ncols=1 dispatcher.
-This preserves the device/type-dependent singleton nwarps (four on a unified-memory device for these normal expert shapes), small-K decision, K stride, ordered shared-memory additions, warp reduction and fusion.
+This preserves the device/type-dependent singleton nwarps (four on GB10 for these normal expert shapes), small-K decision, K stride, ordered shared-memory additions, warp reduction and fusion.
 Activation q8_1 quantization is unchanged: quantize.cu:54 reduces independent 32-element blocks; batch count changes grid.z and addresses, not arithmetic within a block.
 Quantized activation column offsets are in block_q8_1 units; IDs are in int32 units; outputs are in float units; bank offsets remain byte strides.
 Shared expert weights stay fixed and shared_dst advances by shared_stride_col_dst per column. Biases remain expert-indexed, not token-indexed.
@@ -13,11 +13,11 @@ Expected cost: N singleton kernel launches instead of one MoE launch, repeated w
 ## Build and run
 
 Rebuild the patched CUDA libraries in a build tree first. Do not link an unpatched installation.
-From this sandbox directory (runtime loader must also resolve the CUDA dependencies of libggml-cuda):
+From the repository root (the runtime loader must also resolve the CUDA dependencies of libggml-cuda):
 
 ```sh
-LIB="$HOME/llama.cpp/build/bin"
-c++ -O2 -std=c++17 -Illama/ggml/include tools/glm53/batchdump.cpp \
+LIB="$PWD/build/bin"
+c++ -O2 -std=c++17 -Iggml/include tools/glm53/batchdump.cpp \
     -L"$LIB" -Wl,-rpath,"$LIB" -lggml-cuda -lggml -lggml-base -o tools/glm53/batchdump
 # Set STORE, LAYER, K, ROWS for an actual component. Store metadata has byte sizes/types, not dimensions.
 # Example route bank; load at least 32 records for four disjoint groups of 8.

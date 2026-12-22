@@ -3,7 +3,8 @@
 // slots only if they can hold every expert it may select (llama_moe_cache::get_slot_map), so the bank size decides
 // which path a 4-32-token ubatch takes. Before the fix a ubatch the slots could not hold left the bank and ran the
 // host path (the CPU's MUL_MAT_ID from the host weights) while a larger bank ran it on the GPU: two arithmetics,
-// different logits (GLM-5.3-Flash on a unified-memory host: a ~30-token prompt gave another md5 at 45000 MiB than at 78000).
+// different logits (GLM-5.3-Flash on a unified-memory host: a ~30-token prompt gave another md5 at 45000 MiB than
+// at 78000).
 //
 // The test builds a tiny llama MoE (32 experts, 4 used, Q4_K experts) and its K3XS expert store, then decodes prompts
 // of 6, 12 and 24 tokens plus three greedy decode steps after each, with banks of 64, 28 and 12 slots, and compares
@@ -15,7 +16,7 @@
 // points. With the earlier slot-map launch (GGML_CUDA_MMQ_SLOTMAP_LOGICAL=0) the 64-slot bank tiles over its 64 slots
 // and the prefill map over 32 experts. Whether stream-k splits these tiny matmuls depends on the GPU's SM count, so
 // the test sets GGML_CUDA_MMQ_STREAM_K_BLOCKS (7 unless already set; 0 turns it off) to request a split on every GPU.
-// Not yet shown: that this makes the earlier launch fail here (on another CUDA GPU it still passed, see PR #27).
+// Not yet shown: that this makes the earlier launch fail here (on an RTX 3050 it still passed, see PR #27).
 //
 // It runs with the production switches that matter here (batch-invariant kernels, their fusions, the prefill bank) on a
 // CUDA device that can register host banks, and skips without one. The small banks must send the ubatches they
@@ -170,7 +171,7 @@ static void build_model_and_store(const std::filesystem::path & dir, const std::
     }
     GGML_ASSERT(gguf_write_to_file(dst_g.get(), gguf_path.c_str(), false));
 
-    // K3XS v1 (format: the ops repo's tools/repack-experts.py): header, index at 4096, then per layer n_expert
+    // K3XS v1 (format: the store's repack tool, repack-experts.py): header, index at 4096, then per layer n_expert
     // records of gate | up | down, each padded to 4096
     const size_t g_bytes = ggml_row_size(EXP_TYPE, N_EMBD) * N_FF;
     const size_t u_bytes = g_bytes;

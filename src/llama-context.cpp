@@ -1052,8 +1052,8 @@ void llama_context::sched_reserve() {
         // every slot would size at ~10 GB (five 1M streams on a CUDA host). It is reserved for streams viewed at
         // LLAMA_PREFILL_SLICE_TG_CELLS (default 65536) and grows when a deeper batch first needs it.
         // With an elastic KV floor (and no pieces) the same holds for the shared buffer: reserved at full depth the
-        // decode graph of five 1M streams took 10.3 GB on a unified-memory host where five 200k streams took 3.3 GB. It is
-        // reserved for streams viewed at the floor; past it the decode graph grows by ~2 KiB per cell and stream,
+        // decode graph of five 1M streams took 10.3 GB on a unified-memory host where five 200k streams took 3.3 GB.
+        // It is reserved for streams viewed at the floor; past it the decode graph grows by ~2 KiB per cell and stream,
         // which the burst accounting of the prompt graph (~19 KiB per cell) covers.
         llama_memory_context_ptr mctx_tg;
         reserve_cap_pp = pp_cap;
@@ -2156,7 +2156,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         pp_pend.cut_ok = ubatch.n_tokens >= min_tokens;
         // patch 0077: a ubatch with embeddings as input runs whole. Its callers (the mtmd image helper for a decoded
         // image, common/speculative for the MTP draft) call llama_decode once and take a 3 for an error, which left
-        // the prompt pending for good (window nc10 on a CUDA host). Only the server's main loop, which feeds tokens, resumes.
+        // the prompt pending for good (on a CUDA host). Only the server's main loop, which feeds tokens, resumes.
         if (pp_pend.cut_ok && ubatch.embd != nullptr) {
             pp_pend.cut_ok = false;
             static const bool log_pieces = getenv("LLAMA_PREFILL_SLICE_LOG") != nullptr;
@@ -3000,7 +3000,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // from it (it took the 3 for an error, see patch 0077) and will never call llama_decode_resume.
     if (pp_pend.active && pp_route(batch_inp)) {
         // patch 0077: drop the abandoned prompt instead of refusing every later prompt with -1 (the server was wedged
-        // until a restart, window nc10 on a CUDA host). Its cells are removed as for a failed ubatch (decode_resume): the layers
+        // until a restart, on a CUDA host). Its cells are removed as for a failed ubatch (decode_resume): the layers
         // after the computed pieces were never written, so nothing may attend to them.
         const auto & ub = *pp_pend.ubatch;
         const llama_seq_id seq = ub.seq_id[0][0];

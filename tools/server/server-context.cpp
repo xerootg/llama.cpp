@@ -417,8 +417,8 @@ static int server_spec_exact_cols() {
 // target context, and its catch-up decode (common_speculative_process, after every target batch) is launched without
 // a synchronize. If it is still on the GPU when the target's next decode reaches its first expert lookup, the two
 // contexts' requests collide in the mailbox: wrong experts in a lookup, or the expert store's abort ("has slot -1
-// after the plan"; seen once on a unified-memory host, window mtp2 leg S3). So the draft context is synchronized before every
-// target decode. LLAMA_SPEC_DFT_SYNC=0 turns that off (only to demonstrate the collision; the backend then aborts
+// after the plan"; seen once on a unified-memory host, window mtp2 leg S3). So the draft context is synchronized before
+// every target decode. LLAMA_SPEC_DFT_SYNC=0 turns that off (only to demonstrate the collision; the backend then aborts
 // by itself unless GGML_CUDA_HOST_BANK_OWNER_CHECK=0).
 static bool server_spec_dft_sync() {
     static const bool on = [] {
@@ -4175,8 +4175,8 @@ private:
 
     // patch 0064: LLAMA_PREFILL_SLICE_SHARE_SAME (default 0 = off): the share of the time a prompt gets
     // while a client of its own class is generating. Off, the prompt is read first and that client's answer stops
-    // until it is done (a 64k prompt: 49 s on a CUDA host; a 190k prompt: 12 minutes on a unified-memory host). With 0.5 the prompt
-    // and the answers each get half the time.
+    // until it is done (a 64k prompt: 49 s on a CUDA host; a 190k prompt: 12 minutes on a unified-memory host).
+    // With 0.5 the prompt and the answers each get half the time.
     static double pp_share_same() {
         static const double v = [] {
             const char * e = std::getenv("LLAMA_PREFILL_SLICE_SHARE_SAME");
@@ -4218,8 +4218,8 @@ private:
     // same-class share exists so that answers do not stop while a long prompt is read; for a prompt of a few tokens
     // there is nothing to protect (the answers wait for one or two short ubatches, as they always did), and holding
     // it back costs time: the clients that already generate run in smaller batches until it has joined them (three
-    // to five short prompts arriving together: 1.2 to 2.6 % of a 256-token round on a CUDA host in window nc6, 1.3 to
-    // 3 % on a unified-memory host in window nc-s2). The share against a higher class (LLAMA_PREFILL_SLICE_SHARE) is not
+    // to five short prompts arriving together: 1.2 to 2.6 % of a 256-token round on a CUDA host, 1.3 to 3 % on a
+    // unified-memory host). The share against a higher class (LLAMA_PREFILL_SLICE_SHARE) is not
     // touched, and the prompt's time still counts in the accounts.
     static int64_t pp_same_free() {
         static const int64_t v = std::max(0, env_int("LLAMA_PREFILL_SLICE_SAME_FREE", 0));
@@ -4810,8 +4810,8 @@ private:
                 // "give memory back": every other slot's floor is already covered with this conversation in place. The
                 // client can come back with the same conversation (or a shorter turn) without paying its prompt again;
                 // before, the 503 threw the cache away (window nc-s3: 79910 tokens re-read in 259 s; a 500k session
-                // would pay about an hour on a unified-memory host). Without the floor (patch 0052's policies), and for a refusal
-                // in the middle of a prompt or an answer, the slot still gives its memory back as before.
+                // would pay about an hour on a unified-memory host). Without the floor (patch 0052's policies), and for
+                // a refusal in the middle of a prompt or an answer, the slot still gives its memory back as before.
                 const bool keep = floor_cells > 0 && slot.state == SLOT_STATE_STARTED;
                 if (keep) {
                     SLT_WRN(slot, "the refused request leaves the slot's conversation as it was (%d tokens)\n", slot.prompt.n_tokens());

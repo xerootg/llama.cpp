@@ -1613,7 +1613,7 @@ void llama_kv_cache::elastic_fit_used_ms(bool shrink, const char * why) {
         const uint32_t used = v_cells[s].used_max_p1();
         const uint32_t cap  = v_cells[s].size(); // a stream never maps past its own cells (n_ctx_seqs)
         // patch 0060: never below the stream's active reservation (a long prompt's seq_rm per ubatch used to shrink
-        // the stream and the next ubatch's reserve mapped it again, ~1.7 s each time; window 4)
+        // the stream and the next ubatch's reserve mapped it again, ~1.7 s each time)
         const uint32_t need = std::min(cap, std::max<uint32_t>(GGML_PAD(used, pad) + pad, elastic_reserved_s.empty() ? 0 : elastic_reserved_s[s]));
         if (need > elastic_cells_s[s]) {
             elastic_fit_stream(s, std::min(cap, need + elastic_margin), false, false, why);
