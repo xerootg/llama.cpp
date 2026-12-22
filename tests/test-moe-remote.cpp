@@ -701,7 +701,6 @@ static void test_fallback() {
         printf("  unresolvable name: not connected, shutdown in %lld ms\n", (long long) ms);
     }
 }
-#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // the wire hint
@@ -790,6 +789,7 @@ static void test_wire_hint() {
     CHECK(single.find(unset) == std::string::npos);
     printf("  a batched request of one token: the batched hint; a single-token request: the old wire with the batched tier off only\n");
 }
+#endif
 
 int main(int argc, char ** argv) {
 #if defined(__linux__)

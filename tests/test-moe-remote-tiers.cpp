@@ -120,11 +120,13 @@ enum {
     RUN_TWO_NAN_COLS,    // two boxes, NaN rows, the batched tier
     RUN_TWO_WRONG,       // two boxes, wrong rows
     RUN_TWO_WRONG_COLS,  // two boxes, wrong rows, the batched tier
+    RUN_WRONG_UNROUTED,  // two boxes, wrong rows, the batched tier, the capture short an expert: the unrouted check fires
     N_RUNS
 };
-static const int  RUN_BOXES[N_RUNS] = { 0, 1, 1, 2, 2, 2 };
-static const bool RUN_COLS[N_RUNS]  = { false, false, true, true, false, true };
-static const bool RUN_WRONG[N_RUNS] = { false, false, false, false, true, true };
+static const int  RUN_BOXES[N_RUNS] = { 0, 1, 1, 2, 2, 2, 2 };
+static const bool RUN_COLS[N_RUNS]  = { false, false, true, true, false, true, true };
+static const bool RUN_WRONG[N_RUNS] = { false, false, false, false, true, true, true };
+static const bool RUN_SABOT[N_RUNS] = { false, false, false, false, false, false, true };
 static const char * const RUN_NAMES[N_RUNS] = {
     "no boxes",
     "a box, NaN rows",
@@ -132,6 +134,7 @@ static const char * const RUN_NAMES[N_RUNS] = {
     "two boxes, NaN rows, COLS=1",
     "two boxes, wrong rows",
     "two boxes, wrong rows, COLS=1",
+    "two boxes, wrong rows, unrouted",
 };
 
 static void set_env(const char * k, const char * v) { setenv(k, v, 1); }
@@ -406,15 +409,25 @@ static const int BOX_WRONG_DEADLINE_US = 2000000; // the runs with wrong rows: t
 // logits stay the reference's.
 struct step_capture {
     std::mutex m;
+    // The last two steps per layer: llama_process returns before a step's last lookups are serviced, so a request can
+    // reach a box after the step moved on and the next step's tensors are captured. Keyed by step, a match against
+    // either step counts, and a late-serviced request is not counted against the step that followed it.
+    static constexpr int STEPS = 2;
     struct layer {
-        int64_t              n_tokens = 0;
-        std::vector<int32_t> selected; // [n_used][n_tokens]: the experts each token routes to
-        std::vector<float>   x;        // [n_tokens][N_EMBD]: the experts' input of each token
+        int64_t              n_tokens[STEPS] = {};
+        std::vector<int32_t> selected[STEPS]; // [n_tokens][n_used]: the experts each token routes to (ne is [n_used, n_tokens])
+        std::vector<float>   x[STEPS];        // [n_tokens][N_EMBD]: the experts' input of each token
+        uint64_t             step[STEPS] = {}; // the step each slot holds
+        int                  next = 0;        // the slot the next capture of the layer writes
     } l[N_LAYER];
     uint64_t captures = 0;
+    uint64_t step    = 0;                     // the step in flight; decode_schedule bumps it before each llama_process
 };
 static step_capture g_step;
-static bool g_capture = false;
+static std::atomic<bool> g_capture{false};   // read by the box threads while the runs set it
+// the routing check of the boxes is proven on a run whose capture leaves one expert out of each token's set: the
+// boxes are then asked for an expert the capture says the token did not route to, and must count every such pair
+static bool g_sabotage = false;
 
 // the two tensors of a layer that the remote tiers work from: the routed experts and the experts' input
 static bool eval_cb(ggml_tensor * t, bool ask, void *) {
@@ -435,14 +448,45 @@ static bool eval_cb(ggml_tensor * t, bool ask, void *) {
     const int64_t n_tokens = topk ? t->ne[1] : (ggml_n_dims(t) > 1 ? t->ne[1] : 1);
     std::lock_guard<std::mutex> lock(g_step.m);
     step_capture::layer & L = g_step.l[il];
-    L.n_tokens = n_tokens;
-    if (topk) {
-        L.selected.resize((size_t) ggml_nelements(t));
-        ggml_backend_tensor_get(t, L.selected.data(), 0, ggml_nbytes(t));
-    } else {
-        L.x.resize((size_t) n_tokens*N_EMBD);
-        ggml_backend_tensor_get(t, L.x.data(), 0, sizeof(float)*L.x.size());
+    // both tensors of the step go into the slot the step's first capture took; the next capture of the layer
+    // overwrites the older of the two slots
+    int s = -1;
+    for (int i = 0; i < step_capture::STEPS && s < 0; ++i) {
+        s = L.step[i] == g_step.step ? i : -1;
     }
+    if (s < 0) {
+        s = L.next;
+    }
+    if (topk) {
+        L.selected[s].resize((size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, L.selected[s].data(), 0, ggml_nbytes(t));
+        // the routing the capture records is the routing the graph used: with one expert of each token's set replaced
+        // by one it did not route to, the boxes must count the pairs that name the taken expert as unrouted
+        if (g_sabotage) {
+            const size_t n_used = L.selected[s].size()/(size_t) n_tokens;
+            for (int64_t j = 0; j < n_tokens; ++j) {
+                int32_t * set = L.selected[s].data() + (size_t) j*n_used;
+                int32_t instead = -1;
+                for (int32_t e = 0; instead < 0 && e < (int32_t) N_EXPERT; ++e) {
+                    instead = e;
+                    for (size_t q = 0; q < n_used; ++q) {
+                        if (set[q] == e) {
+                            instead = -1;
+                            break;
+                        }
+                    }
+                }
+                GGML_ASSERT(instead >= 0);
+                set[0] = instead; // the expert the token routed to first is out of the capture's set
+            }
+        }
+    } else {
+        L.x[s].resize((size_t) n_tokens*N_EMBD);
+        ggml_backend_tensor_get(t, L.x[s].data(), 0, sizeof(float)*L.x[s].size());
+    }
+    L.n_tokens[s] = n_tokens;
+    L.step[s]     = g_step.step;
+    L.next        = (s + 1) % step_capture::STEPS;
     g_step.captures++;
     return true;
 }
@@ -737,34 +781,45 @@ private:
             if (!inputs_ok) {
                 bad_inputs++;
             }
-            if (g_capture) {
-                // against what the step fed that layer: every input of the request is one token's input of the step,
-                // and every pair's expert is one its token routed to
+            if (g_capture.load()) {
+                // against what the steps fed that layer: every input of the request is one token's input of a step,
+                // and every pair's expert is one its token routed to in that step. A request can be serviced after
+                // its step moved on, so the last two steps are kept and a match against either counts.
                 std::lock_guard<std::mutex> lock(g_step.m);
                 const step_capture::layer & L = g_step.l[layer];
-                if (L.n_tokens == 0) {
+                if (L.n_tokens[0] == 0 && L.n_tokens[1] == 0) {
                     unchecked++;
                 } else {
+                    int slot_of[8];
                     int token_of[8];
                     for (int t = 0; t < ntok; ++t) {
+                        slot_of[t] = -1;
                         token_of[t] = -1;
-                        for (int64_t j = 0; j < L.n_tokens; ++j) {
-                            if (memcmp(x.data() + (size_t) t*N_EMBD, L.x.data() + (size_t) j*N_EMBD, N_EMBD*sizeof(float)) == 0) {
-                                token_of[t] = (int) j;
+                        for (int s = 0; s < step_capture::STEPS && token_of[t] < 0; ++s) {
+                            for (int64_t j = 0; j < L.n_tokens[s]; ++j) {
+                                if (memcmp(x.data() + (size_t) t*N_EMBD, L.x[s].data() + (size_t) j*N_EMBD, N_EMBD*sizeof(float)) == 0) {
+                                    slot_of[t]  = s;
+                                    token_of[t] = (int) j;
+                                    break;
+                                }
                             }
                         }
                         if (token_of[t] < 0) {
                             stale_inputs++;
                         }
                     }
-                    const size_t n_used = (size_t) L.n_tokens ? L.selected.size()/(size_t) L.n_tokens : 0;
                     for (int r = 0; r < k; ++r) {
                         const int32_t gid = hdr[4 + 2*r];
                         const int32_t tok = hdr[5 + 2*r];
-                        const int j = tok >= 0 && tok < ntok ? token_of[tok] : -1;
+                        const int t = tok >= 0 && tok < ntok ? tok : -1;
+                        const int s = t >= 0 ? slot_of[t] : -1;
+                        const int j = t >= 0 ? token_of[t] : -1;
                         bool routed = false;
-                        for (size_t q = 0; j >= 0 && q < n_used; ++q) {
-                            routed = routed || L.selected[q*(size_t) L.n_tokens + (size_t) j] == gid - layer*(int32_t) N_EXPERT;
+                        if (j >= 0) {
+                            const size_t n_used = L.selected[s].size()/(size_t) L.n_tokens[s];
+                            for (size_t q = 0; q < n_used; ++q) {
+                                routed = routed || L.selected[s][(size_t) j*n_used + q] == gid - layer*(int32_t) N_EXPERT;
+                            }
                         }
                         if (!routed) {
                             unrouted++;
@@ -911,6 +966,10 @@ static std::vector<std::vector<float>> decode_schedule(llama_context * ctx, int 
     auto process = [&](common_batch & b, const std::function<void()> & collect) {
         if (on_call) { on_call(call, true); }
         if (g_log.echo) { fprintf(stderr, "CALL %d begin %" PRId64 " ns\n", call, since_start_ns()); }
+        {
+            std::lock_guard<std::mutex> lock(g_step.m);
+            g_step.step++; // the captures of this call tag with it, the boxes match a request against either step
+        }
         GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
         collect();
         if (g_log.echo) { fprintf(stderr, "CALL %d end %" PRId64 " ns\n", call, since_start_ns()); }
@@ -963,7 +1022,8 @@ static run_result run(llama_model * model, size_t n_slots, const std::string & c
         for (step_capture::layer & L : g_step.l) {
             L = step_capture::layer();
         }
-        g_capture = capture; // read by the box threads, which are stopped between runs
+        g_step.step = 0;    // decode_schedule bumps it before each llama_process
+        g_capture.store(capture); // the boxes of the run already serve: they read it without the step's lock
     }
     {
         std::lock_guard<std::mutex> lock(g_log.m);
@@ -1121,7 +1181,12 @@ static void check_paths(const run_result & r, int run, size_t n_slots, const run
         // what the boxes were asked is what the step fed that layer and routed to (see step_capture)
         check(r.box.unchecked == 0, id + ": " + std::to_string(r.box.unchecked) + " requests came before the step's tensors were captured");
         check(r.box.stale_inputs == 0, id + ": " + std::to_string(r.box.stale_inputs) + " requests carried a token's input that is not one the step fed that layer");
-        check(r.box.unrouted == 0, id + ": " + std::to_string(r.box.unrouted) + " pairs name an expert their token did not route to");
+        if (RUN_SABOT[run]) {
+            // the capture leaves one expert out of each token's set (see eval_cb): the pairs that name it must be counted
+            check(r.box.unrouted > 0, id + ": no pair was counted as naming an expert their token did not route to, although the capture left one out");
+        } else {
+            check(r.box.unrouted == 0, id + ": " + std::to_string(r.box.unrouted) + " pairs name an expert their token did not route to");
+        }
     }
     check(c.slots_lost == 0, id + ": a fallback read took " + std::to_string(c.slots_lost) + " late-matmul slots");
     if (!RUN_COLS[run]) {
@@ -1370,6 +1435,7 @@ int main(int argc, char ** argv) {
             } else {
                 unsetenv("LLAMA_EXPERT_STORE_REMOTE_COLS");
             }
+            g_sabotage = RUN_SABOT[k];
             fake_box storage[2];
             std::vector<fake_box *> boxes;
             for (int i = 0; i < RUN_BOXES[k]; ++i) {
@@ -1391,7 +1457,8 @@ int main(int argc, char ** argv) {
         unsetenv("LLAMA_EXPERT_STORE_REMOTE_COLS");
         unsetenv("LLAMA_EXPERT_STORE_REMOTE_CONFIG");
 
-        const run_counts counts[N_RUNS] = { count(runs[0]), count(runs[1]), count(runs[2]), count(runs[3]), count(runs[4]), count(runs[5]) };
+        const run_counts counts[N_RUNS] = { count(runs[0]), count(runs[1]), count(runs[2]), count(runs[3]),
+                                            count(runs[4]), count(runs[5]), count(runs[6]) };
         for (int k = 0; k < N_RUNS; ++k) {
             if (!g_run[k]) {
                 continue;

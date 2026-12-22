@@ -182,14 +182,13 @@ int main() {
     for (const map_row & r : map_rows) {
         const int64_t have = llama_moe_cache_rmerge_rows(r.n_expert, r.remote_rows_max);
         const bool ok = have == r.rows && have >= r.n_expert && have >= r.remote_rows_max;
-        const bool old_size_fails = r.remote_rows_max <= r.n_expert; // a map with n_expert rows held every row of this tier
         printf("%s merge map rows, %s: %lld\n", ok ? "ok  " : "FAIL", r.what, (long long) have);
         if (!ok) {
             map_failures++;
         }
         if (strstr(r.what, "regression") != nullptr) {
-            // the old size, a row per expert, is short of this tier's rows
-            if (old_size_fails) {
+            // the old size, a row per expert, is short of this tier's rows: a row whose tier fits it proves nothing
+            if (r.n_expert >= r.remote_rows_max) {
                 map_failures++;
                 printf("    FAILED the regression row holds with the old size\n");
             }
