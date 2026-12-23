@@ -2404,7 +2404,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * remote_x    = nullptr; // F32 [n_in]: the experts' input, copied here by the GPU before the post; with the batched tier, F32 [n_in, 8]: one row per column
         ggml_tensor * remote_x1   = nullptr; // F32 [n_in]: the single-token pass's input (the batched tier sizes remote_x for its 8 columns)
         ggml_tensor * remote_rows = nullptr; // F32 [n_out, remote_rows_max]
-        ggml_tensor * rmerge_map  = nullptr; // I32 [1, n_expert], by position: merge row of each remote row
+        ggml_tensor * rmerge_map  = nullptr; // I32 [1, at least n_expert rows: llama_moe_cache_rmerge_rows], by remote row: the merge row it goes to
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
     };
 
@@ -2554,7 +2554,11 @@ struct llama_moe_cache::impl {
     bool     split     = false;      // and the configuration allows it
     std::unordered_map<const ggml_tensor *, int32_t> map_kind; // early/late/merge map -> 1/2/3 (slot maps are absent)
     int32_t  split_il  = -1;         // layer of the early lookup whose reads are in flight (-1: none)
-    bool split_cols = [] { const char * e = getenv("LLAMA_EXPERT_STORE_SPLIT_COLS"); return e && strcmp(e, "1") == 0; }();
+    const bool split_cols_req = [] { const char * e = getenv("LLAMA_EXPERT_STORE_SPLIT_COLS"); return e && strcmp(e, "1") == 0; }();
+    // and the model allows it: the columns' path numbers a step's tokens by 8 selected experts each (the wire's
+    // tokens, the merge map's col*9 + pos encoding, the 8*8 buffers), so on another width it is off (the constructor
+    // says so). The batched remote tier's switches below are derived from it here, so they cannot disagree with it.
+    const bool split_cols = split_cols_req && n_expert_used == 8;
     // patch 0067: steps with fewer columns than this keep the single lookup (window nuc5: the column split costs
     // ~3.5 % at two columns on the Spark and pays from three). Default 2 = every multi-column step, as before.
     int64_t split_cols_min = [] { const char * e = getenv("LLAMA_EXPERT_STORE_SPLIT_COLS_MIN"); const int v = e ? atoi(e) : 2; return (int64_t) std::max(2, std::min(v, 8)); }();
@@ -2574,8 +2578,8 @@ struct llama_moe_cache::impl {
     // left out of the plan (no slot, no read; early map: the zero record) and become the layer's remote candidates,
     // grouped by box. After the early post the graph copies the experts' input into the layer's remote input and
     // posts "moe_rpost-<il>": the poller sends input + ids to every box involved. The real lookup waits for each box's
-    // reply up to its deadline (from its post), places the rows that arrived (partial replies included, NaN rows
-    // refused) in the layer's remote rows with their merge positions, and reads every missing expert locally into
+    // reply up to its deadline (from its post), places the rows that arrived (partial replies included; rows that
+    // are not all finite are refused) in the layer's remote rows with their merge positions, and reads every missing expert locally into
     // the late matmul's free rows instead. The rows are the same either way.
     std::vector<std::unique_ptr<remote_client>> remotes;
     std::vector<uint64_t> remote_mask; // [n_layer*n_expert]: bit b = box b holds expert (0 = local only, up to 64 boxes)
@@ -3534,6 +3538,11 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()) {
+        if (!llama_moe_cache_remote_vars_ok(remote_cols, remote_multi)) {
+            // the two forms of the batched remote tier say different things about the one-token steps: docs/moe-cache.md
+            throw std::runtime_error("expert store: LLAMA_EXPERT_STORE_REMOTE_COLS=1 and LLAMA_EXPERT_STORE_REMOTE_MULTI=1 are set at "
+                "the same time; keep one (REMOTE_MULTI keeps the single-token tier on)");
+        }
         const char * store_path = getenv("LLAMA_EXPERT_STORE");
         use_store = store_path != nullptr && store_path[0] != '\0';
         if (use_store) {
@@ -3745,6 +3754,10 @@ struct llama_moe_cache::impl {
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
+        }
+        if (split_cols_req && !split_cols) {
+            LLAMA_LOG_WARN("%s: split columns off: the model uses %d selected experts, the columns' path takes 8\n",
+                __func__, n_expert_used);
         }
         if (use_store && store.n_expert != model.hparams.n_expert) {
             throw std::runtime_error(format("expert store: expert count mismatch (store has %u, model has %u)",
@@ -4172,6 +4185,29 @@ struct llama_moe_cache::impl {
         ctx_host  = init_ctx(n_tensors_host);
         ctx_views = init_ctx(2);
 
+        // The remote tiers' rows, once for the store, since every layer has the same: the single-token tier's cap, and
+        // the rows buffer of a layer, which with the batched tier on holds the larger of its rows per box in all and
+        // that cap (both tiers write into it from row 0).
+        {
+            const char * e = getenv("LLAMA_EXPERT_STORE_REMOTE_ROWS");
+            remote_single_rows = (int) llama_moe_cache_single_rows(e != nullptr, e ? atoi(e) : 0, n_expert_used, remote_client::KMAX);
+        }
+        if (rcm) {
+            // pairs per box per layer: the box's config rows (default 4)
+            remote_box_rows.clear();
+            int tot = 0;
+            for (const llama_moe_remote_box_cfg & b : remote_boxes) {
+                remote_box_rows.push_back(std::min(b.rows > 0 ? b.rows : 4, (int) remote_client::KND));
+                tot += remote_box_rows.back();
+            }
+            remote_cols_rmax = std::min(tot, 64);
+            // REMOTE_MULTI=1 keeps the single-token tier on this buffer too: the larger of the two counts
+            remote_rows_max = (int) llama_moe_cache_rrows(remote_cols_rmax, rmulti ? remote_single_rows : 0);
+        } else {
+            remote_rows_max = remote_single_rows;
+        }
+        const bool single_tier_on = !remote_cols; // REMOTE_COLS=1 turns the single-token tier off
+
         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
@@ -4355,27 +4391,13 @@ struct llama_moe_cache::impl {
                             }
                             pr.wired = std::vector<std::atomic<int64_t>>(layers.size());
                         }
-                        remote_rows_max = getenv("LLAMA_EXPERT_STORE_REMOTE_ROWS") != nullptr ?
-                            std::min(std::max(1, atoi(getenv("LLAMA_EXPERT_STORE_REMOTE_ROWS"))), std::min(n_expert_used, (int32_t) remote_client::KMAX)) :
-                            std::min(remote_rows_max, n_expert_used);
-                        remote_single_rows = remote_rows_max; // the single-token tier's cap, as without the patch
-                        if (rcm) {
-                            if (remote_cols_rmax == 0) {
-                                // pairs per box per layer: the box's config rows (default 4)
-                                remote_box_rows.clear();
-                                int tot = 0;
-                                for (const llama_moe_remote_box_cfg & b : remote_boxes) {
-                                    remote_box_rows.push_back(std::min(b.rows > 0 ? b.rows : 4, (int) remote_client::KND));
-                                    tot += remote_box_rows.back();
-                                }
-                                remote_cols_rmax = std::min(tot, 64);
-                            }
-                            remote_rows_max = remote_cols_rmax;
-                        }
                         l.rpost_map   = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                         l.remote_x    = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, n_in*(rcm ? 8 : 1));
                         l.remote_rows = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_F32, n_out, remote_rows_max);
-                        l.rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                        // the single-token tier writes up to its cap rows wherever it is on
+                        GGML_ASSERT(!single_tier_on || remote_single_rows <= l.remote_rows->ne[1]);
+                        // by remote row, and the rows the batched tier takes in all can exceed the experts of a layer
+                        l.rmerge_map  = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, llama_moe_cache_rmerge_rows(g.ref[0]->ne[2], remote_rows_max));
                         // the single-token graph copies one token's input: with the batched buffers (8 columns,
                         // rows for every box pair) it gets its own n_in view-shaped tensor, so its bytes and its
                         // graph shapes stay exactly what they are without the batched tier
@@ -4511,9 +4533,7 @@ struct llama_moe_cache::impl {
                 }
                 split_miss.assign((size_t) store.n_expert, 0);
                 if (split_cols) {
-                    if (n_expert_used != 8) {
-                        throw std::runtime_error("LLAMA_EXPERT_STORE_SPLIT_COLS requires 8 selected experts");
-                    }
+                    GGML_ASSERT(n_expert_used == 8); // gated at setup
                     int32_t io[8*8];
                     for (int i = 0; i < 8*8; ++i) { io[i] = i; }
                     ggml_backend_tensor_set(cols_iota, io, 0, sizeof(io));
@@ -6039,12 +6059,13 @@ struct llama_moe_cache::impl {
     }
 
     // window nd: choose the layer's remote experts for an N-token step (per box at most remote_box_rows pairs; experts
-    // used by one token first: the box's cost is per pair, the Spark's saving per expert), lay out the pairs grouped by
+    // used by one token first: the box's cost is per pair, the host's saving per expert), lay out the pairs grouped by
     // box (rc_*), reset the remote merge positions to the scratch row and post. Returns the pairs posted (0: none);
     // rc_mark[x] = box + 1 for the chosen experts (the caller clears it).
     size_t remote_select_cols(int32_t il, group & g, const int32_t * ids_data, size_t n_ids, size_t n_union) {
         layer & l = layers[il];
         int32_t * rm = (int32_t *) l.rmerge_map->data;
+        GGML_ASSERT(remote_cols_rmax <= l.rmerge_map->ne[1]); // a merge row for every remote row (the boxes' rows in all)
         for (int r = 0; r < remote_cols_rmax; ++r) {
             rm[r] = n_expert_used; // col 0's scratch row
         }
@@ -6150,26 +6171,22 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int off = remote_off[bx];
-            int tmap[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+            // the tokens the box's pairs name, numbered as they first appear, and their inputs one after the other
+            int tmap[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }; // a step has at most 8 tokens
+            static thread_local std::vector<float> xbuf;
+            xbuf.resize((size_t) (sizeof(tmap)/sizeof(tmap[0]))*rc.n_in);
+            int32_t toks[remote_client::KND];
             int nt = 0;
             for (int r = 0; r < k; ++r) {
                 const int c = rc_col[off + r];
                 if (tmap[c] < 0) {
                     tmap[c] = nt;
-                    memcpy(s->x.data() + (size_t) nt*rc.n_in, xin + (size_t) c*rc.n_in, (size_t) rc.n_in*sizeof(float));
+                    memcpy(xbuf.data() + (size_t) nt*rc.n_in, xin + (size_t) c*rc.n_in, (size_t) rc.n_in*sizeof(float));
                     nt++;
                 }
+                toks[r] = tmap[c];
             }
-            s->hdr[0] = (int32_t) (remote_nd_magic | (uint32_t) k);
-            s->hdr[1] = nt;
-            s->hdr[2] = (int32_t) rc.n_posts;
-            s->hdr[3] = il;
-            for (int r = 0; r < remote_client::KND; ++r) {
-                s->hdr[4 + 2*r] = r < k ? rc_gid[off + r] : 0;
-                s->hdr[5 + 2*r] = r < k ? tmap[rc_col[off + r]] : 0;
-            }
-            s->k = k;
-            s->ntok = nt;
+            rc.set_cols(s, remote_nd_magic, il, k, nt, rc_gid + off, toks, xbuf.data());
             s->tseq = -1;
             rc.post(s);
             remote_slot[bx] = s;
@@ -6182,7 +6199,9 @@ struct llama_moe_cache::impl {
 
     // window nd, at the real lookup: wait for each box until its deadline, place the rows that arrived, and give every
     // pair that did not arrive to the late matmul (all positions of its expert; an expert that is not resident is read
-    // here first). A pair that arrived and whose expert is also computed late gets the same bits twice.
+    // here first). A pair that arrived whose expert is also computed late keeps its merge position aimed at its remote
+    // row, and the late matmul computes that position too: the graph's post (ggml_set_rows) replaces the late matmul's
+    // row with the box's, it does not add to it.
     void remote_resolve_cols(int32_t il, layer & l, group & g) {
         const auto t0 = std::chrono::steady_clock::now();
         const size_t row = (size_t) l.remote_rows->ne[0];
@@ -6393,7 +6412,8 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // a reply row is used only if it is all numbers: a server answers NaN rows for ids it does not hold
+    // a reply row is used only if every value is finite: a server answers NaN rows for ids it does not hold, and an
+    // infinity is no result either; either way the expert is computed locally
     static bool remote_row_ok(const float * r, size_t n) {
         return remote_client::row_ok(r, n);
     }
@@ -6556,7 +6576,7 @@ struct llama_moe_cache::impl {
             std::vector<uint32_t> v(rc.rtt_us.begin(), rc.rtt_us.begin() + std::min(rc.rtt_next, rc.rtt_us.size()));
             std::sort(v.begin(), v.end());
             auto pct = [&](double q) { return v.empty() ? 0.0 : v[(size_t) (q*(v.size() - 1))]/1e3; };
-            LLAMA_LOG_INFO("%s: expert store: remote box %d '%s' (%s:%d, %s): %llu posts, %.2f rows per post, %llu rows placed, %llu requests short (%llu rows read locally, %llu partial replies, %llu NaN rows), %llu unsent, %llu breaker trips%s; RTT p50 %.2f p90 %.2f p99 %.2f ms (%zu replies); %llu connects, %llu drops (%llu stale)\n", func,
+            LLAMA_LOG_INFO("%s: expert store: remote box %d '%s' (%s:%d, %s): %llu posts, %.2f rows per post, %llu rows placed, %llu requests short (%llu rows read locally, %llu partial replies, %llu rows not finite), %llu unsent, %llu breaker trips%s; RTT p50 %.2f p90 %.2f p99 %.2f ms (%zu replies); %llu connects, %llu drops (%llu stale)\n", func,
                 rc.id, rc.name.c_str(), rc.host.c_str(), rc.port, rc.connected.load() ? "up" : "DOWN",
                 (unsigned long long) rc.n_posts, rc.n_posts ? (double) rc.n_rows/rc.n_posts : 0.0, (unsigned long long) rc.n_hits,
                 (unsigned long long) rc.n_late, (unsigned long long) rc.n_late_rows, (unsigned long long) rc.n_partial, (unsigned long long) rc.n_nan_rows,
@@ -7761,14 +7781,17 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached_split : nullptr;
     }
 
-    // the maps of the split GEMV for a single-token decode of layer il (kind 1 early, 2 late, 3 merge, 4 the group's
-    // zero-record slot), nullptr if the split does not apply
+    // the maps of the split GEMV for a decode of layer il (kind 1 early, 2 late, 3 merge, 4 the group's zero-record
+    // slot, 5 the iota; 6-9 the remote tier's post map, input, rows and merge map), nullptr if the split does not apply
     ggml_tensor * get_split_map(int32_t il, int64_t n_tokens, int kind) const {
         // the batched tier's maps for a 2..8-token pass exist when either variable turned the tier on; the
         // single-token tier's maps exist whenever the remote tier is on and the boxes speak its wire
         const bool rcols = remote_on() && rcm;
         const bool single_remote = remote_on() && !remote_cols;
-        if (!split || n_tokens < 1 || (n_tokens != 1 && (!split_cols || n_tokens < split_cols_min || n_tokens > 8 || n_expert_used != 8 || (remote_on() && !rcols))) || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+        // which kinds such a step has: llama_moe_cache_split_map_kind (a step of several tokens has the split with
+        // its misses read locally, boxes or no boxes); the two flags above only pick the tier's tensors
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 ||
+            !llama_moe_cache_split_map_kind(split, n_tokens, kind, split_cols, split_cols_min, n_expert_used, remote_on(), remote_cols, remote_multi)) {
             return nullptr;
         }
         const layer & l = layers[il];

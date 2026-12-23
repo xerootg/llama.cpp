@@ -54,6 +54,72 @@ inline size_t llama_moe_cache_landing_align(bool prefill_bank, size_t align, siz
     return prefill_bank && page_size > align ? page_size : align;
 }
 
+// Which maps the split GEMV has for a decode step of n_tokens tokens: the decision of llama_moe_cache::get_split_map
+// as a pure function of the store's switches, so a build without a GPU can test it (the split itself needs one).
+// kind: 1 early map, 2 late map, 3 merge map, 4 the zero record's slot, 5 the iota; 6-9 the remote tier's post map,
+// input, rows and merge map. split_cols_min: the smallest N-token step that takes the split (split_cols on), at most 8.
+// remote_cols and remote_multi: LLAMA_EXPERT_STORE_REMOTE_COLS=1 and LLAMA_EXPERT_STORE_REMOTE_MULTI=1, the two forms
+// of the batched remote tier (the first turns the single-token tier off).
+// One token, with the split on: kinds 1-5, and 6-9 whenever boxes are configured (remote_on) and remote_cols is off.
+// Several tokens (split_cols on, at least split_cols_min, at most 8, and 8 experts used per token): kinds 1-5 with
+// the misses read locally, boxes configured or not; kinds 7-9 only when the batched tier is on too (boxes configured
+// and remote_cols or remote_multi); never kind 6.
+inline bool llama_moe_cache_split_map_kind(bool split, int64_t n_tokens, int kind, bool split_cols, int64_t split_cols_min,
+                                           int64_t n_expert_used, bool remote_on, bool remote_cols, bool remote_multi) {
+    if (!split || n_tokens < 1 ||
+        (n_tokens != 1 && (!split_cols || n_tokens < split_cols_min || n_tokens > 8 || n_expert_used != 8))) {
+        return false;
+    }
+    const bool batched = remote_on && split_cols && (remote_cols || remote_multi);
+    const bool single  = remote_on && !remote_cols;
+    if (n_tokens > 1) {
+        switch (kind) {
+            case 1: case 2: case 3: case 4: case 5: return true;
+            case 7: case 8: case 9:                   return batched;
+            default:                                   return false;
+        }
+    }
+    switch (kind) {
+        case 1: case 2: case 3: case 4: case 5: return true;
+        case 6: case 7: case 8: case 9:          return single;
+        default:                                return false;
+    }
+}
+
+// Rows of the remote tiers' merge map of the expert store's bank. The map is by remote row, and the rows the batched
+// tier takes in all can exceed the experts of a layer (two boxes of 32 rows for 32 experts; the single-token tier
+// caps its rows at the experts used per token). n_expert: the experts of the layer; remote_rows_max: the rows of the
+// remote rows buffer, the most a tier takes in all (0 without the remote tier).
+inline int64_t llama_moe_cache_rmerge_rows(int64_t n_expert, int64_t remote_rows_max) {
+    return n_expert > remote_rows_max ? n_expert : remote_rows_max;
+}
+
+// Rows of a remote layer's rows buffer. Each tier fills it from row 0 with the rows it takes in all: the batched
+// tier its rows per box in all (a box without a rows field has 4 there), the single-token tier up to its cap (8, or
+// LLAMA_EXPERT_STORE_REMOTE_ROWS). With both tiers (LLAMA_EXPERT_STORE_REMOTE_MULTI=1) the buffer holds the larger
+// of the two: sized for the batched tier's count alone, one box of the default rows gave the single-token tier 4
+// rows for up to 8. single_rows: 0 when the single-token tier is off (LLAMA_EXPERT_STORE_REMOTE_COLS=1).
+inline int64_t llama_moe_cache_rrows(int64_t batched_rows, int64_t single_rows) {
+    return batched_rows > single_rows ? batched_rows : single_rows;
+}
+
+// The single-token remote tier's cap: the rows it posts per layer at most. LLAMA_EXPERT_STORE_REMOTE_ROWS when it is
+// set (1 at least), else 8; never more than the experts a token uses, nor than the wire's most rows in a request. It
+// is the same for every layer and is computed once per store. Derived per layer from the rows buffer's count, which
+// the batched tier raises, it crept up from the second layer on (three boxes of the default rows next to a model that
+// uses more than 8 experts: 12 instead of 8). kmax: remote_client::KMAX.
+inline int64_t llama_moe_cache_single_rows(bool rows_set, int64_t rows, int64_t n_expert_used, int64_t kmax) {
+    const int64_t want = rows_set ? (rows > 1 ? rows : 1) : 8;
+    const int64_t most = n_expert_used < kmax ? n_expert_used : kmax;
+    return want < most ? want : most;
+}
+
+// The two variables of the batched remote tier are not set at the same time (docs/moe-cache.md): the first turns
+// the single-token tier off, the second keeps it on. The store's constructor refuses them together.
+inline bool llama_moe_cache_remote_vars_ok(bool remote_cols, bool remote_multi) {
+    return !(remote_cols && remote_multi);
+}
+
 struct llama_model;
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer
@@ -108,7 +174,10 @@ public:
     // split_late_rows() entries.
     // Remote experts (LLAMA_EXPERT_STORE_REMOTE_CONFIG, layers with experts in the remote set only, else nullptr): kind 6 the
     // map of the "moe_rpost-<il>" post, 7 the layer's expert input (F32 [n_in]) the graph copies there before the
-    // post, 8 the remote rows (F32 [n_out, n_remote_rows]), 9 their merge positions (I32 [1, n_expert], by position)
+    // post, 8 the remote rows (F32 [n_out, n_remote_rows]), 9 their merge positions (I32 [1, n_expert] at least, by
+    // remote row). An N-token decode (LLAMA_EXPERT_STORE_SPLIT_COLS=1) has no kind 6 and, boxes or no boxes, kinds 1-5
+    // with the misses read locally; with the batched remote tier on (LLAMA_EXPERT_STORE_REMOTE_COLS=1 or
+    // LLAMA_EXPERT_STORE_REMOTE_MULTI=1) its own 7 (the inputs of the N tokens, F32 [8*n_in]), 8 and 9.
     ggml_tensor * get_split_map(int32_t il, int64_t n_tokens, int kind) const;
     int split_late_rows() const;
     // remote experts: true (the default) when the early lookup itself sends the remote requests, so the graph copies

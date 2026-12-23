@@ -8,6 +8,7 @@
 // streaming a partial reply, or answering NaN for experts it does not hold.
 
 #include "../src/llama-moe-remote.h"
+#include "llama.h"
 
 #include <cinttypes>
 #include <csignal>
@@ -15,6 +16,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -699,6 +701,94 @@ static void test_fallback() {
         printf("  unresolvable name: not connected, shutdown in %lld ms\n", (long long) ms);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the wire hint
+
+static std::string g_hint_log;
+static std::mutex g_hint_mutex;
+
+static void hint_log_cb(ggml_log_level level, const char * text, void *) {
+    GGML_UNUSED(level);
+    std::lock_guard<std::mutex> lock(g_hint_mutex);
+    g_hint_log += text;
+}
+
+// A box that closes the link on its first request gets one error whose hint follows the request that was in flight. A
+// batched request is known by the slot's flag, not by its token count: it carries the box's distinct tokens, which
+// can be one (a box whose pairs all belong to one token). Before the flag it was told by ntok > 1, so a batched
+// request of one token got the single-token hint.
+static void test_wire_hint() {
+    printf("wire hint: the message follows the request in flight; a batched one by its flag, not its token count\n");
+    using llama_moe_remote::llama_moe_remote_closed_hint_of;
+    using llama_moe_remote::LLAMA_MOE_REMOTE_CLOSED_BATCHED;
+    using llama_moe_remote::LLAMA_MOE_REMOTE_CLOSED_SINGLE_NO_OLD;
+    using llama_moe_remote::LLAMA_MOE_REMOTE_CLOSED_SINGLE;
+    CHECK(llama_moe_remote_closed_hint_of(true,  true)  == LLAMA_MOE_REMOTE_CLOSED_BATCHED);
+    CHECK(llama_moe_remote_closed_hint_of(true,  false) == LLAMA_MOE_REMOTE_CLOSED_BATCHED);
+    CHECK(llama_moe_remote_closed_hint_of(false, true)  == LLAMA_MOE_REMOTE_CLOSED_SINGLE_NO_OLD);
+    CHECK(llama_moe_remote_closed_hint_of(false, false) == LLAMA_MOE_REMOTE_CLOSED_SINGLE);
+
+    auto hint_of = [&](bool client_batched, bool batched_request) {
+        const int port = free_port();
+        fake_box box;
+        fake_box_opts o;
+        o.port = port;
+        o.old_wire = 1;                 // closes the link on the window-nd magic
+        box.spawn(o);
+        auto rc = make_client(port, 200000, 1000000, 2000, 1000, client_batched);
+        CHECK(wait_for([&] { return rc->connected.load(); }, 5000));
+        {
+            std::lock_guard<std::mutex> lock(g_hint_mutex);
+            g_hint_log.clear();
+        }
+        remote_client::slot * s = rc->next_free();
+        CHECK(s != nullptr);
+        float x[N_IN];
+        int32_t gids[K];
+        step_input(0, 0, x);
+        step_gids(0, 0, gids);
+        if (batched_request) {
+            int32_t toks[K] = {};       // every pair of one token: the request carries that one input
+            rc->set_cols(s, MAGIC, 0, K, 1, gids, toks, x);
+        } else {
+            rc->set_single(s, MAGIC, 0, K, gids);
+            memcpy(s->x.data(), x, sizeof x);
+        }
+        CHECK(s->cols == batched_request);
+        rc->post(s);
+        rc->n_posts++;
+        CHECK(wait_for([&] { return rc->wire_warned.load(); }, 5000));
+        rc->shutdown();
+        std::string text;
+        {
+            std::lock_guard<std::mutex> lock(g_hint_mutex);
+            text = g_hint_log;
+        }
+        return text;
+    };
+
+    llama_log_set(hint_log_cb, nullptr);
+    const std::string batched_one_token = hint_of(true, true);
+    const std::string single_with_batched  = hint_of(true, false);
+    const std::string single            = hint_of(false, false);
+    llama_log_set(nullptr, nullptr);
+
+    const char * old = "LLAMA_EXPERT_STORE_REMOTE_WIRE=old";
+    const char * unset = "unset LLAMA_EXPERT_STORE_REMOTE_MULTI";
+    // a batched request of one token is a batched request: its hint names the batched tier, not the old wire
+    CHECK(batched_one_token.find("closed the link on its first batched request") != std::string::npos);
+    CHECK(batched_one_token.find(old) == std::string::npos);
+    // a single-token request with the batched tier on: the old wire is no way out while that tier is on
+    CHECK(single_with_batched.find("closed the link on its first single-token request") != std::string::npos);
+    CHECK(single_with_batched.find(unset) != std::string::npos);
+    CHECK(single_with_batched.find(old) != std::string::npos);
+    // without the batched tier it is
+    CHECK(single.find("closed the link on its first single-token request") != std::string::npos);
+    CHECK(single.find(old) != std::string::npos);
+    CHECK(single.find(unset) == std::string::npos);
+    printf("  a batched request of one token: the batched hint; a single-token request: the old wire with the batched tier off only\n");
+}
 #endif
 
 int main(int argc, char ** argv) {
@@ -725,6 +815,7 @@ int main(int argc, char ** argv) {
 #if defined(__linux__)
     signal(SIGPIPE, SIG_IGN);
     test_fallback();
+    test_wire_hint();
 #endif
     printf("test-moe-remote: OK\n");
     return 0;

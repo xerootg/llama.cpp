@@ -80,10 +80,23 @@ stream: with `REMOTE_COLS=1` the single-token passes stop using the boxes, and a
 `LLAMA_EXPERT_STORE_REMOTE_MULTI=1` is the form that keeps both tiers (about a megabyte of extra host tensors:
 the single-token tier's own input per remote layer, and the rows buffer and the 8-column input the batched tier
 already sized under `REMOTE_COLS=1`): the single-token passes keep the single-token
-tier exactly as without the variable, and the 2..8-token passes additionally use the batched tier. Pair it with
+tier exactly as without the variable, and the 2..8-token passes additionally use the batched tier. The tiers share
+each layer's rows buffer, which then holds the larger of the batched tier's rows per box in all and the single-token
+tier's cap (`LLAMA_EXPERT_STORE_REMOTE_ROWS`, 8). Pair it with
 `LLAMA_EXPERT_STORE_SPLIT_COLS_MIN=2` to cover the 2-token passes. Set together with `LLAMA_EXPERT_STORE_SPLIT_COLS=1`
-and the remote config; `REMOTE_COLS=1` and `REMOTE_MULTI=1` must not be set at the same time.
+and the remote config; `REMOTE_COLS=1` and `REMOTE_MULTI=1` must not be set at the same time: a server with both
+refuses to start.
 
-**Wire.** The single-token tier speaks the window-nd wire: a 68-int header whose magic names the engine's row order. Servers that know only the older 17-int header (the `k3x`, `g53x` and `k3cs` servers of kimi-k3-spark) close the link on it, so every request fails over to local reads: exact, but the box does no work. The first time a box closes the link (end of stream or reset, not a stale timeout) on its first single-token request, before any reply, the log has one error naming `LLAMA_EXPERT_STORE_REMOTE_WIRE=old`. On the batched tier the error leaves that hint out. `LLAMA_EXPERT_STORE_REMOTE_WIRE=old` sends the 17-int header to every box; those servers answer in the four-warp row order, so it is refused with `GGML_CUDA_BATCH_INVARIANT=1` (one-warp MoE order) and with the batched tier (`LLAMA_EXPERT_STORE_REMOTE_COLS=1`). Embedded `.k3lnk` worker endpoints (`LLAMA_EXPERT_STORE_K3LNK_WORKERS=1`) follow the same rule.
+A pass of several tokens with neither variable (`LLAMA_EXPERT_STORE_SPLIT_COLS=1`, at least
+`LLAMA_EXPERT_STORE_SPLIT_COLS_MIN` tokens) takes the split with its misses read locally, whether boxes are configured
+or not. The split columns need a model that selects 8 experts per token: on another model the columns' path is off,
+with one warning in the log.
+
+With boxes configured and the single-token tier on (`REMOTE_COLS=1` unset), the read-ahead (`LLAMA_EXPERT_STORE_PREFETCH`)
+does not read a predicted miss that a connected box holds: a one-token step sends it to the box instead of computing
+it from the bank, so reading it ahead would be a drive read for nothing. `LLAMA_EXPERT_STORE_PREFETCH_REMOTE=1` reads
+them ahead anyway; it only acts together with `LLAMA_EXPERT_STORE_PREFETCH=1`, since the read-ahead is that switch's.
+
+**Wire.** Both tiers speak the window-nd wire: a 68-int header whose magic names the engine's row order. Servers that know only the older 17-int header close the link on it, so every request fails over to local reads: exact, but the box does no work. The first time a box closes the link (end of stream or reset, not a stale timeout) on a request, before any reply, the log has one error, by the kind of request in flight: for a single-token request it names `LLAMA_EXPERT_STORE_REMOTE_WIRE=old` (with `REMOTE_MULTI=1` it says to unset that first: the batched tier has no old wire); for a batched request it names the two things the box may not know, the window-nd request and the engine's row-order magic. `LLAMA_EXPERT_STORE_REMOTE_WIRE=old` sends the 17-int header to every box; those servers answer in the four-warp row order, so it is refused with `GGML_CUDA_BATCH_INVARIANT=1` (one-warp MoE order) and with the batched tier (`REMOTE_COLS=1` or `REMOTE_MULTI=1`). Embedded `.k3lnk` worker endpoints (`LLAMA_EXPERT_STORE_K3LNK_WORKERS=1`) follow the same rule.
 
 **Removed variables.** `LLAMA_EXPERT_STORE_REMOTE`, `_REMOTE_SET`, `_REMOTE_DEADLINE_US`, `_REMOTE_CPUS`, `_REMOTE_BOX_ROWS`, `_REMOTE_STALE_MS`, `_REMOTE_TRIP`, `_REMOTE_TRIP_MS` and `_REMOTE_SPIN_US` are no longer read; each one still set logs an error pointing here. Move them into the config file: one `box` line per former host with its `set`, and the per-box values as fields.
