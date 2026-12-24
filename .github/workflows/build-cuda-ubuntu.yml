@@ -98,7 +98,10 @@ jobs:
 
   hip:
     runs-on: ubuntu-22.04
-    container: rocm/dev-ubuntu-22.04:6.3.4
+    # fork: 6.3.4's clang-18 segfaults (LLVM CallGraph pass) on the fork's mul_mat_q
+    # 64-bit x-offset patch when compiling mmq-instance-mxfp4.cu for gfx1030; 7.2.4
+    # compiles the same file cleanly (see RESULT.md)
+    container: rocm/dev-ubuntu-22.04:7.2.4
 
     steps:
       - name: Clone
