@@ -375,7 +375,7 @@ static void normalize_anthropic_billing_header(std::string & system_text) {
     // rewrite any cch=<chars>; run, whatever its length, to all 'f' of the same
     // length: the rest of the header is left untouched, so the prompt prefix
     // stays identical across requests
-    static const std::regex re("cch=[^;]{1,64};");
+    static const std::regex re("cch=[^;]{1,256};");
     std::smatch match;
     if (std::regex_search(system_text, match, re)) {
         const size_t start = match.position(0) + 4; // skip "cch="
@@ -383,6 +383,9 @@ static void normalize_anthropic_billing_header(std::string & system_text) {
         for (size_t i = 0; i < length; ++i) {
             system_text[start + i] = 'f';
         }
+    } else if (system_text.find("cch=", strlen("x-anthropic-billing-header:")) != std::string::npos) {
+        // drift is visible in debug logs, but the header is left alone
+        LOG_DBG("anthropic billing header has an unrecognizable cch stamp: %s", system_text.c_str());
     }
 }
 
@@ -404,8 +407,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                     auto system_text = json_value(block, "text", std::string());
                     normalize_anthropic_billing_header(system_text);
                     // join blocks with a newline, so adjacent blocks that do not
-                    // each end in one do not fuse their last and first lines
-                    if (!system_content.empty() && !system_text.empty() && system_content.back() != '\n') {
+                    // already break a line do not fuse their last and first lines
+                    if (!system_content.empty() && !system_text.empty()
+                            && system_content.back() != '\n' && system_text.front() != '\n') {
                         system_content += '\n';
                     }
                     system_content += system_text;
@@ -517,8 +521,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                             if (c_type == "text") {
                                 std::string text = json_value(c, "text", std::string());
                                 // join parts with a newline, so adjacent parts that do not
-                                // each end in one do not fuse their last and first lines
-                                if (!result_text.empty() && !text.empty() && result_text.back() != '\n') {
+                                // already break a line do not fuse their last and first lines
+                                if (!result_text.empty() && !text.empty()
+                                        && result_text.back() != '\n' && text.front() != '\n') {
                                     result_text += '\n';
                                 }
                                 result_text += text;
@@ -673,7 +678,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
             oai_body["thinking_budget_tokens"] = budget_tokens;
         } else if (thinking_type == "adaptive") {
             // adaptive thinking has no fixed budget: an explicit budget_tokens is
-            // honored, else the effort level steers the template (API default: medium)
+            // honored, else the effort level steers the template (API default: high)
             if (thinking.contains("budget_tokens")) {
                 oai_body["thinking_budget_tokens"] = json_value(thinking, "budget_tokens", 0);
             }
@@ -682,7 +687,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                 effort = json_value(json_value(body, "output_config", json::object()), "effort", std::string());
             }
             if (effort.empty()) {
-                effort = "medium";
+                effort = "high";
             }
             oai_body["reasoning_effort"] = effort;
         }
