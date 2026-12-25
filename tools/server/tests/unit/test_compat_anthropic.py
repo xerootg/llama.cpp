@@ -177,7 +177,11 @@ def test_anthropic_messages_streaming():
     assert message_start["message"]["role"] == "assistant"
     assert message_start["message"]["content"] == []
     assert "usage" in message_start["message"]
-    assert message_start["message"]["usage"]["input_tokens"] > 0
+    # the server caches prompt prefixes automatically: on a fresh prompt the
+    # whole input is cache creation, not plain input tokens
+    usage = message_start["message"]["usage"]
+    assert usage["cache_creation_input_tokens"] > 0
+    assert usage["input_tokens"] == 0
 
     # Check content_block_start
     block_start = next(e for e in events if e["type"] == "content_block_start")
