@@ -120,6 +120,15 @@ inline bool llama_moe_cache_remote_vars_ok(bool remote_cols, bool remote_multi) 
     return !(remote_cols && remote_multi);
 }
 
+// Whether the group of a cache snapshot can be applied to the live group of the same index, as a pure function so a
+// build without an expert store can test it (the restore itself needs one). Only the record size has to match: the
+// entries are filtered by the group's current membership during the restore, so a layer that joined or left the group
+// between the save and the restore (the draft layer of MTP is one) only means the layers the snapshot does not cover
+// start cold. A record size that differs would misplace every record, so the snapshot is rejected.
+inline bool llama_moe_cache_snapshot_group_ok(uint64_t record_size_saved, uint64_t record_size_now) {
+    return record_size_saved == record_size_now;
+}
+
 struct llama_model;
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer

@@ -6950,7 +6950,9 @@ struct llama_moe_cache::impl {
     //
     // file: "K3SN" u32 version, u64 store size, u32 n_expert, u32 n_layer, u32 n_groups, then per group
     // u32 n_layers u64 record_size u32 n_entries and n_entries x (i32 key, u16 uses) in recency order (least recent first)
-    // Keys are logical (layer, expert) pairs; restore resolves offsets using the current store layout.
+    // Keys are logical (layer, expert) pairs; restore resolves offsets using the current store layout. A group's
+    // n_layers need not match the current one: the entries are filtered by the group's current membership, so layers
+    // the snapshot does not cover start cold; the record size must match.
 
     void snapshot_save(const char * why) {
 #if defined(__linux__)
@@ -7049,8 +7051,12 @@ struct llama_moe_cache::impl {
                 const uint32_t n_layers = get32();
                 const uint64_t rec = get64();
                 uint32_t n_entries = get32();
-                if (n_layers != g.layers.size() || rec != g.record_size) {
+                if (!llama_moe_cache_snapshot_group_ok(rec, g.record_size)) {
                     throw std::runtime_error("group layout differs");
+                }
+                if (n_layers != g.layers.size()) {
+                    LLAMA_LOG_INFO("%s: expert store: cache snapshot: group %zu had %u layers, now %zu; layers it does not cover start cold\n",
+                        __func__, gi, n_layers, g.layers.size());
                 }
                 struct entry { int32_t key; uint16_t uses; };
                 std::vector<entry> ent;
