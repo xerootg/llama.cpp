@@ -779,6 +779,11 @@ json server_task_result_cmpl_final::to_json_anthropic() {
         content_blocks.push_back(tool_use_block);
     }
 
+    // tokens processed this request are written to the prompt cache, so they
+    // count as cache creation, not plain input
+    const int32_t n_uncached = n_prompt_tokens - n_prompt_tokens_cache;
+    const int32_t cache_creation = std::min(n_prompt_tokens_processed, n_uncached);
+
     json res = {
         {"id", oaicompat_cmpl_id},
         {"type", "message"},
@@ -789,7 +794,8 @@ json server_task_result_cmpl_final::to_json_anthropic() {
         {"stop_sequence", stopping_word.empty() ? nullptr : json(stopping_word)},
         {"usage", {
             {"cache_read_input_tokens", n_prompt_tokens_cache},
-            {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache},
+            {"cache_creation_input_tokens", cache_creation},
+            {"input_tokens", n_uncached - cache_creation},
             {"output_tokens", n_decoded}
         }}
     };
@@ -1355,6 +1361,11 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
     // (anthropic_thinking_block_started, anthropic_text_block_started)
 
     if (first) {
+        // tokens processed this request are written to the prompt cache, so they
+        // count as cache creation, not plain input
+        const int32_t n_uncached = n_prompt_tokens - n_prompt_tokens_cache;
+        const int32_t cache_creation = std::min(n_prompt_tokens_processed, n_uncached);
+
         events.push_back({
             {"event", "message_start"},
             {"data", {
@@ -1369,7 +1380,8 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
                     {"stop_sequence", nullptr},
                     {"usage", {
                         {"cache_read_input_tokens", n_prompt_tokens_cache},
-                        {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache},
+                        {"cache_creation_input_tokens", cache_creation},
+                        {"input_tokens", n_uncached - cache_creation},
                         {"output_tokens", 0}
                     }}
                 }}
