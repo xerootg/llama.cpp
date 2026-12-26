@@ -401,9 +401,10 @@ target_include_directories(test-moe-landing-align PRIVATE ${PROJECT_SOURCE_DIR}/
 # runs that part by hand)
 llama_build_and_test(test-moe-split-map.cpp LABEL behavior)
 
-# whether the expert store's cache snapshot may restore a group whose layer count changed since the save, by the rule
-# llama_moe_cache_snapshot_group_ok: only the record size has to match, the restore filters the entries by the group's
-# current membership (the restore itself needs an expert store, the decision does not)
+# whether the expert store's cache snapshot may restore a group whose layer count changed since the save, and which of
+# its entries: llama_moe_cache_snapshot_group_ok (only the record size has to match) and
+# llama_moe_cache_snapshot_entry_ok (an entry is kept when its layer is in the live group); the restore itself needs
+# an expert store, the two decisions do not
 llama_build_and_test(test-moe-snapshot-group.cpp LABEL behavior)
 target_include_directories(test-moe-snapshot-group PRIVATE ${PROJECT_SOURCE_DIR}/src)
 

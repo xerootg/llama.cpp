@@ -7045,6 +7045,10 @@ struct llama_moe_cache::impl {
             }
             const auto t0 = std::chrono::steady_clock::now();
             size_t n_restored = 0, n_bytes = 0;
+            std::vector<int32_t> layer_group(layers.size());
+            for (size_t il = 0; il < layers.size(); ++il) {
+                layer_group[il] = layers[il].ig;
+            }
             for (size_t gi = 0; gi < groups.size(); ++gi) {
                 group & g = groups[gi];
                 moe_cache_lru & lru = g.lru;
@@ -7055,7 +7059,7 @@ struct llama_moe_cache::impl {
                     throw std::runtime_error("group layout differs");
                 }
                 if (n_layers != g.layers.size()) {
-                    LLAMA_LOG_INFO("%s: expert store: cache snapshot: group %zu had %u layers, now %zu; layers it does not cover start cold\n",
+                    LLAMA_LOG_INFO("%s: expert store: cache snapshot: group %zu had %u layers, now %zu; entries of layers no longer in it are dropped, layers new to it start cold\n",
                         __func__, gi, n_layers, g.layers.size());
                 }
                 struct entry { int32_t key; uint16_t uses; };
@@ -7068,7 +7072,7 @@ struct llama_moe_cache::impl {
                     memcpy(&e.uses, buf.data() + pos + 4, 2);
                     pos += 6;
                     const int32_t il = e.key / (int32_t) store.n_expert, ex = e.key % (int32_t) store.n_expert;
-                    if (e.key < 0 || e.key >= (int32_t) (layers.size()*store.n_expert) || il >= (int32_t) layers.size() || layers[il].ig != (int32_t) gi || lru.slot_map[il] == nullptr || lru.slot_map[il][ex] >= 0) {
+                    if (!llama_moe_cache_snapshot_entry_ok(e.key, store.n_expert, layer_group, (int32_t) gi) || lru.slot_map[il] == nullptr || lru.slot_map[il][ex] >= 0) {
                         continue; // not this group's, or a duplicate
                     }
                     lru.slot_map[il][ex] = 0; // marks it seen, the real slot is set below
