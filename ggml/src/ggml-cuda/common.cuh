@@ -24,7 +24,9 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <cstddef>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -1530,6 +1532,27 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// key of the backend's CUDA graph cache: the first node pointer plus, when GGML_CUDA_SPEC_GRAPHS=1,
+// the node count, so the verify, plain-decode and prefill graphs of one context keep one cache entry each
+struct ggml_cuda_graph_key {
+    const void * first_node = nullptr;
+    int          n_nodes    = 0;
+
+    bool operator==(const ggml_cuda_graph_key & other) const {
+        return first_node == other.first_node && n_nodes == other.n_nodes;
+    }
+
+    bool operator!=(const ggml_cuda_graph_key & other) const {
+        return !(*this == other);
+    }
+};
+
+struct ggml_cuda_graph_key_hash {
+    size_t operator()(const ggml_cuda_graph_key & k) const {
+        return std::hash<const void *>()(k.first_node) ^ (std::hash<int>()(k.n_nodes) * 0x9e3779b9u);
+    }
+};
+
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
@@ -1644,15 +1667,15 @@ struct ggml_backend_cuda_context {
 
 
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
+    // Map from graph key to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>, ggml_cuda_graph_key_hash> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(ggml_cuda_graph_key key, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
