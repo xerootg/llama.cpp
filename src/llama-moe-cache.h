@@ -120,6 +120,28 @@ inline bool llama_moe_cache_remote_vars_ok(bool remote_cols, bool remote_multi) 
     return !(remote_cols && remote_multi);
 }
 
+// Whether the group of a cache snapshot can be applied to the live group of the same index, as a pure function so a
+// build without an expert store can test it (the restore itself needs one). Only the record size has to match: the
+// entries are filtered by the group's current membership during the restore, so a layer that joined or left the group
+// between the save and the restore (the draft layer of MTP is one) only means the layers the snapshot does not cover
+// start cold. A record size that differs would misplace every record, so the snapshot is rejected.
+inline bool llama_moe_cache_snapshot_group_ok(uint64_t record_size_saved, uint64_t record_size_now) {
+    return record_size_saved == record_size_now;
+}
+
+// Whether one entry of a cache snapshot's group belongs to the live group `group`, as a pure function for the same
+// reason. The key is layer * n_expert + expert with the model's layer index, so a layer that joins or leaves a group
+// renumbers nothing. layer_group[il] is the live group of layer il, -1 for a layer without one. An entry of a layer
+// that left the group, or a key outside the model, is dropped; the restore reads every kept record from the live
+// store, so a kept entry is always its own layer's and expert's bytes.
+inline bool llama_moe_cache_snapshot_entry_ok(int32_t key, uint32_t n_expert, const std::vector<int32_t> & layer_group, int32_t group) {
+    if (key < 0 || n_expert == 0 || group < 0) {
+        return false;
+    }
+    const uint64_t il = (uint64_t) key / n_expert;
+    return il < layer_group.size() && layer_group[il] == group;
+}
+
 struct llama_model;
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer
