@@ -88,8 +88,7 @@ and the remote config; `REMOTE_COLS=1` and `REMOTE_MULTI=1` must not be set at t
 refuses to start.
 
 The single-token tier serves more than decode steps: every prompt's forward call is followed by a one-token pass,
-and that pass takes the single-token tier like a decode step does. In the tiers test, most of the one-token
-lookups of a window are this tail rather than decode steps, and rows that are wrong in it change the prompt's
+and that pass takes the single-token tier like a decode step does. Rows that are wrong in it change the prompt's
 logits, not only the next sampled token; in the tiers test, most of a schedule run's one-token lookups are this
 tail rather than decode steps.
 
