@@ -87,6 +87,11 @@ tier's cap (`LLAMA_EXPERT_STORE_REMOTE_ROWS`, 8). Pair it with
 and the remote config; `REMOTE_COLS=1` and `REMOTE_MULTI=1` must not be set at the same time: a server with both
 refuses to start.
 
+The single-token tier serves more than decode steps: every prompt's forward call is followed by a one-token pass,
+and that pass takes the single-token tier like a decode step does. Rows that are wrong in it change the prompt's
+logits, not only the next sampled token; in the tiers test, most of a schedule run's one-token lookups are this
+tail rather than decode steps.
+
 A pass of several tokens with neither variable (`LLAMA_EXPERT_STORE_SPLIT_COLS=1`, at least
 `LLAMA_EXPERT_STORE_SPLIT_COLS_MIN` tokens) takes the split with its misses read locally, whether boxes are configured
 or not. The split columns need a model that selects 8 experts per token: on another model the columns' path is off,
