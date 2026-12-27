@@ -1280,7 +1280,9 @@ struct case_comp_padding : ctx_test {
 // patch 0058 + 0059: with LLAMA_PREFILL_ISOLATE=1 and LLAMA_KV_STREAM_HOLES=1, isolated single-sequence prompts
 // (n_tokens > n_seq_max) skip the identity stream-hole padding maps (avoiding a full F32 copy of the DSA selection
 // mask during prompt reserve and prefill), while decode batches (with holes, contiguous, or single-stream) keep one
-// graph shape and match single-sequence reference logits with zero unexpected reallocations
+// graph shape and match single-sequence reference logits. With LLAMA_PREFILL_SLICE_LAYERS > 0 the prompt and decode
+// schedulers are separate and preserve zero unexpected reallocations (GGML_SCHED_DEBUG_REALLOC=1) on both; unsliced
+// mode probes the eval graph directly via cb_eval.
 struct case_isolated_prompt_stream_holes : ctx_test {
     const char * name() const override { return "isolated_prompt_stream_holes"; }
 
@@ -1294,8 +1296,10 @@ struct case_isolated_prompt_stream_holes : ctx_test {
         if (!iso || strcmp(iso, "1") != 0 || !holes || strcmp(holes, "1") != 0) {
             return "requires LLAMA_PREFILL_ISOLATE=1 and LLAMA_KV_STREAM_HOLES=1";
         }
-        if (arch_reserves_single_seq(mr.model)) {
-            return "the batches span several sequences";
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        if (llama_arch_from_string(arch_name) != LLM_ARCH_GLM5_NEXT) {
+            return "requires glm5-next";
         }
         return ctx_test::skip_reason(mr);
     }
@@ -1355,9 +1359,7 @@ struct case_isolated_prompt_stream_holes : ctx_test {
         probe = {};
         CTX_REQUIRE(prefill_one(ctx.get(), 0, 32), "failed isolated prompt on seq 0");
         if (!sliced) {
-            if (!probe.saw_dsa) {
-                return case_result::skip("model has no kpool DSA attention");
-            }
+            CTX_REQUIRE(probe.saw_dsa, "glm5-next prompt did not evaluate kq_mask_dsa");
             CTX_REQUIRE(!probe.saw_sel_pad, "isolated prompt on seq 0 unexpectedly built kpool_sel_pad");
         }
 

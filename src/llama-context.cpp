@@ -2507,11 +2507,11 @@ void llama_context::pp_swap() {
     pp_swapped = !pp_swapped;
 }
 
-// a prompt ubatch: one sequence, more tokens than there are slots, one ubatch, no embeddings output. Decode steps (one
-// token per sequence) and prompts of at most n_seq_max tokens keep the main scheduler, whose buffer is sized for the
-// batched decode graph (patch 0059), so its graphs stay that small.
+// a prompt ubatch: one sequence, more tokens than there are slots, one ubatch, no embeddings or exact-verify. Decode
+// steps (one token per sequence), exact-verify batches, and prompts of at most n_seq_max tokens keep the main
+// scheduler, whose buffer is sized for the batched decode graph (patch 0059), so its graphs stay that small.
 bool llama_context::pp_route(const llama_batch_ext & batch) const {
-    if (cparams.embeddings || batch.tokens.size() <= std::max<size_t>(1, cparams.n_seq_max) || batch.tokens.size() > cparams.n_ubatch) {
+    if (cparams.embeddings || cparams.exact_verify || batch.tokens.size() <= std::max<size_t>(1, cparams.n_seq_max) || batch.tokens.size() > cparams.n_ubatch) {
         return false;
     }
     llama_seq_id seq = -1;

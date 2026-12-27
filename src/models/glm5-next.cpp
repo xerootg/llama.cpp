@@ -285,7 +285,7 @@ public:
         std::vector<int32_t> offs;
         const uint32_t ns = mctx->get_attn()->get_stream_offsets(offs);
         res &= stream_maps(ns, offs, params.ubatch.n_tokens, params.cparams) == (stream_pad != nullptr);
-        if (stream_pad != nullptr) {
+        if (res && stream_pad != nullptr) {
             res &= stream_pad->ne[0]   == (int64_t) ns*(int64_t) (params.ubatch.n_tokens/offs.size());
             res &= stream_unpad->ne[0] == (int64_t) params.ubatch.n_tokens;
         }
@@ -307,10 +307,14 @@ public:
     // keeps one shape whether a ubatch has holes or not, and the scheduler's worst-case reservation covers every
     // ubatch. Two shapes made each switch re-plan the compute buffer for the current graph alone, and the next graph
     // of the other shape with more cells or pools reallocated (GGML_SCHED_DEBUG_REALLOC aborts on that).
-    // With LLAMA_PREFILL_ISOLATE=1, prompt ubatches (one sequence, more tokens than slots, not exact-verify) never
-    // hold multiple sequences and therefore never have holes; skipping the identity maps there avoids allocating an
-    // F32 ggml_get_rows temporary copy of the [n_kv, n_tokens] DSA selection mask during prompt reserve and prefill
-    // (+16 GiB at 1M cells x 4096 tokens), while keeping one decode graph shape for n_tokens <= n_seq_max.
+    // With LLAMA_PREFILL_ISOLATE=1, prompt ubatches (one sequence, more tokens than slots, neither embeddings nor
+    // exact-verify — matching llama_context::pp_route()) never hold multiple sequences and therefore never have holes;
+    // skipping the identity maps there avoids allocating an F32 ggml_get_rows temporary copy of the [n_kv, n_tokens]
+    // DSA selection mask during prompt reserve and prefill (+16 GiB at 1M cells x 4096 tokens), while keeping one
+    // decode graph shape for n_tokens <= n_seq_max. With LLAMA_PREFILL_SLICE_LAYERS > 0 the prompt and decode
+    // schedulers are separate so both keep one shape and zero unexpected reallocations (GGML_SCHED_DEBUG_REALLOC=1);
+    // without slicing, prompt/decode switches re-plan gallocr inside the worst-case backing buffers while still
+    // keeping the prompt compute-buffer savings.
     static bool stream_maps(uint32_t ns, const std::vector<int32_t> & offs, uint32_t n_tokens, const llama_cparams & cparams) {
         const bool holes = ns != (uint32_t) offs.size();
         if (holes) {
@@ -320,7 +324,8 @@ public:
             return false;
         }
         if (llama_prefill_isolate() && cparams.n_seq_max > 1 && !cparams.kv_unified &&
-            offs.size() == 1 && n_tokens > cparams.n_seq_max && !cparams.exact_verify) {
+            !cparams.embeddings && !cparams.exact_verify &&
+            offs.size() == 1 && n_tokens > cparams.n_seq_max) {
             return false;
         }
         return true;
