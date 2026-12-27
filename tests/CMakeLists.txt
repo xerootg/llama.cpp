@@ -308,6 +308,28 @@ set_tests_properties(test-llama-context-stream-holes PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;LLAMA_KV_STREAM_HOLES=1"
 )
 
+llama_test(
+    test-llama-context
+    NAME test-llama-context-isolated-stream-holes
+    LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/glm5-next-moe.gguf" --test "^isolated_prompt_stream_holes$"
+)
+set_tests_properties(test-llama-context-isolated-stream-holes PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "LLAMA_KV_STREAM_HOLES=1;LLAMA_PREFILL_ISOLATE=1"
+)
+
+llama_test(
+    test-llama-context
+    NAME test-llama-context-isolated-stream-holes-sliced
+    LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/glm5-next-moe.gguf" --test "^isolated_prompt_stream_holes$"
+)
+set_tests_properties(test-llama-context-isolated-stream-holes-sliced PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;LLAMA_KV_STREAM_HOLES=1;LLAMA_PREFILL_ISOLATE=1;LLAMA_PREFILL_SLICE_LAYERS=1;LLAMA_PREFILL_SLICE_MIN_TOKENS=16"
+)
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

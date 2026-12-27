@@ -426,6 +426,14 @@ bool llama_kv_stream_holes() {
     return holes;
 }
 
+bool llama_prefill_isolate() {
+    static const bool isolate = [] {
+        const char * e = getenv("LLAMA_PREFILL_ISOLATE");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return isolate;
+}
+
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
 
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {

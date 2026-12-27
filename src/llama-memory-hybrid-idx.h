@@ -11,6 +11,9 @@
 // KV streams are not contiguous; the model graph then pads the hole streams (glm5-next: build_dsa_layer)
 bool llama_kv_stream_holes();
 
+// patch 0035/0059: LLAMA_PREFILL_ISOLATE=1 (exact value, inert when unset) guarantees prompt ubatches hold one sequence
+bool llama_prefill_isolate();
+
 //
 // llama_memory_hybrid_idx
 //

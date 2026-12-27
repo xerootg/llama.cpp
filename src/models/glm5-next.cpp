@@ -284,8 +284,8 @@ public:
         // patch 0058: the stream padding follows the streams the attention views
         std::vector<int32_t> offs;
         const uint32_t ns = mctx->get_attn()->get_stream_offsets(offs);
-        res &= stream_maps(ns, offs, params.ubatch.n_tokens) == (stream_pad != nullptr);
-        if (stream_pad != nullptr) {
+        res &= stream_maps(ns, offs, params.ubatch.n_tokens, params.cparams) == (stream_pad != nullptr);
+        if (res && stream_pad != nullptr) {
             res &= stream_pad->ne[0]   == (int64_t) ns*(int64_t) (params.ubatch.n_tokens/offs.size());
             res &= stream_unpad->ne[0] == (int64_t) params.ubatch.n_tokens;
         }
@@ -306,10 +306,29 @@ public:
     // LLAMA_KV_STREAM_HOLES=1 every graph carries them, as identity maps for a ubatch without holes: the graph then
     // keeps one shape whether a ubatch has holes or not, and the scheduler's worst-case reservation covers every
     // ubatch. Two shapes made each switch re-plan the compute buffer for the current graph alone, and the next graph
-    // of the other shape with more cells or pools reallocated (GGML_SCHED_DEBUG_REALLOC aborts on that)
-    static bool stream_maps(uint32_t ns, const std::vector<int32_t> & offs, uint32_t n_tokens) {
+    // of the other shape with more cells or pools reallocated (GGML_SCHED_DEBUG_REALLOC aborts on that).
+    // With LLAMA_PREFILL_ISOLATE=1, prompt ubatches (one sequence, more tokens than slots, neither embeddings nor
+    // exact-verify — matching llama_context::pp_route()) never hold multiple sequences and therefore never have holes;
+    // skipping the identity maps there avoids allocating an F32 ggml_get_rows temporary copy of the [n_kv, n_tokens]
+    // DSA selection mask during prompt reserve and prefill (+16 GiB at 1M cells x 4096 tokens), while keeping one
+    // decode graph shape for n_tokens <= n_seq_max. With LLAMA_PREFILL_SLICE_LAYERS > 0 the prompt and decode
+    // schedulers are separate so both keep one shape and zero unexpected reallocations (GGML_SCHED_DEBUG_REALLOC=1);
+    // without slicing, prompt/decode switches re-plan gallocr inside the worst-case backing buffers while still
+    // keeping the prompt compute-buffer savings.
+    static bool stream_maps(uint32_t ns, const std::vector<int32_t> & offs, uint32_t n_tokens, const llama_cparams & cparams) {
         const bool holes = ns != (uint32_t) offs.size();
-        return holes || (llama_kv_stream_holes() && !offs.empty() && n_tokens % offs.size() == 0);
+        if (holes) {
+            return true;
+        }
+        if (!llama_kv_stream_holes() || offs.empty() || n_tokens % offs.size() != 0) {
+            return false;
+        }
+        if (llama_prefill_isolate() && cparams.n_seq_max > 1 && !cparams.kv_unified &&
+            !cparams.embeddings && !cparams.exact_verify &&
+            offs.size() == 1 && n_tokens > cparams.n_seq_max) {
+            return false;
+        }
+        return true;
     }
 
     ggml_tensor * stream_pad    = nullptr; // I32     [ns*n_tps]       token row of each padded-stream row
@@ -379,11 +398,13 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     {
         std::vector<int32_t> offs;
         const uint32_t ns = mctx_hyb->get_attn()->get_stream_offsets(offs);
-        if (llm_graph_input_kpool::stream_maps(ns, offs, n_tokens)) {
+        if (llm_graph_input_kpool::stream_maps(ns, offs, n_tokens, cparams)) {
             GGML_ASSERT(!offs.empty() && n_tokens % offs.size() == 0);
             const int64_t n_tps = n_tokens / (int64_t) offs.size();
             inp->stream_pad   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) ns*n_tps);
             inp->stream_unpad = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            ggml_set_name(inp->stream_pad, "kpool_stream_pad");
+            ggml_set_name(inp->stream_unpad, "kpool_stream_unpad");
             ggml_set_input(inp->stream_pad);
             ggml_set_input(inp->stream_unpad);
             ggml_build_forward_expand(gf, inp->stream_pad);
@@ -1248,6 +1269,7 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
         ggml_tensor * sel_pad = ggml_reshape_2d(ctx0, sel, sel->ne[0], sel->ne[1]*sel->ne[2]*sel->ne[3]);
         sel_pad = ggml_get_rows(ctx0, sel_pad, inp_kpool->stream_pad);
+        ggml_set_name(sel_pad, "kpool_sel_pad");
         sel_pad = ggml_cast(ctx0, sel_pad, sel->type);
         sel_pad = ggml_reshape_4d(ctx0, sel_pad, sel->ne[0], n_tps, 1, ns);
 

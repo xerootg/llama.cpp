@@ -9,6 +9,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
@@ -841,11 +842,7 @@ void llama_context::sched_new(const sched_params & params) {
 // buffer instead of 28.0 GB, and the HBM expert tier paid for the difference. Batched decode (n_seq_max sequences of one
 // token each) is still reserved as before.
 bool llama_context::pp_reserve_one_seq() const {
-    static const bool isolate = [] {
-        const char * v = getenv("LLAMA_PREFILL_ISOLATE");
-        return v != nullptr && strcmp(v, "1") == 0;
-    }();
-    return isolate && cparams.n_seq_max > 1 && !cparams.kv_unified;
+    return llama_prefill_isolate() && cparams.n_seq_max > 1 && !cparams.kv_unified;
 }
 
 llama_memory_context_ptr llama_context::pp_reserve_mctx() {
@@ -2510,11 +2507,11 @@ void llama_context::pp_swap() {
     pp_swapped = !pp_swapped;
 }
 
-// a prompt ubatch: one sequence, more tokens than there are slots, one ubatch, no embeddings output. Decode steps (one
-// token per sequence) and prompts of at most n_seq_max tokens keep the main scheduler, whose buffer is sized for the
-// batched decode graph (patch 0059), so its graphs stay that small.
+// a prompt ubatch: one sequence, more tokens than there are slots, one ubatch, no embeddings or exact-verify. Decode
+// steps (one token per sequence), exact-verify batches, and prompts of at most n_seq_max tokens keep the main
+// scheduler, whose buffer is sized for the batched decode graph (patch 0059), so its graphs stay that small.
 bool llama_context::pp_route(const llama_batch_ext & batch) const {
-    if (cparams.embeddings || batch.tokens.size() <= std::max<size_t>(1, cparams.n_seq_max) || batch.tokens.size() > cparams.n_ubatch) {
+    if (cparams.embeddings || cparams.exact_verify || batch.tokens.size() <= std::max<size_t>(1, cparams.n_seq_max) || batch.tokens.size() > cparams.n_ubatch) {
         return false;
     }
     llama_seq_id seq = -1;
