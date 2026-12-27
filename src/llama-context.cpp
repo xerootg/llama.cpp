@@ -9,6 +9,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
@@ -841,11 +842,7 @@ void llama_context::sched_new(const sched_params & params) {
 // buffer instead of 28.0 GB, and the HBM expert tier paid for the difference. Batched decode (n_seq_max sequences of one
 // token each) is still reserved as before.
 bool llama_context::pp_reserve_one_seq() const {
-    static const bool isolate = [] {
-        const char * v = getenv("LLAMA_PREFILL_ISOLATE");
-        return v != nullptr && strcmp(v, "1") == 0;
-    }();
-    return isolate && cparams.n_seq_max > 1 && !cparams.kv_unified;
+    return llama_prefill_isolate() && cparams.n_seq_max > 1 && !cparams.kv_unified;
 }
 
 llama_memory_context_ptr llama_context::pp_reserve_mctx() {

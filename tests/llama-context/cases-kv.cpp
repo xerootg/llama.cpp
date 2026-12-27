@@ -1277,6 +1277,185 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// patch 0058 + 0059: with LLAMA_PREFILL_ISOLATE=1 and LLAMA_KV_STREAM_HOLES=1, isolated single-sequence prompts
+// (n_tokens > n_seq_max) skip the identity stream-hole padding maps (avoiding a full F32 copy of the DSA selection
+// mask during prompt reserve and prefill), while decode batches (with holes, contiguous, or single-stream) keep one
+// graph shape and match single-sequence reference logits with zero unexpected reallocations
+struct case_isolated_prompt_stream_holes : ctx_test {
+    const char * name() const override { return "isolated_prompt_stream_holes"; }
+
+    const char * description() const override {
+        return "isolated prompts skip DSA stream-hole padding while decode batches keep one shape and exact logits";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        const char * iso   = getenv("LLAMA_PREFILL_ISOLATE");
+        const char * holes = getenv("LLAMA_KV_STREAM_HOLES");
+        if (!iso || strcmp(iso, "1") != 0 || !holes || strcmp(holes, "1") != 0) {
+            return "requires LLAMA_PREFILL_ISOLATE=1 and LLAMA_KV_STREAM_HOLES=1";
+        }
+        if (arch_reserves_single_seq(mr.model)) {
+            return "the batches span several sequences";
+        }
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        struct probe_state {
+            bool saw_dsa     = false;
+            bool saw_sel_pad = false;
+        } probe;
+
+        const char * slice_env = getenv("LLAMA_PREFILL_SLICE_LAYERS");
+        const bool sliced = slice_env != nullptr && atoi(slice_env) > 0;
+
+        auto cparams = common_context_params_to_llama(mr.params);
+        cparams.n_seq_max       = 3;
+        cparams.kv_unified      = false;
+        cparams.n_ctx           = 3 * 256;
+        cparams.n_batch         = 128;
+        cparams.n_ubatch        = 128;
+        if (!sliced) {
+            cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+                if (ask && t && t->name[0] != '\0') {
+                    auto * st = static_cast<probe_state *>(ud);
+                    if (strncmp(t->name, "kq_mask_dsa", 11) == 0) {
+                        st->saw_dsa = true;
+                    } else if (strcmp(t->name, "kpool_sel_pad") == 0) {
+                        st->saw_sel_pad = true;
+                    }
+                }
+                return false;
+            };
+            cparams.cb_eval_user_data = &probe;
+        }
+
+        llama_context_ptr ctx = init_ctx(mr.model, cparams, 0);
+        CTX_REQUIRE(ctx, "failed to create multi-seq context");
+
+        const auto run_batch = [](llama_context * cur, common_batch & batch) -> bool {
+            int32_t rc = llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            while (rc == 3) {
+                rc = llama_decode_resume(cur);
+            }
+            return rc == 0;
+        };
+
+        const auto prefill_one = [&](llama_context * cur, llama_seq_id s, llama_pos n_tok) -> bool {
+            common_batch batch(cur);
+            for (llama_pos p = 0; p < n_tok; ++p) {
+                batch.add(gen_token(n_vocab, s, p), p, s, p + 1 == n_tok);
+            }
+            return run_batch(cur, batch);
+        };
+
+        // 1. Isolated single-sequence prompts on seq 0 and seq 2 (n_tokens = 32 > n_seq_max = 3)
+        probe = {};
+        CTX_REQUIRE(prefill_one(ctx.get(), 0, 32), "failed isolated prompt on seq 0");
+        if (!sliced) {
+            if (!probe.saw_dsa) {
+                return case_result::skip("model has no kpool DSA attention");
+            }
+            CTX_REQUIRE(!probe.saw_sel_pad, "isolated prompt on seq 0 unexpectedly built kpool_sel_pad");
+        }
+
+        probe = {};
+        CTX_REQUIRE(prefill_one(ctx.get(), 2, 32), "failed isolated prompt on seq 2");
+        if (!sliced) {
+            CTX_REQUIRE(!probe.saw_sel_pad, "isolated prompt on seq 2 unexpectedly built kpool_sel_pad");
+        }
+
+        // Reference single-sequence contexts for seq 0 and seq 2
+        auto ref_logits_after = [&](llama_seq_id s, llama_pos n_prefill, llama_pos step_pos) -> std::vector<float> {
+            ctx_opts ropts;
+            ropts.n_seq_max  = 1;
+            ropts.kv_unified = 0;
+            ropts.n_ctx      = 256;
+            ropts.n_batch    = 128;
+            ropts.n_ubatch   = 128;
+            llama_context_ptr rctx = mr.ctx(ropts);
+            if (!rctx) {
+                return {};
+            }
+            {
+                common_batch pb(rctx.get());
+                for (llama_pos p = 0; p < n_prefill; ++p) {
+                    pb.add(gen_token(n_vocab, s, p), p, 0, p + 1 == n_prefill);
+                }
+                if (!run_batch(rctx.get(), pb)) {
+                    return {};
+                }
+            }
+            common_batch rb(rctx.get());
+            rb.add(gen_token(n_vocab, s, step_pos), step_pos, 0, true);
+            if (!run_batch(rctx.get(), rb)) {
+                return {};
+            }
+            std::vector<float> out;
+            if (!get_current_logits(rctx.get(), out)) {
+                return {};
+            }
+            return out;
+        };
+
+        // 2. Decode with a stream hole (seq 0 + seq 2, seq 1 idle): must build kpool_sel_pad and match reference
+        {
+            probe = {};
+            common_batch batch(ctx.get());
+            batch.add(gen_token(n_vocab, 0, 32), 32, 0, true);
+            batch.add(gen_token(n_vocab, 2, 32), 32, 2, true);
+            CTX_REQUIRE(run_batch(ctx.get(), batch), "failed hole decode (seq 0 + seq 2)");
+            if (!sliced) {
+                CTX_REQUIRE(probe.saw_sel_pad, "hole decode did not build kpool_sel_pad");
+            }
+
+            const auto ref0 = ref_logits_after(0, 32, 32);
+            const auto ref2 = ref_logits_after(2, 32, 32);
+            CTX_REQUIRE(!ref0.empty() && !ref2.empty(), "failed reference decode");
+            const float * got0 = llama_get_logits_ith(ctx.get(), 0);
+            const float * got2 = llama_get_logits_ith(ctx.get(), 1);
+            CTX_REQUIRE(got0 && got2, "missing hole decode logits");
+            CTX_REQUIRE(compare_logits(ref0.data(), got0, n_vocab).nmse() <= NMSE_THRESHOLD, "seq 0 hole decode logits mismatch");
+            CTX_REQUIRE(compare_logits(ref2.data(), got2, n_vocab).nmse() <= NMSE_THRESHOLD, "seq 2 hole decode logits mismatch");
+        }
+
+        // 3. Isolated single-sequence prompt on seq 1
+        probe = {};
+        CTX_REQUIRE(prefill_one(ctx.get(), 1, 32), "failed isolated prompt on seq 1");
+        if (!sliced) {
+            CTX_REQUIRE(!probe.saw_sel_pad, "isolated prompt on seq 1 unexpectedly built kpool_sel_pad");
+        }
+
+        // 4. Contiguous multi-seq decode (seq 0 + seq 1 + seq 2) keeps kpool_sel_pad (one decode shape)
+        {
+            probe = {};
+            common_batch batch(ctx.get());
+            batch.add(gen_token(n_vocab, 0, 33), 33, 0, true);
+            batch.add(gen_token(n_vocab, 1, 32), 32, 1, true);
+            batch.add(gen_token(n_vocab, 2, 33), 33, 2, true);
+            CTX_REQUIRE(run_batch(ctx.get(), batch), "failed contiguous decode");
+            if (!sliced) {
+                CTX_REQUIRE(probe.saw_sel_pad, "contiguous decode did not keep kpool_sel_pad");
+            }
+        }
+
+        // 5. Single-sequence decode (seq 0, 1 token) also keeps kpool_sel_pad (one decode shape)
+        {
+            probe = {};
+            common_batch batch(ctx.get());
+            batch.add(gen_token(n_vocab, 0, 34), 34, 0, true);
+            CTX_REQUIRE(run_batch(ctx.get(), batch), "failed single-seq decode");
+            if (!sliced) {
+                CTX_REQUIRE(probe.saw_sel_pad, "single-seq decode did not keep kpool_sel_pad");
+            }
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -1295,6 +1474,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_ctx_seqs>());
+    cases.push_back(std::make_unique<case_isolated_prompt_stream_holes>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 
