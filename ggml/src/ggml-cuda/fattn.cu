@@ -144,13 +144,22 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         return false;
     }
 
-    if (GGML_CUDA_CC_IS_GCN(cc)) {
+    // GCN thresholds come from upstream; RDNA reuses them (first cut, measured on gfx1151 with GLM-5.3-Flash:
+    // the dense kernel reads the whole KV cache for a 2048-row DSA selection, 9-12x slower than the gather).
+    if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_RDNA(cc)) {
+        const int gqa_ratio = Q->ne[2] / K->ne[2];
+
+        // batch invariance: one query per stream (decode) always gathers, so the kernel choice cannot follow
+        // the longest stream of the batch (the mma kernel on NVIDIA does the same, see bi_decode below).
+        if (GGML_CUDA_CC_IS_RDNA(cc) && ggml_cuda_batch_invariant() && Q->ne[1] == 1 &&
+                ((DKQ == 512 && DV == 512 && gqa_ratio >= 16) || (DKQ == 576 && DV == 512 && gqa_ratio >= 32))) {
+            return true;
+        }
+
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
             return false;
         }
-
-        const int gqa_ratio = Q->ne[2] / K->ne[2];
 
         if (DKQ == 72 && DV == 72) {
             return n_kv >= 8192;
