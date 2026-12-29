@@ -1591,7 +1591,7 @@ void launch_fattn(
         // would be grouped differently alone and batched. Take the block count from fixed inputs only: the
         // selection size for the sparse gather, a constant otherwise. A block past the stream's last tile writes
         // an empty partial (max -FLT_MAX/2, sum 0) that the combine weighs with exp(-inf) = 0.
-        parallel_blocks = use_sparse ? std::min(64, (ggml_get_op_params_i32(KQV, 4) + nbatch_fa - 1) / nbatch_fa) : 8;
+        parallel_blocks = use_sparse ? std::min(16, (ggml_get_op_params_i32(KQV, 4) + nbatch_fa - 1) / nbatch_fa) : 8;
 
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
