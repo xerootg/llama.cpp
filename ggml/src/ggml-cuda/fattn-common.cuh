@@ -1529,6 +1529,11 @@ void launch_fattn(
     const int64_t n_kv = use_sparse ? n_kv_max : n_kv_cols;
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
+    // patch 0054: batch invariance. Decode (one query per stream) gives every output tile one block that walks the
+    // tile's whole KV range in order: stream-K seams and the parallel-blocks split move with the number of streams
+    // and the KV length of the batch.
+    const bool bi_decode = ggml_cuda_batch_invariant() && Q->ne[1] == 1;
+
     dim3 blocks_num;
     if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
@@ -1551,9 +1556,6 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        // patch 0054: batch invariance. Decode (one query per stream) gives every output tile one block that walks the
-        // tile's whole KV range in order: stream-K seams move with the number of streams and the KV length.
-        const bool bi_decode    = ggml_cuda_batch_invariant() && Q->ne[1] == 1;
         const bool use_stream_k = !bi_decode && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
 
         blocks_num.x = ntiles_dst;
@@ -1582,6 +1584,22 @@ void launch_fattn(
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+        }
+    } else if (bi_decode && GGML_CUDA_CC_IS_AMD(cc)) {
+        // HIP only (CUDA keeps its bytes). The tile and vec kernels do not use stream-K, and the parallel-blocks
+        // search below depends on the number of streams and on the batch's KV length, so a stream's own KV tiles
+        // would be grouped differently alone and batched. Take the block count from fixed inputs only: the
+        // selection size for the sparse gather, a constant otherwise. A block past the stream's last tile writes
+        // an empty partial (max -FLT_MAX/2, sum 0) that the combine weighs with exp(-inf) = 0.
+        parallel_blocks = use_sparse ? std::min(16, (ggml_get_op_params_i32(KQV, 4) + nbatch_fa - 1) / nbatch_fa) : 8;
+
+        blocks_num.x = ntiles_x;
+        blocks_num.y = parallel_blocks;
+        blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
+
+        if (parallel_blocks > 1) {
+            dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
+            dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
         }
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:
