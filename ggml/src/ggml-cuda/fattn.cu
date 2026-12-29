@@ -190,16 +190,9 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
             return n_kv >= 65536 && gqa_ratio >= 64;
         }
         if (DKQ == 512 && DV == 512) {
-            // RDNA: the gather of n_kv_max rows beats the dense walk from a few times n_kv_max on
-            if (GGML_CUDA_CC_IS_RDNA(cc)) {
-                return n_kv >= 4096 && gqa_ratio >= 8;
-            }
             return n_kv >= 16384 && gqa_ratio >= 16;
         }
         if (DKQ == 576 && DV == 512) {
-            if (GGML_CUDA_CC_IS_RDNA(cc)) {
-                return n_kv >= 4096 && gqa_ratio >= 16;
-            }
             return n_kv >= 32768 && gqa_ratio >= 32;
         }
     }
