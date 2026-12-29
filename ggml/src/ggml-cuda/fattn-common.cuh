@@ -1586,13 +1586,21 @@ void launch_fattn(
             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
         }
     } else if (bi_decode && GGML_CUDA_CC_IS_AMD(cc)) {
-        // HIP only (CUDA keeps its bytes): one block per output tile for the tile and vec kernels, which do not
-        // use stream-K. The parallel-blocks search below depends on the number of streams and on the KV length.
-        parallel_blocks = 1;
+        // HIP only (CUDA keeps its bytes). The tile and vec kernels do not use stream-K, and the parallel-blocks
+        // search below depends on the number of streams and on the batch's KV length, so a stream's own KV tiles
+        // would be grouped differently alone and batched. Take the block count from fixed inputs only: the
+        // selection size for the sparse gather, a constant otherwise. A block past the stream's last tile writes
+        // an empty partial (max -FLT_MAX/2, sum 0) that the combine weighs with exp(-inf) = 0.
+        parallel_blocks = use_sparse ? std::min(64, (ggml_get_op_params_i32(KQV, 4) + nbatch_fa - 1) / nbatch_fa) : 8;
 
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
+
+        if (parallel_blocks > 1) {
+            dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
+            dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
+        }
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:
         parallel_blocks = std::min(parallel_blocks, ntiles_KV);
