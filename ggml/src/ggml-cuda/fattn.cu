@@ -151,6 +151,8 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 
         // batch invariance: one query per stream (decode) always gathers, so the kernel choice cannot follow
         // the longest stream of the batch (the mma kernel on NVIDIA does the same, see bi_decode below).
+        // Like bi_decode this assumes the streams sit in Q->ne[3] (one sequence per stream, LLAMA_KV_STREAM_HOLES);
+        // with a unified KV cache a batched decode has Q->ne[1] > 1 and the rule does not fire.
         if (GGML_CUDA_CC_IS_RDNA(cc) && ggml_cuda_batch_invariant() && Q->ne[1] == 1 &&
                 ((DKQ == 512 && DV == 512 && gqa_ratio >= 16) || (DKQ == 576 && DV == 512 && gqa_ratio >= 32))) {
             return true;
